@@ -24,6 +24,7 @@ public sealed record WholeAssemblyReview
     public required string SchemaVersion { get; init; }
     public required string Kind { get; init; }
     public required string Decision { get; init; }
+    public System.Text.Json.Nodes.JsonObject? ModelReview { get; init; }
     public required bool Human { get; init; }
     public required string Reviewer { get; init; }
     public required string Reason { get; init; }
@@ -255,12 +256,16 @@ public sealed class DesignSession
     {
         if (!Under(workspace.Relative(path), stateRoot)) throw new InvalidOperationException("Schematic review evidence must stay in task state");
         var review = captured is null ? StrictDesignJson.Read<WholeAssemblyReview>(workspace.Resolve(path)) : StrictDesignJson.Parse<WholeAssemblyReview>(captured);
+        if (!review.Human)
+            Bubo.Host.ModelReview.Require(review.ModelReview, review.Kind + "/" + package.Fingerprint, review.Reviewer, review.Decision);
+        else if (review.ModelReview is not null)
+            throw new InvalidOperationException("Conflicting reviewer types");
         if (review.SchemaVersion != "bubo-schematic-review/v1" || review.Kind != "whole-assembly-design" || review.Decision is not ("approved" or "rejected")
-            || !review.Human || string.IsNullOrWhiteSpace(review.Reviewer) || review.Reviewer.Length > 160 || review.Reason.Trim().Length is < 8 or > 4096
+             || string.IsNullOrWhiteSpace(review.Reviewer) || review.Reviewer.Length > 160 || review.Reason.Trim().Length is < 8 or > 4096
             || review.Asset != manifest.Asset || review.Version != manifest.Version || review.DesignSha256 != manifest.DesignSha256
             || review.DesignFingerprint != package.Fingerprint || review.ReviewedArtifacts.Count != package.Artifacts.Count
             || package.Artifacts.Any(x => review.ReviewedArtifacts.GetValueOrDefault(x.Key) != x.Value))
-            throw new InvalidOperationException("Explicit human review of the exact complete schematic package is required");
+            throw new InvalidOperationException("Explicit review of the exact complete schematic package is required");
         return review;
     }
     bool Approved(DesignManifest manifest, DesignPackage? package)
@@ -314,7 +319,7 @@ public sealed class DesignSession
         var manifest = Load(path); var spec = Fresh(manifest, cancellation);
         var package = manifest.Previews.LastOrDefault()?.Status == "complete" ? VerifyPreview(manifest, spec) : null;
         var approved = Approved(manifest, package);
-        if (requireApproved && (!approved || package is null)) throw new InvalidOperationException("Part construction requires human approval of the exact complete schematic design package");
+        if (requireApproved && (!approved || package is null)) throw new InvalidOperationException("Part construction requires approval of the exact complete schematic design package");
         return new(manifest, spec, package, approved);
     }
     object Describe(DesignManifest manifest, DesignPackage? package, AssemblyDesign design, CancellationToken cancellation) => new

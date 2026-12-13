@@ -157,7 +157,8 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
                     rig = Fingerprint("rig"),
                     motion = Fingerprint("motion"),
                     independent = Fingerprint("independent"),
-                    human = Fingerprint("human")
+                    human = Fingerprint("human"),
+                    finalModel = Fingerprint("final-model")
                 }
             }, Workspace.Json));
             return;
@@ -350,7 +351,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         {
             if (approval.Fingerprint != Fingerprint(approval.Kind) || !File.Exists(w.Resolve(approval.Evidence)) || HashFile(approval.Evidence) != approval.EvidenceHash)
                 throw new InvalidOperationException("Stale recorded approval: " + approval.Kind);
-            if (approval.Kind == "human")
+            if (approval.Kind is "human" or "final-model")
                 ValidateRuntimeAcceptance(LoadObject(approval.Evidence));
         }
         if (m.Stages.ContainsKey("motion"))

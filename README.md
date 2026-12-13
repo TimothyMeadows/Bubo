@@ -4,6 +4,12 @@
 
 Bubo is a standalone .NET 10 model and asset-production runtime. It executes proof-to-model reconstruction/finishing, model-to-animation, model-to-action, read-only native Blender scene inspection, and offline image/SFX/music/voice generation through a versioned CLI. Host applications supply selected policy, permitted roots, rights/consent evidence, budgets and reviews as explicit JSON.
 
+## Model quality decisions
+
+Hosts can submit an independent model decision with `human: false` and an embedded `modelReview`. The report uses `schemaVersion: "hephaera-model-review/v1"`, an exact subject, worker invocation profiles (`id`, `model`, `effort`), a distinct reviewer invocation profile with `mode`, a summary, verdict and findings. The host dispatches the reviewer and attests its metadata. Use a dedicated adversarial reviewer or a strictly higher reasoning effort than every worker. A pass has no outstanding findings. A revision lists the changes the worker must make.
+
+The subject is the review kind followed by `/` and the current approval fingerprint. Whole-building and whole-assembly decisions use the design fingerprint, portable independent model reviews use the views digest, and source-motion review uses the motion package digest. The final proof, animation and action decision kind is `final-model`. Existing personal decisions retain their original identities. Domain evidence for the actual complete outputs, applicable runtime captures, rights and budgets still applies.
+
 ## Build and run
 
 Prerequisites are an existing .NET 10 SDK and Python for source/resource verification. Git records source identity. Native production additionally requires explicitly selected pinned inference/model files and Blender 4.5 LTS. Ordinary execution performs no installation or download.

@@ -128,13 +128,20 @@ internal sealed partial class FloorPlanExportSession
             throw new InvalidOperationException("Cannot resolve canonical task state root");
         return path[..^suffix.Length];
     }
+    static void VerifyReview(FloorPlanModelReview review, ModelReviewBinding binding)
+    {
+        ExportPackageValidator.RequireValidModelReview(review, binding);
+        if (review.ModelReview is null) return;
+        if (review.Kind != "independent-model" || review.Human) throw new InvalidOperationException("Conflicting reviewer types");
+        Bubo.Host.ModelReview.Require(review.ModelReview, review.Kind + "/" + binding.ViewsSha256, review.Reviewer, review.Decision, binding.Author);
+    }
     FloorPlanModelReview ReadDecision(ExportModelReviewRecord record, ModelReviewBinding binding, CancellationToken cancellation)
     {
         foreach (var path in new[] { record.Evidence, record.SourceEvidence })
             if (ConstructionOutputVerifier.FileHash(workspace, path, cancellation, StrictPlanJson.MaximumInputBytes) != record.EvidenceSha256)
                 throw new InvalidOperationException("Submitted model review or immutable snapshot changed");
         var review = ExportJson.Read<FloorPlanModelReview>(workspace.Resolve(record.Evidence), StrictPlanJson.MaximumInputBytes, cancellation);
-        ExportPackageValidator.RequireValidModelReview(review, binding);
+        VerifyReview(review, binding);
         if (review.Kind != record.Kind || review.Decision != record.Decision || review.Reviewer != record.Reviewer || review.Role != record.Role
             || review.Human != record.Human || review.PackageSha256 != record.PackageSha256 || review.ViewsSha256 != record.ViewsSha256
             || review.IndependentReviewSha256 != record.IndependentReviewSha256)
@@ -185,7 +192,7 @@ internal sealed partial class FloorPlanExportSession
         reviewRead.Add(evidence, cancellation);
         var hash = ConstructionOutputVerifier.FileHash(workspace, evidence, cancellation, StrictPlanJson.MaximumInputBytes);
         var decision = ExportJson.Read<FloorPlanModelReview>(workspace.Resolve(evidence), StrictPlanJson.MaximumInputBytes, cancellation);
-        ExportPackageValidator.RequireValidModelReview(decision, binding);
+        VerifyReview(decision, binding);
         if (decision.Reviewer != reviewer || decision.Kind != kind) throw new InvalidOperationException("Requested reviewer/kind conflicts with submitted evidence");
         if (state.Reviews.Count >= 1024) throw new InvalidOperationException("Model decision history is full");
         var snapshot = Parent(manifest) + "model-review-evidence/" + hash + ".json";

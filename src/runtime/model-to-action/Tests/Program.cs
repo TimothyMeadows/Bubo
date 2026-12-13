@@ -49,7 +49,17 @@ async Task Approve(Dictionary<string, string> settings, string kind, string revi
 {
     var manifest = State(settings);
     var receipt = new JsonObject { ["kind"] = kind, ["reviewer"] = reviewer, ["decision"] = "approved", ["human"] = true, ["reason"] = "SYNTHETIC controlled test receipt; no human/gameplay/art acceptance", ["fingerprint"] = await Fingerprint(settings) };
-    if (kind == "human" && runtime)
+    if (kind == "final-model")
+    {
+        receipt["human"] = false;
+        receipt["modelReview"] = JsonSerializer.SerializeToNode(new {
+            schemaVersion = "hephaera-model-review/v1", subject = kind + "/" + receipt["fingerprint"]!.GetValue<string>(),
+            workers = new[] { new { id = "worker", model = "fixture", effort = "low" } },
+            reviewer = new { id = reviewer, model = "fixture", effort = "high", mode = "higher-effort" },
+            verdict = "pass", findings = Array.Empty<string>(), summary = "Synthetic integration fixture"
+        });
+    }
+    if (kind is "human" or "final-model" && runtime)
     {
         var records = new JsonArray();
         foreach (var type in new[] { "runtime-test", "runtime-capture", "performance-profile" })
@@ -238,7 +248,7 @@ try
     await Reject(() => Approve(testArgs, "independent", "BUILDER"), "independent reviewer cannot be creator through case variation");
     await Approve(testArgs, "independent", "fixture-independent");
     await Reject(() => Approve(testArgs, "human", runtime: false), "human runtime acceptance cannot omit engine artifacts");
-    await Approve(testArgs, "human");
+    await Approve(testArgs, "final-model", "fixture-review-model");
     await Run(testArgs, "promote");
     var promoted = w.Load<JsonObject>("assets/models/action-fixture/action-package.json");
     Check(promoted["model"]!["path"]!.GetValue<string>() == "assets/models/action-fixture/model.glb" && promoted["motion"]!["path"]!.GetValue<string>() == "assets/models/action-fixture/motion-source.json", "promotion copies exact assets and explicitly rebinds package paths");

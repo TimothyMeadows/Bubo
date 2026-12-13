@@ -96,6 +96,7 @@ public sealed record FloorPlanModelReview
     public required string Reviewer { get; init; }
     public required string Role { get; init; }
     public required bool Human { get; init; }
+    public System.Text.Json.Nodes.JsonObject? ModelReview { get; init; }
     public required string Reason { get; init; }
     public required string PackageSha256 { get; init; }
     public required string VisualVerificationSha256 { get; init; }

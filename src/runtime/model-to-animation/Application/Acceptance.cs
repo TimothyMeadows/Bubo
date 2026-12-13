@@ -8,7 +8,7 @@ public sealed partial class Pipeline
     void Record()
     {
         var kind = Need("kind");
-        if (kind is not ("rig" or "motion" or "independent" or "human"))
+        if (kind is not ("rig" or "motion" or "independent" or "human" or "final-model"))
             throw new InvalidOperationException("Approval kind must be rig, motion, independent or human");
         var reviewer = Need("reviewer");
         if (string.IsNullOrWhiteSpace(reviewer))
@@ -18,8 +18,8 @@ public sealed partial class Pipeline
         var receipt = LoadObject(evidence);
         if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || Text(receipt, "decision") != "approved" || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != Fingerprint(kind))
             throw new InvalidOperationException("Approval receipt does not bind current kind, reviewer, reason and fingerprint");
-        if (kind is "rig" or "motion" or "human" && receipt["human"]?.GetValue<bool>() != true)
-            throw new InvalidOperationException("This approval requires an explicit human assertion");
+        if (kind is "rig" or "motion" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, Fingerprint(kind), reviewer, m.Actor);
         if (kind == "rig")
             Require("rig");
         else
@@ -33,7 +33,7 @@ public sealed partial class Pipeline
             if (reviewer.Equals(m.Actor, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Independent reviewer must differ from creator");
         }
-        if (kind == "human")
+        if (kind is "human" or "final-model")
         {
             RequireApproval("motion");
             RequireApproval("independent");
@@ -75,9 +75,10 @@ public sealed partial class Pipeline
         Validate();
         foreach (var name in Order)
             Require(name);
-        foreach (var kind in new[] { "rig", "motion", "independent", "human" })
+        var finalKind = Approved("final-model") ? "final-model" : "human";
+        foreach (var kind in new[] { "rig", "motion", "independent", finalKind })
             RequireApproval(kind);
-        var accepted = m.Approvals.Last(approval => approval.Kind == "human" && approval.Fingerprint == Fingerprint("human"));
+        var accepted = m.Approvals.Last(approval => approval.Kind == finalKind && approval.Fingerprint == Fingerprint(finalKind));
         ValidateRuntimeAcceptance(LoadObject(accepted.Evidence));
         var destination = Relative(w, Need("destination"));
         if (!destination.StartsWith("assets/models/", StringComparison.Ordinal) || Directory.Exists(w.Resolve(destination)) || File.Exists(w.Resolve(destination)))
