@@ -2380,7 +2380,8 @@
         "kind": {
           "enum": [
             "independent",
-            "human"
+            "human",
+            "final-model"
           ]
         },
         "reviewer": {
@@ -2389,7 +2390,10 @@
           "maxLength": 4096
         },
         "decision": {
-          "const": "approved"
+          "enum": [
+            "approved",
+            "rejected"
+          ]
         },
         "human": {
           "type": "boolean"
@@ -2405,6 +2409,9 @@
         },
         "runtime": {
           "$ref": "#/$defs/runtimeEvidence"
+        },
+        "modelReview": {
+          "$ref": "urn:bubo:schema:model-review:v1"
         }
       },
       "required": [
@@ -2412,8 +2419,7 @@
         "reviewer",
         "decision",
         "reason",
-        "fingerprint",
-        "runtime"
+        "fingerprint"
       ],
       "additionalProperties": false,
       "allOf": [
@@ -2434,6 +2440,42 @@
                 "const": true
               }
             }
+          }
+        },
+        {
+          "$ref": "urn:bubo:schema:model-review:v1#/$defs/envelope"
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "final-model"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "modelReview"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "approved"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "runtime"
+            ]
+          },
+          "else": {
+            "required": [
+              "modelReview"
+            ]
           }
         }
       ]

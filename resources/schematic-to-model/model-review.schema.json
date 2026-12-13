@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bubo:schema:schematic-model-review:v1",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": "bubo-schematic-model-review/v1"
+    },
+    "kind": {
+      "enum": [
+        "independent-model",
+        "human-model"
+      ]
+    },
+    "decision": {
+      "enum": [
+        "approved",
+        "rejected"
+      ]
+    },
+    "reviewer": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "role": {
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 128
+    },
+    "independent": {
+      "type": "boolean"
+    },
+    "human": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 8192
+    },
+    "modelSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "packageSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "restVerificationSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "diagnosticVerificationSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "viewsSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "reviewedArtifacts": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
+      }
+    },
+    "independentReviewSha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "modelReview": {
+      "anyOf": [
+        {
+          "$ref": "urn:bubo:schema:model-review:v1"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "kind",
+    "decision",
+    "reviewer",
+    "role",
+    "independent",
+    "human",
+    "reason",
+    "modelSha256",
+    "packageSha256",
+    "restVerificationSha256",
+    "diagnosticVerificationSha256",
+    "viewsSha256",
+    "reviewedArtifacts"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "$ref": "urn:bubo:schema:model-review:v1#/$defs/envelope"
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "independent-model"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "independent": {
+            "const": true
+          },
+          "independentReviewSha256": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "independentReviewSha256"
+        ],
+        "properties": {
+          "human": {
+            "const": true
+          },
+          "independentReviewSha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        }
+      }
+    }
+  ]
+}

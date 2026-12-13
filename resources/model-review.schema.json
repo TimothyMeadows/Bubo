@@ -1,0 +1,241 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bubo:schema:model-review:v1",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": "hephaera-model-review/v1"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "workers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "model": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "effort": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra",
+              "unknown"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "model",
+          "effort"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "reviewer": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "effort": {
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "unknown"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "adversarial",
+            "higher-effort"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "model",
+        "effort",
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    "verdict": {
+      "enum": [
+        "pass",
+        "revise"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "\\S"
+      }
+    },
+    "summary": {
+      "type": "string",
+      "pattern": "\\S"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "subject",
+    "workers",
+    "reviewer",
+    "verdict",
+    "findings",
+    "summary"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "pass"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "maxItems": 0
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "findings": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reviewer": {
+            "properties": {
+              "mode": {
+                "const": "higher-effort"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reviewer": {
+            "properties": {
+              "effort": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max",
+                  "ultra"
+                ]
+              }
+            }
+          },
+          "workers": {
+            "items": {
+              "properties": {
+                "effort": {
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "envelope": {
+      "if": {
+        "required": [
+          "modelReview"
+        ],
+        "properties": {
+          "modelReview": {
+            "type": "object"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "human"
+        ],
+        "properties": {
+          "human": {
+            "const": false
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "decision": {
+                  "const": "approved"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "modelReview": {
+                  "properties": {
+                    "verdict": {
+                      "const": "pass"
+                    }
+                  }
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "modelReview": {
+                  "properties": {
+                    "verdict": {
+                      "const": "revise"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}
