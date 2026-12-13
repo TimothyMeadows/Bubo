@@ -85,7 +85,7 @@
     "resources/media/voice/worker.py": "96c681f1e2bb1a7098d307132dd8470d6cb209cf732b64d6ddb1cfd2cdaa44aa",
     "resources/model-review.schema.json": "e4086de1228593049d6ef3b2578f7110659d07225a12bb260eb14fcc483f1b17",
     "resources/model-to-action/action-effect-receiving-v1.schema.json": "6196c0b375231a3225a0cad539388c09dfc848fd04c3b3dd53f4d64a1a352146",
-    "resources/model-to-action/action-effects-v2.schema.json": "1b8b0814cae19ec2659ad83face32baf9b23066338193eb9686affc5c995b33a",
+    "resources/model-to-action/action-effects-v2.schema.json": "8ea898bfef78208e063c772bc4176e0f71fd07cfc7df71940549a25f212835f4",
     "resources/model-to-action/action-package-v2.schema.json": "5dea8c5fdc12184a87f644f5304c797e9cb24362eb5995bb16b045ac227f2fb6",
     "resources/model-to-action/action-package.schema.json": "2333b5d04de2eda36c20b37b87ccb9736a8d165e1f254b3c2ccf6cdd5fb940f1",
     "resources/model-to-action/action-recipe-v2.schema.json": "69a207631c64bd3549441cfe568eba6d5e61db3ebd35d6fbf7828c2b9ff196bf",

@@ -22,7 +22,11 @@ public sealed partial class Pipeline
         if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || (decision != "approved" && !revision) || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != fingerprint)
             throw new InvalidOperationException("Approval receipt does not bind current kind, reviewer, reason and fingerprint");
         if (kind is "rig" or "motion" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
-            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, fingerprint, reviewer, m.Actor);
+        {
+            var reviewedFingerprint = kind == "final-model"
+                ? Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(w, TaskPrefix, receipt, fingerprint) : fingerprint;
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, reviewedFingerprint, reviewer, m.Actor);
+        }
         if (kind == "rig")
             Require("rig");
         else

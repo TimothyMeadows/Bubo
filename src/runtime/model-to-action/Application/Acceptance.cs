@@ -35,7 +35,11 @@ public sealed partial class Pipeline
         bool revision = decision == "rejected" && receipt["modelReview"] is JsonObject && receipt["human"]?.GetValue<bool>() == false;
         if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || (decision != "approved" && !revision) || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != fingerprint) throw new InvalidOperationException("Review receipt must bind current kind/reviewer/fingerprint/reason");
         if (kind is "action" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
-            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, fingerprint, reviewer, m.Actor);
+        {
+            var reviewedFingerprint = kind == "final-model" || kind == "independent" && m.SchemaVersion == "hephaera-model-action/v2"
+                ? Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(w, TaskPrefix, receipt, fingerprint) : fingerprint;
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, reviewedFingerprint, reviewer, m.Actor);
+        }
         if (revision)
         {
             m.History.Add(new JsonObject {

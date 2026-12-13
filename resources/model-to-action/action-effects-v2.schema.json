@@ -829,7 +829,7 @@
         },
         "maxDurationSeconds": {
           "type": "number",
-          "minimum": 0.000001,
+          "minimum": 1e-06,
           "maximum": 3600
         },
         "maxUpdateSeconds": {
@@ -1990,7 +1990,7 @@
         },
         "end": {
           "type": "number",
-          "minimum": 0.000001,
+          "minimum": 1e-06,
           "maximum": 3660
         },
         "fps": {
@@ -2315,8 +2315,20 @@
         },
         "receiving": {
           "allOf": [
-            { "$ref": "#/$defs/sizedFileReference" },
-            { "properties": { "path": { "pattern": "\\.[jJ][sS][oO][nN]$" }, "bytes": { "minimum": 2, "maximum": 4194304 } } }
+            {
+              "$ref": "#/$defs/sizedFileReference"
+            },
+            {
+              "properties": {
+                "path": {
+                  "pattern": "\\.[jJ][sS][oO][nN]$"
+                },
+                "bytes": {
+                  "minimum": 2,
+                  "maximum": 4194304
+                }
+              }
+            }
           ]
         },
         "evidence": {
@@ -2412,6 +2424,10 @@
         },
         "modelReview": {
           "$ref": "urn:bubo:schema:model-review:v1"
+        },
+        "reviewedRuntimePath": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "required": [
@@ -2475,6 +2491,19 @@
           "else": {
             "required": [
               "modelReview"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "modelReview",
+              "runtime"
+            ]
+          },
+          "then": {
+            "required": [
+              "reviewedRuntimePath"
             ]
           }
         }

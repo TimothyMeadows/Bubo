@@ -74,6 +74,13 @@ async Task Approve(Dictionary<string, string> settings, string kind, string revi
         }
         receipt["runtime"] = new JsonObject { ["status"] = "passed", ["engine"] = "THREEJS", ["modelSha256"] = Workspace.Hash(w.Resolve(manifest.Stages["export"].Artifacts["glb"])), ["packageSha256"] = Workspace.Hash(w.Resolve(manifest.Stages["export"].Artifacts["package"])), ["evidence"] = records };
     }
+    if (kind == "final-model" && receipt["runtime"] is JsonObject reviewedRuntime)
+    {
+        var snapshot = ".hephaera/.cache/tasks/fixture/reviews/runtime-" + Guid.NewGuid().ToString("N") + ".json";
+        w.Save(snapshot, reviewedRuntime);
+        receipt["reviewedRuntimePath"] = snapshot;
+        receipt["modelReview"]!["subject"] = kind + "/" + receipt["fingerprint"]!.GetValue<string>() + "/" + Workspace.Hash(w.Resolve(snapshot));
+    }
     var path = ".hephaera/.cache/tasks/fixture/reviews/" + manifest.Asset + "-" + kind + "-" + Guid.NewGuid().ToString("N") + ".json";
     w.Save(path, receipt);
     settings["kind"] = kind;
@@ -250,6 +257,13 @@ try
     await Approve(testArgs, "independent", "fixture-independent");
     await Reject(() => Approve(testArgs, "human", runtime: false), "human runtime acceptance cannot omit engine artifacts");
     await Approve(testArgs, "final-model", "fixture-review-model");
+    var swapped = w.Load<JsonObject>(testArgs["evidence"]);
+    var reordered = swapped["runtime"]!["evidence"]!.AsArray().Select(node => node!.DeepClone()).Reverse().ToArray();
+    swapped["runtime"]!["evidence"] = new JsonArray(reordered);
+    var swappedPath = ".hephaera/.cache/tasks/fixture/reviews/swapped-runtime.json";
+    w.Save(swappedPath, swapped);
+    testArgs["evidence"] = swappedPath;
+    await Reject(() => Run(testArgs, "record"), "a model verdict cannot be attached to a different runtime evidence packet");
     await Approve(testArgs, "final-model", "fixture-revision", runtime: false, revise: true);
     await Reject(() => Run(testArgs, "promote"), "recorded revision revokes the earlier final verdict");
     await Approve(testArgs, "final-model", "fixture-followup");
