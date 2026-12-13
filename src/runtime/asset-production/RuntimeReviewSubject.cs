@@ -20,7 +20,9 @@ public static class RuntimeReviewSubject
         if (length is <= 0 or > 8 * 1024 * 1024) throw new InvalidOperationException("Reviewed runtime packet exceeds its bound");
         var bytes = new byte[(int)length];
         stream.ReadExactly(bytes);
-        if (stream.ReadByte() != -1 || !JsonNode.DeepEquals(JsonNode.Parse(bytes), runtime))
+        // Legacy envelope lookup ignores case. Snapshot object keys carry evidence identity.
+        var submitted = JsonNode.Parse(runtime.ToJsonString(), new JsonNodeOptions { PropertyNameCaseInsensitive = false });
+        if (stream.ReadByte() != -1 || !JsonNode.DeepEquals(JsonNode.Parse(bytes), submitted))
             throw new InvalidOperationException("Submitted runtime evidence differs from the reviewed packet");
         return artifactFingerprint + "/" + Convert.ToHexStringLower(SHA256.HashData(bytes));
     }

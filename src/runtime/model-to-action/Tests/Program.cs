@@ -265,6 +265,15 @@ try
     File.Delete(reviewedPath);
     await Reject(() => Run(testArgs, "promote"), "promotion cannot consume a missing reviewed runtime snapshot");
     File.WriteAllBytes(reviewedPath, originalPacket);
+    var wrongKeys = JsonNode.Parse(swapped["runtime"]!.ToJsonString())!.AsObject();
+    wrongKeys.Remove("evidence");
+    wrongKeys["STATUS"] = wrongKeys["status"]!.DeepClone();
+    File.WriteAllText(reviewedPath, wrongKeys.ToJsonString());
+    var capturedReceipt = Bubo.Host.ReviewDecision.Read(w.Resolve(testArgs["evidence"])).Receipt;
+    await Reject(() => Task.FromResult(Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(
+        w, ".hephaera/.cache/tasks/fixture/", capturedReceipt, "fixture")),
+        "case aliases in the reviewed runtime snapshot cannot replace the capture evidence");
+    File.WriteAllBytes(reviewedPath, originalPacket);
     var reordered = swapped["runtime"]!["evidence"]!.AsArray().Select(node => node!.DeepClone()).Reverse().ToArray();
     swapped["runtime"]!["evidence"] = new JsonArray(reordered);
     var swappedPath = ".hephaera/.cache/tasks/fixture/reviews/swapped-runtime.json";
