@@ -254,7 +254,7 @@ try
     Check(promoted["model"]!["path"]!.GetValue<string>() == "assets/models/action-fixture/model.glb" && promoted["motion"]!["path"]!.GetValue<string>() == "assets/models/action-fixture/motion-source.json", "promotion copies exact assets and explicitly rebinds package paths");
     Check(JsonNode.DeepEquals(promoted["sourceMotion"]!["rights"], w.Load<JsonObject>(sourceReview)["rights"]) && promoted["sourceMotion"]!["sourceReviewSha256"]!.GetValue<string>() == Workspace.Hash(w.Resolve(sourceReview)), "standalone package preserves exact reviewed model and clip rights with receipt hash");
     await Reject(() => Run(testArgs, "promote"), "accepted action destination cannot be overwritten");
-    var accepted = State(testArgs).Approvals.Last(a => a.Kind == "human").Evidence;
+    var accepted = State(testArgs).Approvals.Last(a => a.Kind == "final-model").Evidence;
     var acceptedBytes = File.ReadAllText(w.Resolve(accepted));
     File.AppendAllText(w.Resolve(accepted), " ");
     await Reject(() => Run(testArgs, "validate"), "edited acceptance evidence becomes stale");
