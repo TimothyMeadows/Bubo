@@ -23,6 +23,7 @@ public sealed record WholeBuildingReview
     public required string SchemaVersion { get; init; }
     public required string Kind { get; init; }
     public required string Decision { get; init; }
+    public System.Text.Json.Nodes.JsonObject? ModelReview { get; init; }
     public required bool Human { get; init; }
     public required string Reviewer { get; init; }
     public required string Reason { get; init; }
@@ -244,8 +245,12 @@ public sealed class DesignSession
         evidence = Relative(evidence);
         if (!Under(evidence, stateRoot)) throw new InvalidOperationException("Human review evidence must stay in the active task state");
         var review = StrictPlanJson.Read<WholeBuildingReview>(workspace.Resolve(evidence));
-        if (review.SchemaVersion != "bubo-floor-plan-review/v1" || review.Kind != "whole-building-design" || review.Decision is not ("approved" or "rejected") || !review.Human || string.IsNullOrWhiteSpace(review.Reviewer) || review.Reviewer.Length > 160 || review.Reason.Trim().Length is < 8 or > 4096 || review.Asset != manifest.Asset || review.Version != manifest.Version || review.PlanSha256 != manifest.PlanSha256 || review.DesignFingerprint != package.Fingerprint || review.ReviewedArtifacts.Count != package.Drawings.Count || package.Drawings.Any(pair => review.ReviewedArtifacts.GetValueOrDefault(pair.Key) != pair.Value))
-            throw new InvalidOperationException("Explicit human review of the exact complete architectural package is required");
+        if (!review.Human)
+            Bubo.Host.ModelReview.Require(review.ModelReview, review.Kind + "/" + package.Fingerprint, review.Reviewer, review.Decision);
+        else if (review.ModelReview is not null)
+            throw new InvalidOperationException("Conflicting reviewer types");
+        if (review.SchemaVersion != "bubo-floor-plan-review/v1" || review.Kind != "whole-building-design" || review.Decision is not ("approved" or "rejected")  || string.IsNullOrWhiteSpace(review.Reviewer) || review.Reviewer.Length > 160 || review.Reason.Trim().Length is < 8 or > 4096 || review.Asset != manifest.Asset || review.Version != manifest.Version || review.PlanSha256 != manifest.PlanSha256 || review.DesignFingerprint != package.Fingerprint || review.ReviewedArtifacts.Count != package.Drawings.Count || package.Drawings.Any(pair => review.ReviewedArtifacts.GetValueOrDefault(pair.Key) != pair.Value))
+            throw new InvalidOperationException("Explicit review of the exact complete architectural package is required");
         return review;
     }
     public object Record(string manifestPath, string kind, string reviewer, string evidence, CancellationToken cancellation = default)
@@ -277,7 +282,7 @@ public sealed class DesignSession
             stream.Write(evidenceBytes);
         }
         manifest.Reviews.Add(new(review.Kind, review.Decision, review.Reviewer, snapshot, hash, sourceEvidence, package.Fingerprint, DateTimeOffset.UtcNow));
-        manifest.History.Add(new("human-design-" + review.Decision, DateTimeOffset.UtcNow, package.Fingerprint)); Save(manifest);
+        manifest.History.Add(new((review.Human ? "human-design-" : "model-design-") + review.Decision, DateTimeOffset.UtcNow, package.Fingerprint)); Save(manifest);
         return Describe(manifest, package, plan);
     }
     public object Status(string manifestPath, CancellationToken cancellation = default)
@@ -304,7 +309,7 @@ public sealed class DesignSession
         if (requireApproved)
         {
             new ConstructionReadiness().RequireReady(plan, cancellation);
-            if (!approved || package is null) throw new InvalidOperationException("Construction requires explicit human approval of the exact complete v2 architectural package");
+            if (!approved || package is null) throw new InvalidOperationException("Construction requires approval of the exact complete v2 architectural package");
         }
         return new(manifest, plan, package, approved);
     }

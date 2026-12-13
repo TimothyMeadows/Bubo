@@ -32,6 +32,24 @@ void Reject(Action operation, string name, string? message = null)
     Check(observed is not null && (message is null || observed.Message.Contains(message, StringComparison.OrdinalIgnoreCase)), name);
 }
 
+var modelReceipt = JsonNode.Parse("""
+    {"schemaVersion":"hephaera-model-review/v1","subject":"rig/fixture","workers":[{"id":"worker","model":"fixture","effort":"low"}],
+     "reviewer":{"id":"critic","model":"fixture","effort":"high","mode":"higher-effort"},
+     "verdict":"pass","summary":"Synthetic test verdict","findings":[]}
+    """)!.AsObject();
+void AcceptModel() => ModelReview.Require(modelReceipt, "rig/fixture", "critic", "approved");
+AcceptModel();
+Reject(() => ModelReview.Require(modelReceipt, "motion/fixture", "critic", "approved"), "model review rejects stale stage");
+Reject(() => ModelReview.Require(modelReceipt, "rig/fixture", "critic", "approved", "CRITIC"), "creator cannot review own candidate");
+modelReceipt["reviewer"]!["effort"] = "low";
+Reject(AcceptModel, "fallback reasoning must exceed worker reasoning");
+modelReceipt["reviewer"]!["mode"] = "adversarial";
+AcceptModel();
+modelReceipt["findings"]!.AsArray().Add("Revise the fixture");
+Reject(AcceptModel, "open findings prevent a pass");
+modelReceipt["verdict"] = "revise";
+ModelReview.Require(modelReceipt, "rig/fixture", "critic", "rejected");
+
 var good = Make("standalone");
 var context = good.Load();
 Check(context.Root == good.Root && context.TaskId == "fixture", "standalone host identity is explicit");

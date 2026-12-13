@@ -23,7 +23,7 @@ public sealed partial class Pipeline
         if (!donor.IsMultiView || donor.m.Staging == m.Staging) throw new InvalidOperationException("Locked donor must remain a distinct v2 six-view asset");
         donor.Validate(); donor.RequireMultiViewToolchain();
         foreach (var stage in new[] { "classify", "prepare-proofs", "preprocess", "reconstruct", "finish", "review" }) donor.RequireStage(stage);
-        var requiredApprovals = new List<string> { "proof-set", "preprocessing", "independent", "human" };
+        var requiredApprovals = new List<string> { "proof-set", "preprocessing", "independent", donor.FinalApprovalKind };
         var donorRecipe = w.Load<JsonObject>(donor.m.Recipe);
         foreach (var kind in new[] { "rigging", "animation" }) if (donorRecipe[kind + "Required"]!.GetValue<bool>()) requiredApprovals.Add(kind);
         foreach (var kind in requiredApprovals) donor.RequireApproval(kind);

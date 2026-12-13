@@ -7,7 +7,7 @@ namespace Bubo.Schematic.Infrastructure;
 
 public sealed record SchematicModelReview(string SchemaVersion,string Kind,string Decision,string Reviewer,string Role,bool Independent,bool Human,string Reason,
     string ModelSha256,string PackageSha256,string RestVerificationSha256,string DiagnosticVerificationSha256,string ViewsSha256,
-    string? IndependentReviewSha256,IReadOnlyDictionary<string,string> ReviewedArtifacts);
+    string? IndependentReviewSha256,IReadOnlyDictionary<string,string> ReviewedArtifacts, JsonObject? ModelReview = null);
 
 public sealed partial class AssemblyExportSession
 {
@@ -129,6 +129,11 @@ public sealed partial class AssemblyExportSession
     static void RequireDecision(SchematicModelReview r,Payload package,Attempt export,Attempt views,SortedDictionary<string,string> artifacts,string? independent)
     {
         _=Person(r.Reviewer);
+        if (r.ModelReview is not null)
+        {
+            if (r.Kind != "independent-model" || r.Human) throw new InvalidOperationException("Conflicting reviewer types");
+            Bubo.Host.ModelReview.Require(r.ModelReview, r.Kind + "/" + views.Runs["review"].ReportSha256, r.Reviewer, r.Decision, export.Author);
+        }
         if(r.SchemaVersion!="bubo-schematic-model-review/v1"||r.Kind is not ("independent-model" or "human-model")||r.Decision is not ("approved" or "rejected")
             ||string.IsNullOrWhiteSpace(r.Reason)||r.Reason.Length>8192||string.IsNullOrWhiteSpace(r.Role)||r.Role.Length>128
             ||r.ModelSha256!=package.Package.Files.Single(f=>f.Path=="assembly.glb").Sha256||r.PackageSha256!=package.Sha256

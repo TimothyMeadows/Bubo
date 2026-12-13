@@ -45,6 +45,18 @@ public static class SessionTests
     }
     public static void Run()
     {
+        var modelFixture = new Fixture();
+        modelFixture.Initialize();
+        var reviewed = modelFixture.Review(modelFixture.Preview());
+        var modelDecision = JsonSerializer.SerializeToNode(new {
+            schemaVersion = "hephaera-model-review/v1", subject = reviewed.Kind + "/" + reviewed.DesignFingerprint,
+            workers = new[] { new { id = "worker", model = "fixture", effort = "low" } },
+            reviewer = new { id = reviewed.Reviewer, model = "fixture", effort = "high", mode = "higher-effort" },
+            verdict = "pass", findings = Array.Empty<string>(), summary = "Synthetic design review"
+        })!.AsObject();
+        modelFixture.Evidence(reviewed with { Human = false, ModelReview = modelDecision });
+        Check.True(modelFixture.Record()["wholeBuildingApproved"]!.GetValue<bool>());
+
         Check.Case("JSON: native example bytes match audited LF resources on every host", () =>
         {
             var root = AppContext.BaseDirectory;

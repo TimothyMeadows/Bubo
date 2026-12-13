@@ -80,6 +80,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         return Fingerprint(outputs.Append(m.Proof).Append(m.Rights).Append(m.Recipe).Append(m.Toolchain).Concat(PolicyPaths).Concat(MetadataPaths).Concat(IsMultiView ? PreparationPaths() : []));
     }
     bool Approved(string kind) => m.Approvals.Any(a => a.Kind == kind && a.Fingerprint == ApprovalFingerprint(kind) && File.Exists(w.Resolve(a.Evidence)) && Hash(a.Evidence) == a.EvidenceHash);
+    string FinalApprovalKind => Approved("final-model") ? "final-model" : "human";
     void RequireApproval(string kind)
     {
         if (!Approved(kind))
@@ -126,7 +127,8 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
                     rigging = ApprovalFingerprint("rigging"),
                     animation = ApprovalFingerprint("animation"),
                     independent = ApprovalFingerprint("independent"),
-                    human = ApprovalFingerprint("human")
+                    human = ApprovalFingerprint("human"),
+                    finalModel = ApprovalFingerprint("final-model")
                 }
             }, Serialization.Json));
             return;
@@ -395,7 +397,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         donor.RequireApproval("proof");
         donor.RequireApproval("preprocessing");
         donor.RequireApproval("independent");
-        donor.RequireApproval("human");
+        donor.RequireApproval(donor.FinalApprovalKind);
         if (donor.m.StyleHash != m.StyleHash || Hash(donor.m.Recipe) != Hash(m.Recipe) || Hash(donor.m.Toolchain) != Hash(m.Toolchain) || Hash(donor.m.Proof) != Hash(m.Proof))
             throw new InvalidOperationException("Reuse ancestry incompatible with selected proof/style/recipe/toolchain; explicit adaptation required");
         var rights = w.Load<JsonObject>(m.Rights);
@@ -917,7 +919,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
     void Record()
     {
         var kind = Need("kind");
-        if (!new[] { "proof", "proof-set", "preprocessing", "independent", "human", "rigging", "animation" }.Contains(kind))
+        if (!new[] { "proof", "proof-set", "preprocessing", "independent", "human", "final-model", "rigging", "animation" }.Contains(kind))
             throw new InvalidOperationException("Unknown approval kind");
         if (kind == "proof" && IsMultiView || kind == "proof-set" && !IsMultiView)
             throw new InvalidOperationException("Record the current " + ProofApprovalKind + " approval; single-image approval cannot approve six-view production");
@@ -930,11 +932,11 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         var reviewer = Need("reviewer");
         if (kind == "independent" && reviewer == m.CreatedBy)
             throw new InvalidOperationException("Independent reviewer must differ from asset creator");
-        if (kind is "independent" or "human")
+        if (kind is "independent" or "human" or "final-model")
             RequireStage("review");
         if (kind == "preprocessing")
             RequireStage("preprocess");
-        if (kind == "human")
+        if (kind is "human" or "final-model")
             RequireApproval("independent");
         var evidence = w.Relative(Need("evidence"));
         RequireTaskEvidence(evidence);
@@ -942,8 +944,8 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         var fingerprint = ApprovalFingerprint(kind);
         if (receipt["kind"]?.GetValue<string>() != kind || receipt["reviewer"]?.GetValue<string>() != reviewer || receipt["decision"]?.GetValue<string>() != "approved" || receipt["fingerprint"]?.GetValue<string>() != fingerprint || string.IsNullOrWhiteSpace(receipt["reason"]?.GetValue<string>()))
             throw new InvalidOperationException("Review evidence must identify kind, reviewer, approved decision, reason and current fingerprint: " + fingerprint);
-        if (kind is "proof" or "proof-set" or "human" && receipt["human"]?.GetValue<bool>() != true)
-            throw new InvalidOperationException("Human decision assertion required; CLI does not authenticate reviewer identity");
+        if (kind is "proof" or "proof-set" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, fingerprint, reviewer, m.CreatedBy);
         if (kind is "rigging" or "animation")
         {
             RequireStage("finish");
@@ -1002,7 +1004,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         stage.Fingerprint = Fingerprint(stage.Inputs.Keys);
         m.Stages["guided"] = stage;
         m.Stages.Remove("review");
-        m.Approvals.RemoveAll(a => a.Kind is "independent" or "human" or "rigging" or "animation");
+        m.Approvals.RemoveAll(a => a.Kind is "independent" or "human" or "final-model" or "rigging" or "animation");
         m.History.Add(new()
         {
             ["event"] = "guided-subject-work",
@@ -1077,7 +1079,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         ValidateBrief(w.Load<JsonObject>(m.Brief));
         RequireStage("review");
         RequireApproval("independent");
-        RequireApproval("human");
+        RequireApproval(FinalApprovalKind);
         var recipe = w.Load<JsonObject>(m.Recipe);
         if (recipe["riggingRequired"]!.GetValue<bool>())
             RequireApproval("rigging");
