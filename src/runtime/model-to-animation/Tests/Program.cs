@@ -45,7 +45,7 @@ async Task<string> Fingerprint(Dictionary<string, string> options, string kind)
         await Run(options, "status");
     }
     finally { Console.SetOut(old); }
-    return JsonNode.Parse(capture.ToString())!["approvalFingerprints"]![kind]!.GetValue<string>();
+    return JsonNode.Parse(capture.ToString())!["approvalFingerprints"]![kind == "final-model" ? "finalModel" : kind]!.GetValue<string>();
 }
 async Task Approve(Dictionary<string, string> options, string kind, string reviewer = "fixture-human", bool human = true, bool runtime = false, bool revise = false)
 {

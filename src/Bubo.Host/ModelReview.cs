@@ -9,9 +9,10 @@ public sealed record ReviewDecision(JsonObject Receipt, string Sha256)
     public static ReviewDecision Read(string path)
     {
         using var stream = File.OpenRead(path);
-        if (stream.Length is < 2 or > 8 * 1024 * 1024)
+        var length = stream.Length;
+        if (length is < 2 or > 8 * 1024 * 1024)
             throw new InvalidOperationException("Missing or oversized review receipt");
-        var bytes = new byte[(int)stream.Length];
+        var bytes = new byte[(int)length];
         stream.ReadExactly(bytes);
         if (stream.ReadByte() != -1) throw new InvalidOperationException("Review receipt changed while reading");
         // Preserve the original BOM-aware text reader for legacy envelopes.
