@@ -88,7 +88,7 @@ def main():
             manifest = init['manifest']
             preview = invoke(['floor-plan-to-model', 'preview', *common, '--manifest', manifest])
             check('construction-details.svg' in preview['drawings'], name+': complete v2 design includes explicit details')
-            invoke(['floor-plan-to-model', 'build', *common, '--manifest', manifest, '--blender', str(blender)], 'explicit approval')
+            invoke(['floor-plan-to-model', 'build', *common, '--manifest', manifest, '--blender', str(blender)], 'approval of the exact complete v2 architectural package')
             review = {'schemaVersion': 'bubo-floor-plan-review/v1', 'kind': 'whole-building-design', 'decision': 'approved',
                       'human': True, 'reviewer': 'synthetic-real-blender-qa',
                       'reason': 'Synthetic protocol assertion for owned engineering fixtures, not actual human architectural/model acceptance.',

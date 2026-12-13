@@ -146,38 +146,128 @@
         }
       },
       "then": {
-        "properties": {
-          "reviewer": {
+        "oneOf": [
+          {
             "properties": {
-              "effort": {
-                "enum": [
-                  "low",
-                  "medium",
-                  "high",
-                  "xhigh",
-                  "max",
-                  "ultra"
-                ]
+              "reviewer": {
+                "properties": {
+                  "effort": {
+                    "const": "medium"
+                  }
+                }
+              },
+              "workers": {
+                "items": {
+                  "properties": {
+                    "effort": {
+                      "enum": [
+                        "low"
+                      ]
+                    }
+                  }
+                }
               }
             }
           },
-          "workers": {
-            "items": {
-              "properties": {
-                "effort": {
-                  "enum": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max",
-                    "ultra"
-                  ]
+          {
+            "properties": {
+              "reviewer": {
+                "properties": {
+                  "effort": {
+                    "const": "high"
+                  }
+                }
+              },
+              "workers": {
+                "items": {
+                  "properties": {
+                    "effort": {
+                      "enum": [
+                        "low",
+                        "medium"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "properties": {
+              "reviewer": {
+                "properties": {
+                  "effort": {
+                    "const": "xhigh"
+                  }
+                }
+              },
+              "workers": {
+                "items": {
+                  "properties": {
+                    "effort": {
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "properties": {
+              "reviewer": {
+                "properties": {
+                  "effort": {
+                    "const": "max"
+                  }
+                }
+              },
+              "workers": {
+                "items": {
+                  "properties": {
+                    "effort": {
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "properties": {
+              "reviewer": {
+                "properties": {
+                  "effort": {
+                    "const": "ultra"
+                  }
+                }
+              },
+              "workers": {
+                "items": {
+                  "properties": {
+                    "effort": {
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ]
+                    }
+                  }
                 }
               }
             }
           }
-        }
+        ]
       }
     }
   ],

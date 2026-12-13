@@ -50,6 +50,24 @@ public static class ModelReview
             throw new InvalidOperationException("Model review verdict and findings must match the decision");
     }
 
+    public static bool AlreadyRevised(IEnumerable<JsonObject> history, string digest)
+        => history.Any(entry => entry["event"]?.GetValue<string>() == "revision-requested" &&
+            entry["evidenceSha256"]?.GetValue<string>() == digest);
+
+    public static void RequireFresh(IEnumerable<JsonObject> history, string digest, string? invocation)
+    {
+        foreach (var entry in history.Where(e => e["event"]?.GetValue<string>() == "revision-requested"))
+        {
+            if (invocation is not null && string.Equals(entry["reviewer"]?.GetValue<string>(), invocation, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("A revision requires a fresh reviewer invocation");
+            if (entry["revoked"] is not JsonArray revoked) continue;
+            foreach (var approval in revoked)
+                if (approval?["evidenceHash"]?.GetValue<string>() == digest ||
+                    invocation is not null && string.Equals(approval?["reviewer"]?.GetValue<string>(), invocation, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("A revoked review cannot be resubmitted");
+        }
+    }
+
     public static void CheckEnvelope(JsonObject receipt, string kind, string fingerprint, string reviewer, string? creator)
     {
         bool human = receipt["human"]?.GetValue<bool>() == true;

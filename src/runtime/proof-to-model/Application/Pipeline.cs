@@ -79,8 +79,9 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         IEnumerable<string> outputs = kind is "proof" or "proof-set" ? [] : kind == "preprocessing" ? (m.Stages.GetValueOrDefault("preprocess")?.Outputs.Keys ?? Enumerable.Empty<string>()) : m.Stages.Where(p => p.Value.Status == "complete" && (!(kind is "rigging" or "animation") || p.Key != "review")).SelectMany(p => p.Value.Outputs.Keys);
         return Fingerprint(outputs.Append(m.Proof).Append(m.Rights).Append(m.Recipe).Append(m.Toolchain).Concat(PolicyPaths).Concat(MetadataPaths).Concat(IsMultiView ? PreparationPaths() : []));
     }
-    bool Approved(string kind) => m.Approvals.Any(a => a.Kind == kind && a.Fingerprint == ApprovalFingerprint(kind) && File.Exists(w.Resolve(a.Evidence)) && Hash(a.Evidence) == a.EvidenceHash);
-    string FinalApprovalKind => m.Approvals.LastOrDefault(a => a.Kind is "human" or "final-model" && Approved(a.Kind))?.Kind ?? "final-model";
+    bool CurrentApproval(Approval a) => a.Fingerprint == ApprovalFingerprint(a.Kind) && File.Exists(w.Resolve(a.Evidence)) && Hash(a.Evidence) == a.EvidenceHash;
+    bool Approved(string kind) => m.Approvals.Any(a => a.Kind == kind && CurrentApproval(a));
+    string FinalApprovalKind => m.Approvals.LastOrDefault(a => a.Kind is "human" or "final-model" && CurrentApproval(a))?.Kind ?? "final-model";
     void RequireApproval(string kind)
     {
         if (!Approved(kind))
@@ -958,16 +959,29 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         }
         if (kind is "proof" or "proof-set" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
             Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, reviewFingerprint, reviewer, m.CreatedBy);
+        var decisionHash = Hash(evidence);
+        if (revision && Bubo.Host.ModelReview.AlreadyRevised(m.History, decisionHash)) return;
+        Bubo.Host.ModelReview.RequireFresh(m.History, decisionHash, receipt["modelReview"] is null ? null : reviewer);
         if (revision)
         {
+            bool Revoke(Approval a) => kind switch
+            {
+                "proof" or "proof-set" => true,
+                "preprocessing" => a.Kind is not ("proof" or "proof-set"),
+                "rigging" => a.Kind is "rigging" or "animation" or "independent" or "human" or "final-model",
+                "animation" => a.Kind is "animation" or "independent" or "human" or "final-model",
+                "independent" => a.Kind is "independent" or "human" or "final-model",
+                _ => a.Kind is "human" or "final-model"
+            };
+            var revoked = m.Approvals.Where(Revoke).Select(a => new { reviewer = a.Reviewer, evidence = a.Evidence, evidenceHash = a.EvidenceHash });
             m.History.Add(new JsonObject {
                 ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
                 ["fingerprint"] = reviewFingerprint, ["evidence"] = evidence, ["evidenceSha256"] = Hash(evidence),
                 ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
-                ["priorApprovals"] = System.Text.Json.JsonSerializer.SerializeToNode(m.Approvals),
+                ["revoked"] = System.Text.Json.JsonSerializer.SerializeToNode(revoked),
                 ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
             });
-            m.Approvals.RemoveAll(a => kind is "proof" or "proof-set" || a.Kind is "independent" or "human" or "final-model" || a.Kind == kind);
+            m.Approvals.RemoveAll(Revoke);
             Save();
             return;
         }

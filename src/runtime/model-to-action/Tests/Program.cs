@@ -264,8 +264,11 @@ try
     w.Save(swappedPath, swapped);
     testArgs["evidence"] = swappedPath;
     await Reject(() => Run(testArgs, "record"), "a model verdict cannot be attached to a different runtime evidence packet");
+    var oldPass = State(testArgs).Approvals.Last(a => a.Kind == "final-model");
     await Approve(testArgs, "final-model", "fixture-revision", runtime: false, revise: true);
     await Reject(() => Run(testArgs, "promote"), "recorded revision revokes the earlier final verdict");
+    testArgs["reviewer"] = oldPass.Reviewer; testArgs["evidence"] = oldPass.Evidence;
+    await Reject(() => Run(testArgs, "record"), "a delayed retry cannot restore a revoked pass");
     await Approve(testArgs, "final-model", "fixture-followup");
     await Run(testArgs, "promote");
     var promoted = w.Load<JsonObject>("assets/models/action-fixture/action-package.json");

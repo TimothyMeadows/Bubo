@@ -34,16 +34,21 @@ public sealed partial class Pipeline
             Require("review");
             Validate();
         }
+        var decisionHash = HashFile(evidence);
+        if (revision && Bubo.Host.ModelReview.AlreadyRevised(m.History, decisionHash)) return;
+        Bubo.Host.ModelReview.RequireFresh(m.History, decisionHash, receipt["modelReview"] is null ? null : reviewer);
         if (revision)
         {
+            bool Revoke(Approval a) => kind == "rig" || kind == "motion" && a.Kind != "rig" || a.Kind == kind || a.Kind is "human" or "final-model";
+            var revoked = m.Approvals.Where(Revoke).Select(a => new { reviewer = a.Reviewer, evidence = a.Evidence, evidenceHash = a.EvidenceHash });
             m.History.Add(new JsonObject {
                 ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
                 ["fingerprint"] = fingerprint, ["evidence"] = evidence, ["evidenceSha256"] = HashFile(evidence),
                 ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
-                ["priorApprovals"] = System.Text.Json.JsonSerializer.SerializeToNode(m.Approvals),
+                ["revoked"] = System.Text.Json.JsonSerializer.SerializeToNode(revoked),
                 ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
             });
-            m.Approvals.RemoveAll(a => kind == "rig" || kind == "motion" && a.Kind != "rig" || a.Kind == kind || a.Kind is "human" or "final-model");
+            m.Approvals.RemoveAll(Revoke);
             Save();
             return;
         }
