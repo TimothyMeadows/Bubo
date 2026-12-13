@@ -34,7 +34,7 @@ public sealed partial class Pipeline
         else
         {
             Require("review");
-            Validate(revision ? Revoke : null);
+            Validate(checkApprovals: !revision);
         }
         var decisionHash = captured.Sha256;
         if (revision && Bubo.Host.ModelReview.AlreadyRevised(m.History, decisionHash)) return;
@@ -112,7 +112,6 @@ public sealed partial class Pipeline
         foreach (var kind in new[] { "rig", "motion", "independent", finalKind })
             RequireApproval(kind);
         var accepted = m.Approvals.Last(approval => approval.Kind == finalKind && approval.Fingerprint == Fingerprint(finalKind));
-        ValidateRuntimeAcceptance(LoadObject(accepted.Evidence));
         var destination = Relative(w, Need("destination"));
         if (!destination.StartsWith("assets/models/", StringComparison.Ordinal) || Directory.Exists(w.Resolve(destination)) || File.Exists(w.Resolve(destination)))
             throw new InvalidOperationException("Promotion requires a new assets/models/... destination");
@@ -164,6 +163,7 @@ public sealed partial class Pipeline
             }
             VerifyHashes(m.Originals);
             VerifyHashes(m.SourceInputs);
+            foreach (var approval in m.Approvals) ValidateApproval(approval);
             Directory.CreateDirectory(Path.GetDirectoryName(w.ResolveWrite(destination))!);
             Directory.Move(w.ResolveWrite(temporary), w.ResolveWrite(destination));
             m.History.Add(new()

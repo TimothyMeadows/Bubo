@@ -19,7 +19,7 @@ public sealed record ReviewDecision(JsonObject Receipt, string Sha256)
         return FromBytes(bytes, data =>
         {
             using var reader = new StreamReader(new MemoryStream(data));
-            return JsonNode.Parse(reader.ReadToEnd())?.AsObject() ?? throw new InvalidOperationException("Invalid review receipt");
+            return JsonNode.Parse(reader.ReadToEnd(), new JsonNodeOptions { PropertyNameCaseInsensitive = true })?.AsObject() ?? throw new InvalidOperationException("Invalid review receipt");
         });
     }
 
@@ -81,10 +81,11 @@ public static class ModelReview
 
     public static void RequireFresh(IEnumerable<JsonObject> history, string digest, string? invocation, bool matchesCurrentApproval)
     {
-        if (invocation is not null && !matchesCurrentApproval && history.Any(entry =>
+        if (!matchesCurrentApproval && history.Any(entry =>
                 entry["event"]?.GetValue<string>() == "approval" &&
-                string.Equals(entry["reviewer"]?.GetValue<string>(), invocation, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidOperationException("A superseded reviewer invocation cannot be resubmitted");
+                (entry["evidenceSha256"]?.GetValue<string>() == digest || invocation is not null &&
+                    string.Equals(entry["reviewer"]?.GetValue<string>(), invocation, StringComparison.OrdinalIgnoreCase))))
+            throw new InvalidOperationException("A superseded decision cannot be resubmitted");
         foreach (var entry in history.Where(e => e["event"]?.GetValue<string>() == "revision-requested"))
         {
             if (invocation is not null && string.Equals(entry["reviewer"]?.GetValue<string>(), invocation, StringComparison.OrdinalIgnoreCase))

@@ -338,7 +338,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         var captured=JsonNode.Parse(bytes)?.AsObject()??throw new InvalidOperationException("Invalid immutable mechanical package");
         return MechanicalAdmission.VerifyToolchain(captured,m.Blender,m.BlenderSha256,cancellation);
     }
-    void Validate(Predicate<Approval>? revoking = null)
+    void Validate(bool checkApprovals = true)
     {
         foreach (var pair in m.Stages)
         {
@@ -348,17 +348,19 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
             for (var i = 0; i < index; i++)
                 Require(Order[i]);
         }
-        foreach (var approval in m.Approvals)
+        if (checkApprovals)
         {
-            if (revoking?.Invoke(approval) == true) continue;
-            if (approval.Fingerprint != Fingerprint(approval.Kind) || !File.Exists(w.Resolve(approval.Evidence)) || HashFile(approval.Evidence) != approval.EvidenceHash)
-                throw new InvalidOperationException("Stale recorded approval: " + approval.Kind);
-            if (approval.Kind is "human" or "final-model")
-                ValidateRuntimeAcceptance(LoadObject(approval.Evidence));
+            foreach (var approval in m.Approvals) ValidateApproval(approval);
+            if (m.Stages.ContainsKey("motion")) RequireApproval("rig");
         }
-        if (m.Stages.ContainsKey("motion"))
-            RequireApproval("rig");
         if (m.Stages.ContainsKey("export"))
             ValidatePackage(LoadObject(Artifact("export", "package")), Require("export"));
+    }
+    void ValidateApproval(Approval approval)
+    {
+        var decision = Bubo.Host.ReviewDecision.Read(w.Resolve(approval.Evidence));
+        if (approval.Fingerprint != Fingerprint(approval.Kind) || decision.Sha256 != approval.EvidenceHash)
+            throw new InvalidOperationException("Stale recorded approval: " + approval.Kind);
+        if (approval.Kind is "human" or "final-model") ValidateRuntimeAcceptance(decision.Receipt);
     }
 }

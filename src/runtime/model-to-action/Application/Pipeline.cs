@@ -157,7 +157,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         {
             if (m.SchemaVersion == "hephaera-model-action/v2")
                 foreach (var approval in m.Approvals.Where(item => item.Kind is "independent" or "human" or "final-model"))
-                { if (HashFile(approval.Evidence) != approval.EvidenceHash) throw new InvalidOperationException("Runtime review receipt changed"); ValidateRuntime(LoadObject(approval.Evidence), cancellation); }
+                    ValidateApproval(approval, cancellation);
             var hash = Fingerprint(); Console.WriteLine(JsonSerializer.Serialize(new { manifest = m, approvalFingerprints = new { action = hash, independent = hash, human = hash, finalModel = hash } }, Workspace.Json)); return;
         }
         if (command == "doctor")
