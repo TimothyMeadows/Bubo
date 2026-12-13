@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bubo:schema:schematic-design-review:v1",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": "bubo-schematic-review/v1"
+    },
+    "kind": {
+      "const": "whole-assembly-design"
+    },
+    "decision": {
+      "enum": [
+        "approved",
+        "rejected"
+      ]
+    },
+    "human": {
+      "type": "boolean"
+    },
+    "reviewer": {
+      "type": "string",
+      "pattern": "\\S",
+      "maxLength": 160
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "\\S",
+      "minLength": 8,
+      "maxLength": 4096
+    },
+    "asset": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "designSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "designFingerprint": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "reviewedArtifacts": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
+      }
+    },
+    "modelReview": {
+      "anyOf": [
+        {
+          "$ref": "urn:bubo:schema:model-review:v1"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "kind",
+    "decision",
+    "human",
+    "reviewer",
+    "reason",
+    "asset",
+    "version",
+    "designSha256",
+    "designFingerprint",
+    "reviewedArtifacts"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "$ref": "urn:bubo:schema:model-review:v1#/$defs/envelope"
+    },
+    {
+      "if": {
+        "properties": {
+          "human": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "modelReview"
+        ],
+        "properties": {
+          "modelReview": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  ]
+}

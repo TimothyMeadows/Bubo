@@ -15,17 +15,44 @@ public sealed partial class Pipeline
             throw new InvalidOperationException("Reviewer required");
         var evidence = Relative(w, Need("evidence"));
         RequireEvidence(evidence);
-        var receipt = LoadObject(evidence);
-        if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || Text(receipt, "decision") != "approved" || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != Fingerprint(kind))
+        var captured = Bubo.Host.ReviewDecision.Read(w.Resolve(evidence));
+        var receipt = captured.Receipt;
+        var fingerprint = Fingerprint(kind);
+        var decision = receipt["decision"]?.GetValue<string>();
+        bool revision = decision == "rejected" && receipt["modelReview"] is JsonObject && receipt["human"]?.GetValue<bool>() == false;
+        if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || (decision != "approved" && !revision) || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != fingerprint)
             throw new InvalidOperationException("Approval receipt does not bind current kind, reviewer, reason and fingerprint");
         if (kind is "rig" or "motion" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
-            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, Fingerprint(kind), reviewer, m.Actor);
+        {
+            var reviewedFingerprint = kind == "final-model"
+                ? Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(w, TaskPrefix, receipt, fingerprint) : fingerprint;
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, reviewedFingerprint, reviewer, m.Actor);
+        }
+        bool Revoke(Approval a) => kind == "rig" || kind == "motion" && a.Kind != "rig" || a.Kind == kind || a.Kind is "human" or "final-model";
         if (kind == "rig")
             Require("rig");
         else
         {
             Require("review");
-            Validate();
+            Validate(checkApprovals: !revision);
+        }
+        var decisionHash = captured.Sha256;
+        if (revision && Bubo.Host.ModelReview.AlreadyRevised(m.History, decisionHash)) return;
+        Bubo.Host.ModelReview.RequireFresh(m.History, decisionHash, receipt["modelReview"] is null ? null : reviewer,
+            m.Approvals.Any(a => a.Kind == kind && a.EvidenceHash == decisionHash && a.Reviewer == reviewer));
+        if (revision)
+        {
+            var revoked = m.Approvals.Where(Revoke).Select(a => new { reviewer = a.Reviewer, evidence = a.Evidence, evidenceHash = a.EvidenceHash });
+            m.History.Add(new JsonObject {
+                ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
+                ["fingerprint"] = fingerprint, ["evidence"] = evidence, ["evidenceSha256"] = captured.Sha256,
+                ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
+                ["revoked"] = System.Text.Json.JsonSerializer.SerializeToNode(revoked),
+                ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
+            });
+            m.Approvals.RemoveAll(Revoke);
+            Save();
+            return;
         }
         if (kind == "independent")
         {
@@ -40,10 +67,10 @@ public sealed partial class Pipeline
             ValidateRuntimeAcceptance(receipt);
         }
         m.Approvals.RemoveAll(a => a.Kind == kind);
-        m.Approvals.Add(new Approval(kind, reviewer, evidence, HashFile(evidence), Fingerprint(kind), DateTimeOffset.UtcNow));
+        m.Approvals.Add(new Approval(kind, reviewer, evidence, captured.Sha256, fingerprint, DateTimeOffset.UtcNow));
         m.History.Add(new()
         {
-            ["event"] = "approval",
+            ["event"] = "approval", ["evidenceSha256"] = decisionHash,
             ["kind"] = kind,
             ["reviewer"] = reviewer,
             ["evidence"] = evidence,
@@ -53,6 +80,12 @@ public sealed partial class Pipeline
     }
     void ValidateRuntimeAcceptance(JsonObject receipt)
     {
+        if (receipt["modelReview"] is JsonObject)
+        {
+            var kind = Text(receipt, "kind");
+            var subject = Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(w, TaskPrefix, receipt, Fingerprint(kind));
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, subject, Text(receipt, "reviewer"), m.Actor);
+        }
         var runtime = receipt["runtime"]?.AsObject() ?? throw new InvalidOperationException("Human runtime acceptance requires actual selected-engine evidence");
         if (Text(runtime, "status") != "passed" || Text(runtime, "engine") != Text(m.Engine, "effectiveEngine") || Text(runtime, "modelSha256") != HashFile(Artifact("export", "glb")) || Text(runtime, "packageSha256") != HashFile(Artifact("export", "package")))
             throw new InvalidOperationException("Runtime acceptance conflicts with current engine/export identities");
@@ -75,11 +108,10 @@ public sealed partial class Pipeline
         Validate();
         foreach (var name in Order)
             Require(name);
-        var finalKind = Approved("final-model") ? "final-model" : "human";
+        var finalKind = m.Approvals.LastOrDefault(a => a.Kind is "human" or "final-model" && Approved(a.Kind))?.Kind ?? "final-model";
         foreach (var kind in new[] { "rig", "motion", "independent", finalKind })
             RequireApproval(kind);
         var accepted = m.Approvals.Last(approval => approval.Kind == finalKind && approval.Fingerprint == Fingerprint(finalKind));
-        ValidateRuntimeAcceptance(LoadObject(accepted.Evidence));
         var destination = Relative(w, Need("destination"));
         if (!destination.StartsWith("assets/models/", StringComparison.Ordinal) || Directory.Exists(w.Resolve(destination)) || File.Exists(w.Resolve(destination)))
             throw new InvalidOperationException("Promotion requires a new assets/models/... destination");
@@ -131,6 +163,7 @@ public sealed partial class Pipeline
             }
             VerifyHashes(m.Originals);
             VerifyHashes(m.SourceInputs);
+            foreach (var approval in m.Approvals) ValidateApproval(approval);
             Directory.CreateDirectory(Path.GetDirectoryName(w.ResolveWrite(destination))!);
             Directory.Move(w.ResolveWrite(temporary), w.ResolveWrite(destination));
             m.History.Add(new()

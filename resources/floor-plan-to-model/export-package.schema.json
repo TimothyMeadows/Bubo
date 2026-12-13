@@ -417,6 +417,16 @@
           },
           "minItems": 1,
           "maxItems": 4096
+        },
+        "modelReview": {
+          "anyOf": [
+            {
+              "$ref": "urn:bubo:schema:model-review:v1"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -467,6 +477,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "urn:bubo:schema:model-review:v1#/$defs/envelope"
         }
       ]
     }

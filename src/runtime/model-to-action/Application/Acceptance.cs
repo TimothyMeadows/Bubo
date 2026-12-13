@@ -5,7 +5,7 @@ namespace Hephaera.ModelAction.Application;
 
 public sealed partial class Pipeline
 {
-    void Validate(CancellationToken cancellation = default)
+    void Validate(CancellationToken cancellation = default, bool checkApprovals = true)
     {
         foreach (var (name, stage) in m.Stages)
         {
@@ -14,25 +14,63 @@ public sealed partial class Pipeline
         }
         if (m.Stages.TryGetValue("export", out var export)) ValidatePackage(LoadObject(export.Artifacts["package"]), export, cancellation);
         if (m.Stages.TryGetValue("review", out var review)) ValidateReview(LoadObject(review.Artifacts["reviewReport"]), review, Plan(cancellation));
-        foreach (var approval in m.Approvals)
+        if (checkApprovals)
+            foreach (var approval in m.Approvals) ValidateApproval(approval, cancellation);
+    }
+    void ValidateApproval(Approval approval, CancellationToken cancellation)
+    {
+        var decision = ReadDecision(approval.Evidence, approval.Kind, cancellation);
+        if (approval.Fingerprint != Fingerprint() || decision.Sha256 != approval.EvidenceHash) throw new InvalidOperationException("Stale action approval");
+        if (approval.Kind is "human" or "final-model" || m.SchemaVersion == "hephaera-model-action/v2" && approval.Kind == "independent") ValidateRuntime(decision.Receipt, cancellation);
+    }
+    Bubo.Host.ReviewDecision ReadDecision(string evidence, string kind, CancellationToken cancellation)
+    {
+        if (m.SchemaVersion == "hephaera-model-action/v2")
         {
-            if (approval.Fingerprint != Fingerprint() || HashFile(approval.Evidence) != approval.EvidenceHash) throw new InvalidOperationException("Stale action approval");
-            if (approval.Kind is "human" or "final-model" || m.SchemaVersion == "hephaera-model-action/v2" && approval.Kind == "independent") ValidateRuntime(LoadObject(approval.Evidence), cancellation);
+            var bytes = ActionEffectDependencies.Read(w, evidence, ActionEffectDependencies.MaximumJsonBytes, cancellation);
+            return Bubo.Host.ReviewDecision.FromBytes(bytes, data => ActionEffectDependencies.ParseRuntimeData<JsonObject>(data,
+                kind == "action" ? ActionRuntimeDataKind.ActionReceipt : ActionRuntimeDataKind.RuntimeAcceptanceReceipt));
         }
+        return Bubo.Host.ReviewDecision.Read(w.Resolve(evidence));
     }
     void Record(CancellationToken cancellation = default)
     {
         var kind = Need("kind"); var reviewer = Need("reviewer");
         if (kind is not ("action" or "independent" or "human" or "final-model") || string.IsNullOrWhiteSpace(reviewer)) throw new InvalidOperationException("Select action, independent or human review with a reviewer");
         var evidence = Relative(w, Need("evidence")); RequireEvidence(evidence);
-        var receipt = m.SchemaVersion == "hephaera-model-action/v2"
-            ? ActionEffectDependencies.ParseRuntimeData<JsonObject>(ActionEffectDependencies.Read(w, evidence, ActionEffectDependencies.MaximumJsonBytes, cancellation),
-                kind == "action" ? ActionRuntimeDataKind.ActionReceipt : ActionRuntimeDataKind.RuntimeAcceptanceReceipt)
-            : LoadObject(evidence);
-        Require("review"); Validate(cancellation);
-        if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || Text(receipt, "decision") != "approved" || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != Fingerprint()) throw new InvalidOperationException("Review receipt must bind current kind/reviewer/fingerprint/reason");
+        var captured = ReadDecision(evidence, kind, cancellation);
+        var receipt = captured.Receipt;
+        var fingerprint = Fingerprint();
+        var decision = receipt["decision"]?.GetValue<string>();
+        bool revision = decision == "rejected" && receipt["modelReview"] is JsonObject && receipt["human"]?.GetValue<bool>() == false;
+        if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || (decision != "approved" && !revision) || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != fingerprint) throw new InvalidOperationException("Review receipt must bind current kind/reviewer/fingerprint/reason");
         if (kind is "action" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
-            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, Fingerprint(), reviewer, m.Actor);
+        {
+            var reviewedFingerprint = kind == "final-model" || kind == "independent" && m.SchemaVersion == "hephaera-model-action/v2"
+                ? Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(w, TaskPrefix, receipt, fingerprint) : fingerprint;
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, reviewedFingerprint, reviewer, m.Actor);
+        }
+        bool Revoke(Approval a) => kind == "action" || a.Kind == kind || a.Kind is "human" or "final-model";
+        Require("review");
+        Validate(cancellation, checkApprovals: !revision);
+        var decisionHash = captured.Sha256;
+        if (revision && Bubo.Host.ModelReview.AlreadyRevised(m.History, decisionHash)) return;
+        Bubo.Host.ModelReview.RequireFresh(m.History, decisionHash, receipt["modelReview"] is null ? null : reviewer,
+            m.Approvals.Any(a => a.Kind == kind && a.EvidenceHash == decisionHash && a.Reviewer == reviewer));
+        if (revision)
+        {
+            var revoked = m.Approvals.Where(Revoke).Select(a => new { reviewer = a.Reviewer, evidence = a.Evidence, evidenceHash = a.EvidenceHash });
+            m.History.Add(new JsonObject {
+                ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
+                ["fingerprint"] = fingerprint, ["evidence"] = evidence, ["evidenceSha256"] = captured.Sha256,
+                ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
+                ["revoked"] = System.Text.Json.JsonSerializer.SerializeToNode(revoked),
+                ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
+            });
+            m.Approvals.RemoveAll(Revoke);
+            Save();
+            return;
+        }
         if (kind == "independent")
         {
             RequireApproval("action");
@@ -41,11 +79,16 @@ public sealed partial class Pipeline
         }
         if (kind is "human" or "final-model") { RequireApproval("action"); RequireApproval("independent"); ValidateRuntime(receipt, cancellation); }
         m.Approvals.RemoveAll(approval => approval.Kind == kind);
-        m.Approvals.Add(new Approval(kind, reviewer, evidence, HashFile(evidence), Fingerprint(), DateTimeOffset.UtcNow));
-        m.History.Add(new JsonObject { ["event"] = "approval", ["kind"] = kind, ["reviewer"] = reviewer, ["evidence"] = evidence, ["timestamp"] = DateTimeOffset.UtcNow.ToString("O") }); Save();
+        m.Approvals.Add(new Approval(kind, reviewer, evidence, captured.Sha256, fingerprint, DateTimeOffset.UtcNow));
+        m.History.Add(new JsonObject { ["event"] = "approval", ["evidenceSha256"] = decisionHash, ["kind"] = kind, ["reviewer"] = reviewer, ["evidence"] = evidence, ["timestamp"] = DateTimeOffset.UtcNow.ToString("O") }); Save();
     }
     void ValidateRuntime(JsonObject receipt, CancellationToken cancellation = default)
     {
+        if (receipt["modelReview"] is JsonObject)
+        {
+            var subject = Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(w, TaskPrefix, receipt, Fingerprint());
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, Text(receipt, "kind"), subject, Text(receipt, "reviewer"), m.Actor);
+        }
         if (m.SchemaVersion == "hephaera-model-action/v2")
         {
             var package = LoadObject(Artifact("export", "package"));
@@ -68,9 +111,9 @@ public sealed partial class Pipeline
     void Promote(CancellationToken cancellation = default)
     {
         Validate(cancellation); foreach (var stage in Order) Require(stage);
-        var finalKind = m.Approvals.Any(a => a.Kind == "final-model") ? "final-model" : "human";
+        var finalKind = m.Approvals.LastOrDefault(a => a.Kind is "human" or "final-model")?.Kind ?? "final-model";
         foreach (var kind in new[] { "action", "independent", finalKind }) RequireApproval(kind);
-        var accepted = m.Approvals.Last(approval => approval.Kind == finalKind); ValidateRuntime(LoadObject(accepted.Evidence), cancellation);
+        var accepted = m.Approvals.Last(approval => approval.Kind == finalKind);
         var version2 = m.SchemaVersion == "hephaera-model-action/v2";
         if (version2) ValidatePromotedEffectSources(LoadObject(Artifact("export", "package")), EffectCatalog(cancellation));
         var destination = Relative(w, Need("destination"));
@@ -126,15 +169,12 @@ public sealed partial class Pipeline
                 ActionEffectDependencies.ValidateRuntimeClosure(w, package, temporary, cancellation);
                 ActionEffectDependencies.VerifyInventory(w, temporary, promotedFiles, cancellation);
             }
-            else w.Save(temporary + "/promotion.json", new { schemaVersion = 1, sourceManifest = path, sourcePackage = Artifact("export", "package"), sourcePackageSha256 = originalHash, promotedPackageSha256 = HashFile(temporary + "/action-package.json"), approvals = m.Approvals, note = "Model/source/motion paths explicitly rebound; source ancestry and human runtime evidence retained" });
+            else w.Save(temporary + "/promotion.json", new { schemaVersion = 1, sourceManifest = path, sourcePackage = Artifact("export", "package"), sourcePackageSha256 = originalHash, promotedPackageSha256 = HashFile(temporary + "/action-package.json"), approvals = m.Approvals, note = "Model/source/motion paths explicitly rebound; source ancestry and runtime review evidence retained" });
             VerifyHashes(m.Originals); VerifyHashes(m.SourceInputs); VerifyHashes(m.BaselineInputs, true);
             foreach (var stage in m.Stages.Values) { VerifyHashes(stage.Inputs); VerifyHashes(stage.Outputs); VerifyHashes(stage.ExternalInputs, true); }
             if (version2)
             {
                 ValidatePromotedEffectSources(LoadObject(Artifact("export", "package")), EffectCatalog(cancellation));
-                foreach (var approval in m.Approvals)
-                    if (HashFile(approval.Evidence) != approval.EvidenceHash || approval.Fingerprint != Fingerprint()) throw new InvalidOperationException("Current approval changed during V2 promotion");
-                ValidateRuntime(LoadObject(accepted.Evidence), cancellation);
                 foreach (var copy in copies)
                 {
                     var target = temporary + Text(copy, "destination")[destination.Length..];
@@ -147,6 +187,7 @@ public sealed partial class Pipeline
                 VerifyHashes(m.Originals); VerifyHashes(m.SourceInputs); VerifyHashes(m.BaselineInputs, true);
                 foreach (var stage in m.Stages.Values) { VerifyHashes(stage.Inputs); VerifyHashes(stage.Outputs); VerifyHashes(stage.ExternalInputs, true); }
             }
+            foreach (var approval in m.Approvals) ValidateApproval(approval, cancellation);
             cancellation.ThrowIfCancellationRequested();
             Directory.CreateDirectory(Path.GetDirectoryName(w.ResolveWrite(destination))!); Directory.Move(w.ResolveWrite(temporary), w.ResolveWrite(destination));
             m.History.Add(new JsonObject { ["event"] = "promoted", ["destination"] = destination, ["sourcePackageSha256"] = originalHash, ["promotedPackageSha256"] = HashFile(destination + "/action-package.json"), ["timestamp"] = DateTimeOffset.UtcNow.ToString("O") }); Save();

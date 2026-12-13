@@ -45,9 +45,9 @@ async Task<string> Fingerprint(Dictionary<string, string> options, string kind)
         await Run(options, "status");
     }
     finally { Console.SetOut(old); }
-    return JsonNode.Parse(capture.ToString())!["approvalFingerprints"]![kind]!.GetValue<string>();
+    return JsonNode.Parse(capture.ToString())!["approvalFingerprints"]![kind == "final-model" ? "finalModel" : kind]!.GetValue<string>();
 }
-async Task Approve(Dictionary<string, string> options, string kind, string reviewer = "fixture-human", bool human = true, bool runtime = false)
+async Task Approve(Dictionary<string, string> options, string kind, string reviewer = "fixture-human", bool human = true, bool runtime = false, bool revise = false)
 {
     var state = State(options);
     var receipt = new JsonObject { ["kind"] = kind, ["reviewer"] = reviewer, ["human"] = human, ["decision"] = "approved", ["reason"] = "SYNTHETIC TEST RECEIPT; no actual human, tool, gameplay or visual acceptance", ["fingerprint"] = await Fingerprint(options, kind) };
@@ -66,7 +66,26 @@ async Task Approve(Dictionary<string, string> options, string kind, string revie
         }
         receipt["runtime"] = new JsonObject { ["status"] = "passed", ["engine"] = "THREEJS", ["modelSha256"] = Workspace.Hash(w.Resolve(state.Stages["export"].Artifacts["glb"])), ["packageSha256"] = Workspace.Hash(w.Resolve(state.Stages["export"].Artifacts["package"])), ["evidence"] = proofs };
     }
-    var path = ".hephaera/.cache/tasks/motion-tests/reviews/" + state.Asset + "-" + kind + ".json";
+    if (kind == "final-model")
+    {
+        receipt["human"] = false;
+        receipt["decision"] = revise ? "rejected" : "approved";
+        var subject = kind + "/" + receipt["fingerprint"]!.GetValue<string>();
+        if (receipt["runtime"] is JsonObject packet)
+        {
+            var snapshot = ".hephaera/.cache/tasks/motion-tests/reviews/" + reviewer + "-runtime.json";
+            w.Save(snapshot, packet);
+            receipt["reviewedRuntimePath"] = snapshot;
+            subject += "/" + Workspace.Hash(w.Resolve(snapshot));
+        }
+        receipt["modelReview"] = JsonSerializer.SerializeToNode(new {
+            schemaVersion = "hephaera-model-review/v1", subject,
+            workers = new[] { new { id = "worker", model = "fixture", effort = "low" } },
+            reviewer = new { id = reviewer, model = "fixture", effort = "high", mode = "higher-effort" },
+            verdict = revise ? "revise" : "pass", findings = revise ? new[] { "Restore missing capture" } : Array.Empty<string>(), summary = "Synthetic motion review"
+        });
+    }
+    var path = ".hephaera/.cache/tasks/motion-tests/reviews/" + state.Asset + "-" + kind + "-" + Guid.NewGuid().ToString("N") + ".json";
     w.Save(path, receipt);
     options["kind"] = kind;
     options["reviewer"] = reviewer;
@@ -188,6 +207,22 @@ try
     File.AppendAllText(w.Resolve(humanReceipt), " ");
     await Reject(() => Run(options, "validate"), "edited human evidence becomes stale");
     File.WriteAllBytes(w.Resolve(humanReceipt), humanBytes);
+    await Approve(options, "final-model", "first-pass", runtime: true);
+    var firstFinal = State(options).Approvals.Single(a => a.Kind == "final-model");
+    await Approve(options, "final-model", "second-pass", runtime: true);
+    var lastFinal = State(options).Approvals.Single(a => a.Kind == "final-model");
+    var capture = w.Resolve(w.Load<JsonObject>(lastFinal.Evidence)["runtime"]!["evidence"]![1]!["path"]!.GetValue<string>());
+    var captureBytes = File.ReadAllBytes(capture);
+    File.Delete(capture);
+    await Approve(options, "final-model", "missing-capture", revise: true);
+    File.WriteAllBytes(capture, captureBytes);
+    foreach (var previous in new[] { firstFinal, lastFinal })
+    {
+        options["reviewer"] = previous.Reviewer; options["evidence"] = previous.Evidence;
+        await Reject(() => Run(options, "record"), "superseded or revoked motion pass cannot re-enter after revision");
+    }
+    await Approve(options, "final-model", "fresh-motion-review", runtime: true);
+    await Run(options, "validate");
     var failure = await New("native-failure");
     await Ready(failure);
     fake.Mode = "exit-after-output";

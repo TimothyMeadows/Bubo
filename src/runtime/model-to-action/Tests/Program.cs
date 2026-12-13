@@ -45,18 +45,19 @@ async Task<string> Fingerprint(Dictionary<string, string> settings)
     return JsonNode.Parse(output.ToString())!["approvalFingerprints"]!["action"]!.GetValue<string>();
 }
 async Task Ready(Dictionary<string, string> settings) { foreach (var stage in new[] { "inspect", "compose", "export", "review" }) await Run(settings, stage); }
-async Task Approve(Dictionary<string, string> settings, string kind, string reviewer = "fixture-human", bool runtime = true)
+async Task Approve(Dictionary<string, string> settings, string kind, string reviewer = "fixture-human", bool runtime = true, bool revise = false)
 {
     var manifest = State(settings);
     var receipt = new JsonObject { ["kind"] = kind, ["reviewer"] = reviewer, ["decision"] = "approved", ["human"] = true, ["reason"] = "SYNTHETIC controlled test receipt; no human/gameplay/art acceptance", ["fingerprint"] = await Fingerprint(settings) };
     if (kind == "final-model")
     {
         receipt["human"] = false;
+        receipt["decision"] = revise ? "rejected" : "approved";
         receipt["modelReview"] = JsonSerializer.SerializeToNode(new {
             schemaVersion = "hephaera-model-review/v1", subject = kind + "/" + receipt["fingerprint"]!.GetValue<string>(),
             workers = new[] { new { id = "worker", model = "fixture", effort = "low" } },
             reviewer = new { id = reviewer, model = "fixture", effort = "high", mode = "higher-effort" },
-            verdict = "pass", findings = Array.Empty<string>(), summary = "Synthetic integration fixture"
+            verdict = revise ? "revise" : "pass", findings = revise ? new[] { "Fix frame sampling" } : Array.Empty<string>(), summary = "Synthetic integration fixture"
         });
     }
     if (kind is "human" or "final-model" && runtime)
@@ -73,7 +74,14 @@ async Task Approve(Dictionary<string, string> settings, string kind, string revi
         }
         receipt["runtime"] = new JsonObject { ["status"] = "passed", ["engine"] = "THREEJS", ["modelSha256"] = Workspace.Hash(w.Resolve(manifest.Stages["export"].Artifacts["glb"])), ["packageSha256"] = Workspace.Hash(w.Resolve(manifest.Stages["export"].Artifacts["package"])), ["evidence"] = records };
     }
-    var path = ".hephaera/.cache/tasks/fixture/reviews/" + manifest.Asset + "-" + kind + ".json";
+    if (kind == "final-model" && receipt["runtime"] is JsonObject reviewedRuntime)
+    {
+        var snapshot = ".hephaera/.cache/tasks/fixture/reviews/runtime-" + Guid.NewGuid().ToString("N") + ".json";
+        w.Save(snapshot, reviewedRuntime);
+        receipt["reviewedRuntimePath"] = snapshot;
+        receipt["modelReview"]!["subject"] = kind + "/" + receipt["fingerprint"]!.GetValue<string>() + "/" + Workspace.Hash(w.Resolve(snapshot));
+    }
+    var path = ".hephaera/.cache/tasks/fixture/reviews/" + manifest.Asset + "-" + kind + "-" + Guid.NewGuid().ToString("N") + ".json";
     w.Save(path, receipt);
     settings["kind"] = kind;
     settings["reviewer"] = reviewer;
@@ -249,6 +257,50 @@ try
     await Approve(testArgs, "independent", "fixture-independent");
     await Reject(() => Approve(testArgs, "human", runtime: false), "human runtime acceptance cannot omit engine artifacts");
     await Approve(testArgs, "final-model", "fixture-review-model");
+    var swapped = w.Load<JsonObject>(testArgs["evidence"]);
+    var reviewedPath = w.Resolve(swapped["reviewedRuntimePath"]!.GetValue<string>());
+    var originalPacket = File.ReadAllBytes(reviewedPath);
+    File.AppendAllText(reviewedPath, " ");
+    await Reject(() => Run(testArgs, "validate"), "changed reviewed snapshot bytes invalidate runtime acceptance");
+    File.Delete(reviewedPath);
+    await Reject(() => Run(testArgs, "promote"), "promotion cannot consume a missing reviewed runtime snapshot");
+    File.WriteAllBytes(reviewedPath, originalPacket);
+    var wrongKeys = JsonNode.Parse(swapped["runtime"]!.ToJsonString())!.AsObject();
+    wrongKeys.Remove("evidence");
+    wrongKeys["STATUS"] = wrongKeys["status"]!.DeepClone();
+    File.WriteAllText(reviewedPath, wrongKeys.ToJsonString());
+    var capturedReceipt = Bubo.Host.ReviewDecision.Read(w.Resolve(testArgs["evidence"])).Receipt;
+    await Reject(() => Task.FromResult(Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(
+        w, ".hephaera/.cache/tasks/fixture/", capturedReceipt, "fixture")),
+        "case aliases in the reviewed runtime snapshot cannot replace the capture evidence");
+    File.WriteAllBytes(reviewedPath, originalPacket);
+    var reordered = swapped["runtime"]!["evidence"]!.AsArray().Select(node => node!.DeepClone()).Reverse().ToArray();
+    swapped["runtime"]!["evidence"] = new JsonArray(reordered);
+    var swappedPath = ".hephaera/.cache/tasks/fixture/reviews/swapped-runtime.json";
+    w.Save(swappedPath, swapped);
+    testArgs["evidence"] = swappedPath;
+    await Reject(() => Run(testArgs, "record"), "a model verdict cannot be attached to a different runtime evidence packet");
+    var firstPass = State(testArgs).Approvals.Last(a => a.Kind == "final-model");
+    await Approve(testArgs, "final-model", "fixture-second-pass");
+    var oldPass = State(testArgs).Approvals.Last(a => a.Kind == "final-model");
+    var capture = w.Resolve(swapped["runtime"]!["evidence"]![1]!["path"]!.GetValue<string>());
+    var captureBytes = File.ReadAllBytes(capture);
+    File.Delete(capture);
+    await Approve(testArgs, "final-model", "fixture-revision", runtime: false, revise: true);
+    File.WriteAllBytes(capture, captureBytes);
+    var revisionDigest = Workspace.Hash(w.Resolve(testArgs["evidence"]));
+    var revisionRecord = State(testArgs).History.Last();
+    Check(revisionRecord["evidenceSha256"]!.GetValue<string>() == revisionDigest &&
+        JsonNode.DeepEquals(revisionRecord["findings"], w.Load<JsonObject>(testArgs["evidence"])["modelReview"]!["findings"]), "revision records the digest and findings from the same receipt");
+    var historyCount = State(testArgs).History.Count;
+    await Run(testArgs, "record");
+    Check(State(testArgs).History.Count == historyCount, "exact revision retry leaves a single rejection");
+    testArgs["reviewer"] = firstPass.Reviewer; testArgs["evidence"] = firstPass.Evidence;
+    await Reject(() => Run(testArgs, "record"), "a superseded first pass cannot restore the action after revision");
+    await Reject(() => Run(testArgs, "promote"), "recorded revision revokes the earlier final verdict");
+    testArgs["reviewer"] = oldPass.Reviewer; testArgs["evidence"] = oldPass.Evidence;
+    await Reject(() => Run(testArgs, "record"), "a delayed retry cannot restore a revoked pass");
+    await Approve(testArgs, "final-model", "fixture-followup");
     await Run(testArgs, "promote");
     var promoted = w.Load<JsonObject>("assets/models/action-fixture/action-package.json");
     Check(promoted["model"]!["path"]!.GetValue<string>() == "assets/models/action-fixture/model.glb" && promoted["motion"]!["path"]!.GetValue<string>() == "assets/models/action-fixture/motion-source.json", "promotion copies exact assets and explicitly rebinds package paths");

@@ -50,6 +50,16 @@ Reject(AcceptModel, "open findings prevent a pass");
 modelReceipt["verdict"] = "revise";
 ModelReview.Require(modelReceipt, "rig/fixture", "critic", "rejected");
 
+var receiptFile = Path.Combine(work, "model-decision.json");
+File.WriteAllText(receiptFile, modelReceipt.ToJsonString(), new UTF8Encoding(true));
+var beforeReplacement = ReviewDecision.Read(receiptFile);
+var originalDigest = Fixture.HashFile(receiptFile);
+File.WriteAllText(receiptFile, """{"findings":["Replacement finding"]}""");
+var afterReplacement = ReviewDecision.Read(receiptFile);
+Check(beforeReplacement.Sha256 == originalDigest && beforeReplacement.Receipt["Findings"]![0]!.GetValue<string>() == "Revise the fixture" &&
+    afterReplacement.Sha256 == Fixture.HashFile(receiptFile) && afterReplacement.Sha256 != originalDigest &&
+    afterReplacement.Receipt["findings"]![0]!.GetValue<string>() == "Replacement finding", "each decision retains findings and digest from the same captured bytes, including legacy BOM and mixed-case access");
+
 var good = Make("standalone");
 var context = good.Load();
 Check(context.Root == good.Root && context.TaskId == "fixture", "standalone host identity is explicit");

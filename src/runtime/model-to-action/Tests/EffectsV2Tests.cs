@@ -704,12 +704,12 @@ static class IntegratedV2PipelineTests
             var receipt = receiving ? runtime.Envelope.DeepClone().AsObject() : new JsonObject();
             receipt["kind"] = kind; receipt["reviewer"] = reviewer; receipt["decision"] = "approved"; receipt["human"] = true;
             receipt["reason"] = "SYNTHETIC PIPELINE RECEIPT ONLY; no actual engine, human, art or production acceptance";
-            receipt["fingerprint"] = Status()["approvalFingerprints"]![kind]!.DeepClone();
+            receipt["fingerprint"] = Status()["approvalFingerprints"]![kind == "final-model" ? "finalModel" : kind]!.DeepClone();
             return receipt;
         }
         void Record(string kind, string reviewer, bool receiving = false)
         {
-            var receiptPath = taskPrefix + kind + "-receipt.json"; w.Save(receiptPath, Receipt(kind, reviewer, receiving));
+            var receiptPath = taskPrefix + kind + "-" + reviewer + "-receipt.json"; w.Save(receiptPath, Receipt(kind, reviewer, receiving));
             settings["kind"] = kind; settings["reviewer"] = reviewer; settings["evidence"] = receiptPath; Execute("record");
         }
         Record("action", "synthetic-action-human");
@@ -742,6 +742,31 @@ static class IntegratedV2PipelineTests
         var camera = File.ReadAllBytes(cameraPath);
         try { File.AppendAllText(cameraPath, "changed"); reject(() => Execute("validate"), "SYNTHETIC accepted Pipeline evidence becomes stale after transitive camera drift"); }
         finally { File.WriteAllBytes(cameraPath, camera); }
+        // Both final receipts and the independent approval rely on the same runtime evidence.
+        Record("human", "second-final-human", true);
+        var revision = Receipt("final-model", "capture-critic", false);
+        revision["decision"] = "rejected"; revision["human"] = false;
+        revision["modelReview"] = JsonSerializer.SerializeToNode(new {
+            schemaVersion = "hephaera-model-review/v1", subject = "final-model/" + revision["fingerprint"]!.GetValue<string>(),
+            workers = new[] { new { id = "worker", model = "fixture", effort = "low" } },
+            reviewer = new { id = "capture-critic", model = "fixture", effort = "high", mode = "higher-effort" },
+            verdict = "revise", findings = new[] { "Restore the missing capture" }, summary = "Synthetic v2 revision"
+        });
+        var revisionPath = taskPrefix + "shared-runtime-revision.json"; w.Save(revisionPath, revision);
+        var capture = w.Resolve(runtime.Envelope["runtime"]!["evidence"]!.AsArray()
+            .Single(item => item!["kind"]!.GetValue<string>() == "runtime-capture")!["path"]!.GetValue<string>());
+        var captureBytes = File.ReadAllBytes(capture);
+        File.Delete(capture);
+        try
+        {
+            settings["kind"] = "final-model"; settings["reviewer"] = "capture-critic"; settings["evidence"] = revisionPath;
+            Execute("record");
+            reject(() => Execute("validate"), "SYNTHETIC active independent v2 capture is still required by validation");
+        }
+        finally { File.WriteAllBytes(capture, captureBytes); }
+        reject(() => Record("human", "synthetic-final-human", true), "SYNTHETIC superseded human receipt cannot restore a revoked v2 final decision");
+        reject(() => Record("human", "second-final-human", true), "SYNTHETIC revoked human receipt cannot restore a v2 final decision");
+        Record("human", "fresh-final-human", true);
         var failure = new Dictionary<string, string>(settings) { ["asset"] = "missing-independent" };
         failure.Remove("manifest"); Execute("init", failure); failure["manifest"] = taskPrefix + "model-to-action/missing-independent/v2/manifest.json";
         Execute("inspect", failure); Execute("compose", failure);
