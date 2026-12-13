@@ -16,16 +16,32 @@ public sealed partial class Pipeline
         var evidence = Relative(w, Need("evidence"));
         RequireEvidence(evidence);
         var receipt = LoadObject(evidence);
-        if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || Text(receipt, "decision") != "approved" || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != Fingerprint(kind))
+        var fingerprint = Fingerprint(kind);
+        var decision = receipt["decision"]?.GetValue<string>();
+        bool revision = decision == "rejected" && receipt["modelReview"] is JsonObject && receipt["human"]?.GetValue<bool>() == false;
+        if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || (decision != "approved" && !revision) || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != fingerprint)
             throw new InvalidOperationException("Approval receipt does not bind current kind, reviewer, reason and fingerprint");
         if (kind is "rig" or "motion" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
-            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, Fingerprint(kind), reviewer, m.Actor);
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, fingerprint, reviewer, m.Actor);
         if (kind == "rig")
             Require("rig");
         else
         {
             Require("review");
             Validate();
+        }
+        if (revision)
+        {
+            m.History.Add(new JsonObject {
+                ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
+                ["fingerprint"] = fingerprint, ["evidence"] = evidence, ["evidenceSha256"] = HashFile(evidence),
+                ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
+                ["priorApprovals"] = System.Text.Json.JsonSerializer.SerializeToNode(m.Approvals),
+                ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
+            });
+            m.Approvals.RemoveAll(a => kind == "rig" || kind == "motion" && a.Kind != "rig" || a.Kind == kind || a.Kind is "human" or "final-model");
+            Save();
+            return;
         }
         if (kind == "independent")
         {
@@ -40,7 +56,7 @@ public sealed partial class Pipeline
             ValidateRuntimeAcceptance(receipt);
         }
         m.Approvals.RemoveAll(a => a.Kind == kind);
-        m.Approvals.Add(new Approval(kind, reviewer, evidence, HashFile(evidence), Fingerprint(kind), DateTimeOffset.UtcNow));
+        m.Approvals.Add(new Approval(kind, reviewer, evidence, HashFile(evidence), fingerprint, DateTimeOffset.UtcNow));
         m.History.Add(new()
         {
             ["event"] = "approval",
@@ -75,7 +91,7 @@ public sealed partial class Pipeline
         Validate();
         foreach (var name in Order)
             Require(name);
-        var finalKind = Approved("final-model") ? "final-model" : "human";
+        var finalKind = m.Approvals.LastOrDefault(a => a.Kind is "human" or "final-model" && Approved(a.Kind))?.Kind ?? "final-model";
         foreach (var kind in new[] { "rig", "motion", "independent", finalKind })
             RequireApproval(kind);
         var accepted = m.Approvals.Last(approval => approval.Kind == finalKind && approval.Fingerprint == Fingerprint(finalKind));

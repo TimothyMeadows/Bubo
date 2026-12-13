@@ -30,9 +30,25 @@ public sealed partial class Pipeline
                 kind == "action" ? ActionRuntimeDataKind.ActionReceipt : ActionRuntimeDataKind.RuntimeAcceptanceReceipt)
             : LoadObject(evidence);
         Require("review"); Validate(cancellation);
-        if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || Text(receipt, "decision") != "approved" || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != Fingerprint()) throw new InvalidOperationException("Review receipt must bind current kind/reviewer/fingerprint/reason");
+        var fingerprint = Fingerprint();
+        var decision = receipt["decision"]?.GetValue<string>();
+        bool revision = decision == "rejected" && receipt["modelReview"] is JsonObject && receipt["human"]?.GetValue<bool>() == false;
+        if (Text(receipt, "kind") != kind || Text(receipt, "reviewer") != reviewer || (decision != "approved" && !revision) || Text(receipt, "reason").Length < 8 || Text(receipt, "fingerprint") != fingerprint) throw new InvalidOperationException("Review receipt must bind current kind/reviewer/fingerprint/reason");
         if (kind is "action" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
-            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, Fingerprint(), reviewer, m.Actor);
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, fingerprint, reviewer, m.Actor);
+        if (revision)
+        {
+            m.History.Add(new JsonObject {
+                ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
+                ["fingerprint"] = fingerprint, ["evidence"] = evidence, ["evidenceSha256"] = HashFile(evidence),
+                ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
+                ["priorApprovals"] = System.Text.Json.JsonSerializer.SerializeToNode(m.Approvals),
+                ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
+            });
+            m.Approvals.RemoveAll(a => kind == "action" || a.Kind == kind || a.Kind is "human" or "final-model");
+            Save();
+            return;
+        }
         if (kind == "independent")
         {
             RequireApproval("action");
@@ -41,7 +57,7 @@ public sealed partial class Pipeline
         }
         if (kind is "human" or "final-model") { RequireApproval("action"); RequireApproval("independent"); ValidateRuntime(receipt, cancellation); }
         m.Approvals.RemoveAll(approval => approval.Kind == kind);
-        m.Approvals.Add(new Approval(kind, reviewer, evidence, HashFile(evidence), Fingerprint(), DateTimeOffset.UtcNow));
+        m.Approvals.Add(new Approval(kind, reviewer, evidence, HashFile(evidence), fingerprint, DateTimeOffset.UtcNow));
         m.History.Add(new JsonObject { ["event"] = "approval", ["kind"] = kind, ["reviewer"] = reviewer, ["evidence"] = evidence, ["timestamp"] = DateTimeOffset.UtcNow.ToString("O") }); Save();
     }
     void ValidateRuntime(JsonObject receipt, CancellationToken cancellation = default)
@@ -68,7 +84,7 @@ public sealed partial class Pipeline
     void Promote(CancellationToken cancellation = default)
     {
         Validate(cancellation); foreach (var stage in Order) Require(stage);
-        var finalKind = m.Approvals.Any(a => a.Kind == "final-model") ? "final-model" : "human";
+        var finalKind = m.Approvals.LastOrDefault(a => a.Kind is "human" or "final-model")?.Kind ?? "final-model";
         foreach (var kind in new[] { "action", "independent", finalKind }) RequireApproval(kind);
         var accepted = m.Approvals.Last(approval => approval.Kind == finalKind); ValidateRuntime(LoadObject(accepted.Evidence), cancellation);
         var version2 = m.SchemaVersion == "hephaera-model-action/v2";
@@ -126,7 +142,7 @@ public sealed partial class Pipeline
                 ActionEffectDependencies.ValidateRuntimeClosure(w, package, temporary, cancellation);
                 ActionEffectDependencies.VerifyInventory(w, temporary, promotedFiles, cancellation);
             }
-            else w.Save(temporary + "/promotion.json", new { schemaVersion = 1, sourceManifest = path, sourcePackage = Artifact("export", "package"), sourcePackageSha256 = originalHash, promotedPackageSha256 = HashFile(temporary + "/action-package.json"), approvals = m.Approvals, note = "Model/source/motion paths explicitly rebound; source ancestry and human runtime evidence retained" });
+            else w.Save(temporary + "/promotion.json", new { schemaVersion = 1, sourceManifest = path, sourcePackage = Artifact("export", "package"), sourcePackageSha256 = originalHash, promotedPackageSha256 = HashFile(temporary + "/action-package.json"), approvals = m.Approvals, note = "Model/source/motion paths explicitly rebound; source ancestry and runtime review evidence retained" });
             VerifyHashes(m.Originals); VerifyHashes(m.SourceInputs); VerifyHashes(m.BaselineInputs, true);
             foreach (var stage in m.Stages.Values) { VerifyHashes(stage.Inputs); VerifyHashes(stage.Outputs); VerifyHashes(stage.ExternalInputs, true); }
             if (version2)

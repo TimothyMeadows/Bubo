@@ -50,7 +50,7 @@ public static class ModelReview
             throw new InvalidOperationException("Model review verdict and findings must match the decision");
     }
 
-    public static void CheckEnvelope(JsonObject receipt, string kind, string fingerprint, string reviewer, string creator)
+    public static void CheckEnvelope(JsonObject receipt, string kind, string fingerprint, string reviewer, string? creator)
     {
         bool human = receipt["human"]?.GetValue<bool>() == true;
         if (kind == "human" && !human || kind == "final-model" && human)
@@ -59,7 +59,7 @@ public static class ModelReview
         if (!human)
         {
             if (receipt["human"]?.GetValue<bool>() != false) throw new InvalidOperationException("Identify model decisions with human:false");
-            Require(receipt["modelReview"] as JsonObject, kind + "/" + fingerprint, reviewer, "approved", creator);
+            Require(receipt["modelReview"] as JsonObject, kind + "/" + fingerprint, reviewer, Text(receipt, "decision"), creator);
         }
     }
 }

@@ -45,18 +45,19 @@ async Task<string> Fingerprint(Dictionary<string, string> settings)
     return JsonNode.Parse(output.ToString())!["approvalFingerprints"]!["action"]!.GetValue<string>();
 }
 async Task Ready(Dictionary<string, string> settings) { foreach (var stage in new[] { "inspect", "compose", "export", "review" }) await Run(settings, stage); }
-async Task Approve(Dictionary<string, string> settings, string kind, string reviewer = "fixture-human", bool runtime = true)
+async Task Approve(Dictionary<string, string> settings, string kind, string reviewer = "fixture-human", bool runtime = true, bool revise = false)
 {
     var manifest = State(settings);
     var receipt = new JsonObject { ["kind"] = kind, ["reviewer"] = reviewer, ["decision"] = "approved", ["human"] = true, ["reason"] = "SYNTHETIC controlled test receipt; no human/gameplay/art acceptance", ["fingerprint"] = await Fingerprint(settings) };
     if (kind == "final-model")
     {
         receipt["human"] = false;
+        receipt["decision"] = revise ? "rejected" : "approved";
         receipt["modelReview"] = JsonSerializer.SerializeToNode(new {
             schemaVersion = "hephaera-model-review/v1", subject = kind + "/" + receipt["fingerprint"]!.GetValue<string>(),
             workers = new[] { new { id = "worker", model = "fixture", effort = "low" } },
             reviewer = new { id = reviewer, model = "fixture", effort = "high", mode = "higher-effort" },
-            verdict = "pass", findings = Array.Empty<string>(), summary = "Synthetic integration fixture"
+            verdict = revise ? "revise" : "pass", findings = revise ? new[] { "Fix frame sampling" } : Array.Empty<string>(), summary = "Synthetic integration fixture"
         });
     }
     if (kind is "human" or "final-model" && runtime)
@@ -73,7 +74,7 @@ async Task Approve(Dictionary<string, string> settings, string kind, string revi
         }
         receipt["runtime"] = new JsonObject { ["status"] = "passed", ["engine"] = "THREEJS", ["modelSha256"] = Workspace.Hash(w.Resolve(manifest.Stages["export"].Artifacts["glb"])), ["packageSha256"] = Workspace.Hash(w.Resolve(manifest.Stages["export"].Artifacts["package"])), ["evidence"] = records };
     }
-    var path = ".hephaera/.cache/tasks/fixture/reviews/" + manifest.Asset + "-" + kind + ".json";
+    var path = ".hephaera/.cache/tasks/fixture/reviews/" + manifest.Asset + "-" + kind + "-" + Guid.NewGuid().ToString("N") + ".json";
     w.Save(path, receipt);
     settings["kind"] = kind;
     settings["reviewer"] = reviewer;
@@ -249,6 +250,9 @@ try
     await Approve(testArgs, "independent", "fixture-independent");
     await Reject(() => Approve(testArgs, "human", runtime: false), "human runtime acceptance cannot omit engine artifacts");
     await Approve(testArgs, "final-model", "fixture-review-model");
+    await Approve(testArgs, "final-model", "fixture-revision", runtime: false, revise: true);
+    await Reject(() => Run(testArgs, "promote"), "recorded revision revokes the earlier final verdict");
+    await Approve(testArgs, "final-model", "fixture-followup");
     await Run(testArgs, "promote");
     var promoted = w.Load<JsonObject>("assets/models/action-fixture/action-package.json");
     Check(promoted["model"]!["path"]!.GetValue<string>() == "assets/models/action-fixture/model.glb" && promoted["motion"]!["path"]!.GetValue<string>() == "assets/models/action-fixture/motion-source.json", "promotion copies exact assets and explicitly rebinds package paths");

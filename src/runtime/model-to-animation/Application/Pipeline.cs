@@ -149,6 +149,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         CheckLayout();
         if (command == "status")
         {
+            var finalFingerprint = Fingerprint("final-model");
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 manifest = m,
@@ -156,9 +157,9 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
                 {
                     rig = Fingerprint("rig"),
                     motion = Fingerprint("motion"),
-                    independent = Fingerprint("independent"),
-                    human = Fingerprint("human"),
-                    finalModel = Fingerprint("final-model")
+                    independent = finalFingerprint,
+                    human = finalFingerprint,
+                    finalModel = finalFingerprint
                 }
             }, Workspace.Json));
             return;

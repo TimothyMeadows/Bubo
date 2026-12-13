@@ -81,7 +81,7 @@ def main():
             initialized = invoke('init', extra=['--asset', name, '--version', 'v1', '--design', f'inputs/{name}.json'])
             manifest = initialized['manifest']
             preview = invoke('preview', manifest)
-            invoke('build-parts', manifest, ['--blender', str(blender)], 'human approval of the exact complete schematic design package')
+            invoke('build-parts', manifest, ['--blender', str(blender)], 'approval of the exact complete schematic design package')
             check(not (project/manifest).with_name('parts.json').exists(), name+': missing approval starts no native part attempt')
             review = {'schemaVersion': 'bubo-schematic-review/v1', 'kind': 'whole-assembly-design', 'decision': 'approved',
                       'human': True, 'reviewer': 'synthetic-real-blender-qa',

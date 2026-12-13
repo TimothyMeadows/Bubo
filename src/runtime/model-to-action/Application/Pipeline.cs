@@ -103,12 +103,12 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         plan["sourceMotion"]!["sourceReviewSha256"] = HashFile(m.SourceReview);
         return plan;
     }
-    void SourceApproval(JsonObject source, JsonObject plan, string packageHash, string modelHash, string creator)
+    void SourceApproval(JsonObject source, JsonObject plan, string packageHash, string modelHash)
     {
         NoExcludedOrigins(source);
         if (source["rights"] is not JsonObject rights || rights["authorized"]?.GetValue<bool>() != true || string.IsNullOrWhiteSpace(Text(rights, "license"))) throw new InvalidOperationException("Source model and used clips require explicit authorized rights and license evidence");
         if (source["schemaVersion"]?.GetValue<int>() != 1 || Text(source, "kind") != "source-motion" || Text(source, "decision") != "approved" || Text(source, "reason").Length < 8 || string.IsNullOrWhiteSpace(Text(source, "reviewer"))) throw new InvalidOperationException("Explicit source-motion review required");
-        Bubo.Host.ModelReview.CheckEnvelope(source, "source-motion", packageHash, Text(source, "reviewer"), creator);
+        Bubo.Host.ModelReview.CheckEnvelope(source, "source-motion", packageHash, Text(source, "reviewer"), null);
         if (Text(source, "motionPackageSha256") != packageHash || Text(source, "modelSha256") != modelHash || Text(source, "rigId") != Text(plan["rig"]!.AsObject(), "id")) throw new InvalidOperationException("Source review does not bind current motion/model/rig");
         Unique(Array(source, "clips"), "id");
         var reviewed = Array(source, "clips").Select(node => node!.AsObject()).ToDictionary(node => Text(node, "id"), StringComparer.Ordinal);
@@ -121,7 +121,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         if (!File.Exists(m.Blender) || w.HashFile(m.Blender) != m.BlenderSha256) throw new InvalidOperationException("Configured Blender binary changed");
         var selection = await engines.Resolve(cancellation);
         if (!JsonNode.DeepEquals(selection, m.Engine) || !JsonNode.DeepEquals(LoadObject(m.EngineReceipt), m.Engine)) throw new InvalidOperationException("Engine selection/context changed; initialize a fresh version");
-        SourceApproval(LoadObject(m.SourceReview), Plan(cancellation), HashFile(m.Motion), HashFile(m.Model), m.Actor);
+        SourceApproval(LoadObject(m.SourceReview), Plan(cancellation), HashFile(m.Motion), HashFile(m.Model));
         var stop = System.Array.IndexOf(Order, rerun);
         foreach (var (name, stage) in m.Stages.Where(pair => stop < 0 || System.Array.IndexOf(Order, pair.Key) < stop))
             if (stage.Status == "complete") { VerifyHashes(stage.Inputs); VerifyHashes(stage.Outputs); VerifyHashes(stage.ExternalInputs, true); }
@@ -187,7 +187,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         if (new FileInfo(w.Resolve(model)).Length > recipe["budgets"]!["maxRuntimeBytes"]!.GetValue<long>()) throw new InvalidOperationException("Source GLB exceeds runtime byte budget");
         var glb = Glb(w.Resolve(model)); Source(motion, glb);
         if (Text(motion["model"]!.AsObject(), "sha256") != HashFile(model)) throw new InvalidOperationException("Motion package model bytes do not match");
-        SourceApproval(reviewed, plan, HashFile(motionPath), HashFile(model), Need("actor"));
+        SourceApproval(reviewed, plan, HashFile(motionPath), HashFile(model));
         if (Text(engine, "effectiveEngine") == "PHASERJS") throw new InvalidOperationException("Phaser requires an explicitly selected 2D sprite/pre-rendered action handoff; GLB action composition is not that handoff");
         if (Text(motion["engine"]!.AsObject(), "effectiveEngine") != Text(engine, "effectiveEngine")) throw new InvalidOperationException("Source motion engine conflicts with current project; no engine selected implicitly");
         var blender = Path.GetFullPath(Need("blender"));

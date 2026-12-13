@@ -80,7 +80,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         return Fingerprint(outputs.Append(m.Proof).Append(m.Rights).Append(m.Recipe).Append(m.Toolchain).Concat(PolicyPaths).Concat(MetadataPaths).Concat(IsMultiView ? PreparationPaths() : []));
     }
     bool Approved(string kind) => m.Approvals.Any(a => a.Kind == kind && a.Fingerprint == ApprovalFingerprint(kind) && File.Exists(w.Resolve(a.Evidence)) && Hash(a.Evidence) == a.EvidenceHash);
-    string FinalApprovalKind => Approved("final-model") ? "final-model" : "human";
+    string FinalApprovalKind => m.Approvals.LastOrDefault(a => a.Kind is "human" or "final-model" && Approved(a.Kind))?.Kind ?? "final-model";
     void RequireApproval(string kind)
     {
         if (!Approved(kind))
@@ -114,6 +114,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
             throw new InvalidOperationException("Historical v1 state is single-view. Initialize a fresh v2 version for six-view production; --mode single-view-diagnostic explicitly selects diagnostic execution only.");
         if (command == "status")
         {
+            var finalFingerprint = ApprovalFingerprint("final-model");
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 manifest = m,
@@ -126,9 +127,9 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
                     preprocessing = ApprovalFingerprint("preprocessing"),
                     rigging = ApprovalFingerprint("rigging"),
                     animation = ApprovalFingerprint("animation"),
-                    independent = ApprovalFingerprint("independent"),
-                    human = ApprovalFingerprint("human"),
-                    finalModel = ApprovalFingerprint("final-model")
+                    independent = finalFingerprint,
+                    human = finalFingerprint,
+                    finalModel = finalFingerprint
                 }
             }, Serialization.Json));
             return;
@@ -942,10 +943,34 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         RequireTaskEvidence(evidence);
         var receipt = w.Load<JsonObject>(evidence);
         var fingerprint = ApprovalFingerprint(kind);
-        if (receipt["kind"]?.GetValue<string>() != kind || receipt["reviewer"]?.GetValue<string>() != reviewer || receipt["decision"]?.GetValue<string>() != "approved" || receipt["fingerprint"]?.GetValue<string>() != fingerprint || string.IsNullOrWhiteSpace(receipt["reason"]?.GetValue<string>()))
+        var decision = receipt["decision"]?.GetValue<string>();
+        bool revision = decision == "rejected" && receipt["modelReview"] is JsonObject && receipt["human"]?.GetValue<bool>() == false;
+        if (receipt["kind"]?.GetValue<string>() != kind || receipt["reviewer"]?.GetValue<string>() != reviewer || (decision != "approved" && !revision) || receipt["fingerprint"]?.GetValue<string>() != fingerprint || string.IsNullOrWhiteSpace(receipt["reason"]?.GetValue<string>()))
             throw new InvalidOperationException("Review evidence must identify kind, reviewer, approved decision, reason and current fingerprint: " + fingerprint);
+        var reviewFingerprint = fingerprint;
+        if (kind is "rigging" or "animation" && options.TryGetValue("artifact", out var guided))
+        {
+            var derivativeHash = receipt["artifactHash"]?.GetValue<string>();
+            var sourceHash = receipt["sourceHash"]?.GetValue<string>();
+            if (derivativeHash != Hash(w.Relative(guided)) || sourceHash != Hash(w.Relative(Need("source"))))
+                throw new InvalidOperationException("Guided review does not identify the submitted derivative and editable source");
+            reviewFingerprint = fingerprint + "/" + derivativeHash + "/" + sourceHash;
+        }
         if (kind is "proof" or "proof-set" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
-            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, fingerprint, reviewer, m.CreatedBy);
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, reviewFingerprint, reviewer, m.CreatedBy);
+        if (revision)
+        {
+            m.History.Add(new JsonObject {
+                ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
+                ["fingerprint"] = reviewFingerprint, ["evidence"] = evidence, ["evidenceSha256"] = Hash(evidence),
+                ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
+                ["priorApprovals"] = System.Text.Json.JsonSerializer.SerializeToNode(m.Approvals),
+                ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
+            });
+            m.Approvals.RemoveAll(a => kind is "proof" or "proof-set" || a.Kind is "independent" or "human" or "final-model" || a.Kind == kind);
+            Save();
+            return;
+        }
         if (kind is "rigging" or "animation")
         {
             RequireStage("finish");
@@ -1001,6 +1026,9 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         File.Copy(w.Resolve(editable), w.ResolveWrite(sourceTarget));
         stage.Artifacts["blend"] = sourceTarget;
         stage.Outputs[sourceTarget] = Hash(sourceTarget);
+        if (stage.Outputs[target] != receipt["artifactHash"]!.GetValue<string>() ||
+            stage.Outputs[sourceTarget] != receipt["sourceHash"]!.GetValue<string>())
+            throw new InvalidOperationException("Guided source changed while installing the reviewed bytes");
         stage.Fingerprint = Fingerprint(stage.Inputs.Keys);
         m.Stages["guided"] = stage;
         m.Stages.Remove("review");
