@@ -942,7 +942,8 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
             RequireApproval("independent");
         var evidence = w.Relative(Need("evidence"));
         RequireTaskEvidence(evidence);
-        var receipt = w.Load<JsonObject>(evidence);
+        var captured = Bubo.Host.ReviewDecision.Read(w.Resolve(evidence));
+        var receipt = captured.Receipt;
         var fingerprint = ApprovalFingerprint(kind);
         var decision = receipt["decision"]?.GetValue<string>();
         bool revision = decision == "rejected" && receipt["modelReview"] is JsonObject && receipt["human"]?.GetValue<bool>() == false;
@@ -959,9 +960,10 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
         }
         if (kind is "proof" or "proof-set" or "human" or "final-model" || receipt.ContainsKey("modelReview"))
             Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, reviewFingerprint, reviewer, m.CreatedBy);
-        var decisionHash = Hash(evidence);
+        var decisionHash = captured.Sha256;
         if (revision && Bubo.Host.ModelReview.AlreadyRevised(m.History, decisionHash)) return;
-        Bubo.Host.ModelReview.RequireFresh(m.History, decisionHash, receipt["modelReview"] is null ? null : reviewer);
+        Bubo.Host.ModelReview.RequireFresh(m.History, decisionHash, receipt["modelReview"] is null ? null : reviewer,
+            m.Approvals.Any(a => a.Kind == kind && a.EvidenceHash == decisionHash && a.Reviewer == reviewer));
         if (revision)
         {
             bool Revoke(Approval a) => kind switch
@@ -976,7 +978,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
             var revoked = m.Approvals.Where(Revoke).Select(a => new { reviewer = a.Reviewer, evidence = a.Evidence, evidenceHash = a.EvidenceHash });
             m.History.Add(new JsonObject {
                 ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
-                ["fingerprint"] = reviewFingerprint, ["evidence"] = evidence, ["evidenceSha256"] = Hash(evidence),
+                ["fingerprint"] = reviewFingerprint, ["evidence"] = evidence, ["evidenceSha256"] = captured.Sha256,
                 ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
                 ["revoked"] = System.Text.Json.JsonSerializer.SerializeToNode(revoked),
                 ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
@@ -996,7 +998,7 @@ public sealed partial class Pipeline(IWorkspace w, Dictionary<string, string> op
                 throw new InvalidOperationException("Guided artifact lacks actual " + key);
             fingerprint = ApprovalFingerprint(kind);
         }
-        m.Approvals.Add(new(kind, reviewer, evidence, Hash(evidence), fingerprint, DateTimeOffset.UtcNow));
+        m.Approvals.Add(new(kind, reviewer, evidence, captured.Sha256, fingerprint, DateTimeOffset.UtcNow));
         Save();
     }
     JsonObject ReadGlbJson(string path)

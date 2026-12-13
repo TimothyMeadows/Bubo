@@ -15,7 +15,8 @@ public sealed partial class Pipeline
             throw new InvalidOperationException("Reviewer required");
         var evidence = Relative(w, Need("evidence"));
         RequireEvidence(evidence);
-        var receipt = LoadObject(evidence);
+        var captured = Bubo.Host.ReviewDecision.Read(w.Resolve(evidence));
+        var receipt = captured.Receipt;
         var fingerprint = Fingerprint(kind);
         var decision = receipt["decision"]?.GetValue<string>();
         bool revision = decision == "rejected" && receipt["modelReview"] is JsonObject && receipt["human"]?.GetValue<bool>() == false;
@@ -27,23 +28,24 @@ public sealed partial class Pipeline
                 ? Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(w, TaskPrefix, receipt, fingerprint) : fingerprint;
             Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, reviewedFingerprint, reviewer, m.Actor);
         }
+        bool Revoke(Approval a) => kind == "rig" || kind == "motion" && a.Kind != "rig" || a.Kind == kind || a.Kind is "human" or "final-model";
         if (kind == "rig")
             Require("rig");
         else
         {
             Require("review");
-            Validate();
+            Validate(revision ? Revoke : null);
         }
-        var decisionHash = HashFile(evidence);
+        var decisionHash = captured.Sha256;
         if (revision && Bubo.Host.ModelReview.AlreadyRevised(m.History, decisionHash)) return;
-        Bubo.Host.ModelReview.RequireFresh(m.History, decisionHash, receipt["modelReview"] is null ? null : reviewer);
+        Bubo.Host.ModelReview.RequireFresh(m.History, decisionHash, receipt["modelReview"] is null ? null : reviewer,
+            m.Approvals.Any(a => a.Kind == kind && a.EvidenceHash == decisionHash && a.Reviewer == reviewer));
         if (revision)
         {
-            bool Revoke(Approval a) => kind == "rig" || kind == "motion" && a.Kind != "rig" || a.Kind == kind || a.Kind is "human" or "final-model";
             var revoked = m.Approvals.Where(Revoke).Select(a => new { reviewer = a.Reviewer, evidence = a.Evidence, evidenceHash = a.EvidenceHash });
             m.History.Add(new JsonObject {
                 ["event"] = "revision-requested", ["kind"] = kind, ["reviewer"] = reviewer,
-                ["fingerprint"] = fingerprint, ["evidence"] = evidence, ["evidenceSha256"] = HashFile(evidence),
+                ["fingerprint"] = fingerprint, ["evidence"] = evidence, ["evidenceSha256"] = captured.Sha256,
                 ["findings"] = receipt["modelReview"]!["findings"]!.DeepClone(),
                 ["revoked"] = System.Text.Json.JsonSerializer.SerializeToNode(revoked),
                 ["timestamp"] = DateTimeOffset.UtcNow.ToString("O")
@@ -65,10 +67,10 @@ public sealed partial class Pipeline
             ValidateRuntimeAcceptance(receipt);
         }
         m.Approvals.RemoveAll(a => a.Kind == kind);
-        m.Approvals.Add(new Approval(kind, reviewer, evidence, HashFile(evidence), fingerprint, DateTimeOffset.UtcNow));
+        m.Approvals.Add(new Approval(kind, reviewer, evidence, captured.Sha256, fingerprint, DateTimeOffset.UtcNow));
         m.History.Add(new()
         {
-            ["event"] = "approval",
+            ["event"] = "approval", ["evidenceSha256"] = decisionHash,
             ["kind"] = kind,
             ["reviewer"] = reviewer,
             ["evidence"] = evidence,
@@ -78,6 +80,12 @@ public sealed partial class Pipeline
     }
     void ValidateRuntimeAcceptance(JsonObject receipt)
     {
+        if (receipt["modelReview"] is JsonObject)
+        {
+            var kind = Text(receipt, "kind");
+            var subject = Hephaera.AssetProduction.RuntimeReviewSubject.Fingerprint(w, TaskPrefix, receipt, Fingerprint(kind));
+            Bubo.Host.ModelReview.CheckEnvelope(receipt, kind, subject, Text(receipt, "reviewer"), m.Actor);
+        }
         var runtime = receipt["runtime"]?.AsObject() ?? throw new InvalidOperationException("Human runtime acceptance requires actual selected-engine evidence");
         if (Text(runtime, "status") != "passed" || Text(runtime, "engine") != Text(m.Engine, "effectiveEngine") || Text(runtime, "modelSha256") != HashFile(Artifact("export", "glb")) || Text(runtime, "packageSha256") != HashFile(Artifact("export", "package")))
             throw new InvalidOperationException("Runtime acceptance conflicts with current engine/export identities");
