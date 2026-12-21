@@ -13,6 +13,7 @@ MAX_TICKS = 240
 MAX_OBSERVATIONS = 1024
 MAX_VERTEX_EVALUATIONS = 4_000_000
 MAX_SURFACE_TRIANGLES = 1024
+MAX_SURFACE_PAIR_TESTS = 100_000
 MAX_WINDING_TRIANGLES = 2_000_000
 ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 TICK = re.compile(r"0|[1-9][0-9]{0,18}")
@@ -154,6 +155,55 @@ def point_for(point, meshes):
     return a * u + b * v + c * w
 
 
+def check_coplanar_faces(vertices, triangles, extent):
+    tolerance = max(1e-9, extent * 1e-6)
+    prepared = []
+    for indices in triangles:
+        points = tuple(vertices[index] for index in indices)
+        low = tuple(min(point[axis] for point in points) for axis in range(3))
+        high = tuple(max(point[axis] for point in points) for axis in range(3))
+        normal = (points[1] - points[0]).cross(points[2] - points[0]).normalized()
+        prepared.append((low, high, points, normal, set(indices)))
+    sweep = max(range(3), key=lambda axis: max(item[1][axis] for item in prepared) - min(item[0][axis] for item in prepared))
+    prepared.sort(key=lambda item: item[0][sweep])
+
+    def overlap_2d(first, second, normal, share_vertex):
+        discard = max(range(3), key=lambda axis: abs(normal[axis]))
+        axes = [axis for axis in range(3) if axis != discard]
+        base = first[0]
+
+        def project(points):
+            return [tuple(point[axis] - base[axis] for axis in axes) for point in points]
+
+        a, b = project(first), project(second)
+        for triangle in (a, b):
+            for i, (x1, y1) in enumerate(triangle):
+                x2, y2 = triangle[(i + 1) % 3]
+                length = math.hypot(x2 - x1, y2 - y1)
+                vx, vy = (y2 - y1) / length, (x1 - x2) / length
+                left, right = [x * vx + y * vy for x, y in a], [x * vx + y * vy for x, y in b]
+                depth = min(max(left), max(right)) - max(min(left), min(right))
+                if depth < -tolerance or (share_vertex and depth <= tolerance):
+                    return False
+        return True
+
+    tested = 0
+    for i, (low, high, first, normal, keys) in enumerate(prepared):
+        for j in range(i + 1, len(prepared)):
+            other_low, other_high, second, other_normal, other_keys = prepared[j]
+            if other_low[sweep] > high[sweep] + tolerance:
+                break
+            if any(low[axis] > other_high[axis] + tolerance or other_low[axis] > high[axis] + tolerance for axis in range(3)):
+                continue
+            shared = keys & other_keys
+            if len(shared) >= 2:
+                continue  # Adjacent coplanar folds are checked by the shared-edge test.
+            tested += 1
+            require(tested <= MAX_SURFACE_PAIR_TESTS, "Tooth surface overlap work budget exceeded")
+            if abs(normal.dot(other_normal)) >= 1 - 1e-5 and all(abs(normal.dot(point - first[0])) <= tolerance for point in second):
+                require(not overlap_2d(first, second, normal, bool(shared)), "Tooth surface contains overlapping coplanar faces")
+
+
 def tooth_surface(vertices, triangles):
     from mathutils.bvhtree import BVHTree
 
@@ -193,6 +243,7 @@ def tooth_surface(vertices, triangles):
                         for i, j, k in triangles)
     require(abs(volume6) > max(1e-24, extent ** 3 * 1e-9), "Tooth surface must enclose a nonzero volume")
 
+    check_coplanar_faces(vertices, triangles, extent)
     for (start, end), third in opposite.items():
         if start >= end:
             continue

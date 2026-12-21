@@ -141,24 +141,32 @@ def native(blender, evidence_parent):
     assert not lost["passed"] and lost["worst"]["probe"] == "seal" and lost["worst"]["value"] > .015, lost
     penetration = next(row for row in inside["observations"] if row["probe"] == "teeth" and not row["passed"])
     assert not inside["passed"] and penetration["value"] < -.005, inside
-    flattened = root / "flattened-tooth.blend"
-    run(RESOURCES / "fixtures/rigs/create_contact_actor.py", "create-flat", "--output", flattened, "--flat-tooth")
-    flat_source = ref(flattened)
-    run(script, "flat-inspect", "--job", job("inspect", "flat-inspect", flat_source))
-    flat_rig = json.loads((root / "flat-inspect/inspection.json").read_bytes())["rigFingerprint"]
-    flat_curve = ref(new_json("flat-curves.json", curves(1, 0, flat_rig)))
-    run(script, "flat-bake", "--job", job("bake", "flat-bake", flat_source, curves=flat_curve))
-    flat_glb = root / "flat-bake/performance.glb"
-    flat_document, _ = read_glb(flat_glb)
-    flat_nodes = {node["name"]: index for index, node in enumerate(flat_document["nodes"])}
-    flat_probes = ref(new_json("flat-probes.json", probe_spec(ref(flat_glb), flat_nodes)))
-    run(script, "flat-contact", "--job", job("contact-qa", "flat-contact", ref(flat_glb), curves=flat_curve,
-                                           authored=ref(flat_glb.with_name("bindings.json")), probes=flat_probes), success=False)
-    assert "Tooth surface must enclose a nonzero volume" in (root / "flat-contact.log").read_text(encoding="utf-8")
-    assert not (root / "flat-contact/contact-qa.json").exists()
+    rejected = {}
+    for case, message in [("flat", "Tooth surface must enclose a nonzero volume"),
+                          ("crossing", "Tooth surface contains intersecting faces"),
+                          ("coplanar", "Tooth surface contains overlapping coplanar faces")]:
+        blend = root / (case + "-tooth.blend")
+        run(RESOURCES / "fixtures/rigs/create_contact_actor.py", "create-" + case, "--output", blend, "--tooth-case", case)
+        inspect = case + "-inspect"
+        run(script, inspect, "--job", job("inspect", inspect, ref(blend)))
+        fingerprint = json.loads((root / inspect / "inspection.json").read_bytes())["rigFingerprint"]
+        curve = ref(new_json(case + "-curves.json", curves(1, 0, fingerprint)))
+        bake = case + "-bake"
+        run(script, bake, "--job", job("bake", bake, ref(blend), curves=curve))
+        glb = root / bake / "performance.glb"
+        document, _ = read_glb(glb)
+        nodes = {node["name"]: index for index, node in enumerate(document["nodes"])}
+        probes = ref(new_json(case + "-probes.json", probe_spec(ref(glb), nodes)))
+        label = case + "-contact"
+        run(script, label, "--job", job("contact-qa", label, ref(glb), curves=curve,
+                                       authored=ref(glb.with_name("bindings.json")), probes=probes), success=False)
+        log = root / (label + ".log")
+        assert message in log.read_text(encoding="utf-8"), log.read_text(encoding="utf-8")
+        assert not (root / label / "contact-qa.json").exists()
+        rejected[case] = {"reason": message, "log": ref(log)}
     new_json("summary.json", {"fixture": "original synthetic contact actor", "blenderSha256": digest(blender),
-                              "source": original, "cases": results, "rejectedFlatSurface": True})
-    print(f"PASS: Blender geometric contact, lost contact, signed tooth penetration, and rejected flat surfaces. Evidence {root / 'summary.json'}")
+                              "source": original, "cases": results, "rejectedSurfaces": rejected})
+    print(f"PASS: Blender contact, lost closure and tooth penetration, plus flat, crossing and coplanar surface rejection. Evidence {root / 'summary.json'}")
 
 
 if __name__ == "__main__":
