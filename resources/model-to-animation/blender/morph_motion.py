@@ -31,6 +31,8 @@ def validate_channels(recipe, clip):
         if channel.get("property") != PROPERTY:
             if isinstance(target, dict) and ("shapeKey" in target or "key" in target):
                 raise ValueError("Morph identities require a version 2 shapeKeyWeight channel")
+            if mixed(recipe):
+                validate_transform_frames(channel.get("keyframes"), clip["startFrame"], clip["endFrame"])
             continue
         if not mixed(recipe):
             raise ValueError("Only version 2 motion recipes admit morph channels")
@@ -59,6 +61,19 @@ def validate_channels(recipe, clip):
             finite(key[1], "Morph weight", minimum, maximum)
         if keys[0][0] != clip["startFrame"] or keys[-1][0] != clip["endFrame"]:
             raise ValueError("Morph keys must cover both declared endpoints")
+
+
+def validate_transform_frames(keys, first, last):
+    if not isinstance(keys, list) or len(keys) < 2:
+        raise ValueError("Version 2 transform channels require two or more keys")
+    previous = first - 1
+    for key in keys:
+        if (not isinstance(key, list) or len(key) != 2 or type(key[0]) is not int
+                or not previous < key[0] <= last):
+            raise ValueError("Version 2 transform keys require strictly increasing, in-range integer frames")
+        previous = key[0]
+    if keys[0][0] != first or previous != last:
+        raise ValueError("Version 2 transform keys must cover both declared endpoints")
 
 
 def target_on(obj, channel, imported=False):
@@ -205,6 +220,8 @@ def transform_tracks(reader, document, binary, action, clip, names, fps):
         if binding is None or (node in joints) != is_bone:
             raise ValueError("Export lost the exact declared transform track: " + name + "." + prop)
         times, values, interpolation = reader.track(document, binary, action, binding)
+        if prop == "rotation_quaternion" and any(abs(math.hypot(*value) - 1) > .001 for value in values):
+            raise ValueError("Exported transform quaternion key must be normalized: " + name)
         duration = (clip["endFrame"] - clip["startFrame"]) / fps
         if (interpolation != "LINEAR" or not reader.matching_time(times[0], 0, fps)
                 or not reader.matching_time(times[-1], duration, fps)):
@@ -245,7 +262,9 @@ def same_transform(expected, actual, rotation):
     if rotation:
         dot = abs(sum(a * b for a, b in zip(expected, actual, strict=True)))
         norm = math.hypot(*expected) * math.hypot(*actual)
-        return abs(norm - 1) < .002 and dot / norm >= math.cos(math.radians(.25) / 2)
+        # Blender interpolates individual F-curve components. The resulting
+        # quaternion may be shorter than one between unit-length encoded keys.
+        return math.isfinite(norm) and norm > 1e-12 and dot / norm >= math.cos(math.radians(.25) / 2)
     return all(math.isclose(a, b, rel_tol=1e-6, abs_tol=.0001) for a, b in zip(expected, actual, strict=True))
 
 

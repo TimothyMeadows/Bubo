@@ -82,7 +82,14 @@
             "items": {
               "oneOf": [
                 {
-                  "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/channels/items"
+                  "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/channels/items",
+                  "properties": {
+                    "keyframes": {
+                      "items": {
+                        "prefixItems": [{ "type": "integer" }]
+                      }
+                    }
+                  }
                 },
                 {
                   "$ref": "#/$defs/morphChannel"

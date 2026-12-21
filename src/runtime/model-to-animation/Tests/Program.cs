@@ -95,6 +95,29 @@ async Task Approve(Dictionary<string, string> options, string kind, string revie
 async Task Ready(Dictionary<string, string> options) { foreach (var command in new[] { "inspect", "prepare", "rig" }) await Run(options, command); await Approve(options, "rig"); }
 try
 {
+    var mixedRecipe = FixtureRecipe();
+    mixedRecipe["schemaVersion"] = 2;
+    var mixedChannels = mixedRecipe["clips"]![0]!["channels"]!.AsArray();
+    mixedChannels.Add(JsonNode.Parse("""
+        {"target":{"node":"Body","key":"FaceKeys","shapeKey":"WinkLeft"},"property":"shapeKeyWeight",
+         "neutral":0,"minimum":0,"maximum":1,"interpolation":"LINEAR","keyframes":[[0,0],[6,0.8],[12,0]]}
+        """));
+    MotionValidation.Recipe(mixedRecipe);
+    mixedChannels[0]!["keyframes"]!.AsArray().Insert(2, JsonNode.Parse("[6.5,[0,0,0.25]]"));
+    try
+    {
+        MotionValidation.Recipe(mixedRecipe);
+        throw new Exception("The mixed recipe admitted a subframe transform displacement");
+    }
+    catch (InvalidOperationException error) when (error.Message.Contains("integer frames", StringComparison.Ordinal))
+    {
+        Check(true, "mixed recipe rejects subframe transform displacement before native work");
+    }
+    mixedRecipe["schemaVersion"] = 1;
+    mixedChannels.RemoveAt(1);
+    MotionValidation.Recipe(mixedRecipe);
+    Check(true, "legacy transform-only recipe still admits its historical subframe keys");
+
     passed += MechanicalAdmissionFixtures.Run(w, FixtureRecipe());
     var mechanicalOptions = Settings("mechanical");
     mechanicalOptions["model"] = "mechanical-fixtures/assembly.glb";

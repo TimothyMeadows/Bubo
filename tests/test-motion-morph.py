@@ -5,7 +5,9 @@ import copy
 from hashlib import sha256
 import importlib.util
 import json
+import math
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,7 +29,8 @@ def fixture():
     transform = {"target": {"node": "Prop"}, "property": "location",
                  "keyframes": [[0, [1.5, 0, .4]], [6, [1.5, 0, .6]], [12, [1.5, 0, .4]]]}
     rotation = {"target": {"node": "Prop"}, "property": "rotation_quaternion",
-                "keyframes": [[0, [0, 0, 0, 1]], [6, [0, .3826834324, 0, .9238795325]], [12, [0, 0, 0, 1]]]}
+                "keyframes": [[0, [0, 0, 0, 1]], [5, [0, 0, 0, 1]], [6, [0, .2588190451, 0, .9659258263]],
+                              [7, [0, .5, 0, .8660254038]], [12, [0, 0, 0, 1]]]}
     scale = {"target": {"node": "Prop"}, "property": "scale",
              "keyframes": [[0, [1, 1, 1]], [6, [1.1, .9, 1.2]], [12, [1, 1, 1]]]}
     talk = {"id": "talk", "role": "speech", "loop": False, "rootMotion": "in-place",
@@ -63,6 +66,12 @@ class MotionMorphContract(unittest.TestCase):
         before = copy.deepcopy(recipe)
         validate_recipe(recipe, "rigid")
         self.assertEqual(recipe, before)
+
+    def test_mixed_rejects_a_subframe_transform_displacement(self):
+        recipe = fixture()
+        recipe["clips"][0]["channels"][1]["keyframes"].insert(2, [6.5, [1.5, 0, 1.2]])
+        with self.assertRaisesRegex(ValueError, "integer frames"):
+            validate_recipe(recipe, "rigid")
 
     def test_rejects_missing_key_owner_basis_and_vector_weight(self):
         for replace in (lambda channel: channel["target"].pop("key"),
@@ -159,6 +168,20 @@ def native(blender, cli=None):
     document, binary = reader.read_glb(work / exported["artifacts"]["glb"])
     animation = reader.animation(document, "talk")
     prop = next(index for index, node in enumerate(document["nodes"]) if node["name"] == "Prop")
+    rotation = next(channel for channel in animation["channels"] if channel["target"] == {"node": prop, "path": "rotation"})
+    rotation_times, rotation_values, _ = reader.track(document, binary, animation, rotation)
+    fast_keys = [rotation_values[next(index for index, time in enumerate(rotation_times) if abs(time - frame / revised["fps"]) < 1e-6)]
+                 for frame in (5, 6)]
+    assert abs(math.degrees(reader.quaternion_angle(*fast_keys)) - 30) < .001
+    rotation_output = document["accessors"][animation["samplers"][rotation["sampler"]]["output"]]
+    rotation_view = document["bufferViews"][rotation_output["bufferView"]]
+    offset = rotation_view.get("byteOffset", 0) + rotation_output.get("byteOffset", 0)
+    scaled_key = bytearray(binary)
+    quaternion = struct.unpack_from("<4f", scaled_key, offset)
+    struct.pack_into("<4f", scaled_key, offset, *(component * .98 for component in quaternion))
+    invalid_rotation = "invalid-rotation-key.glb"
+    reader.write_glb(work / invalid_rotation, document, scaled_key)
+    stage("review", invalid_rotation, revised, "-invalid-rotation-key", error="Exported transform quaternion key must be normalized")
     removed = next(channel for channel in animation["channels"] if channel["target"] == {"node": prop, "path": "translation"})
     animation["channels"].remove(removed)
     assert any(channel["target"]["path"] == "weights" for channel in animation["channels"])

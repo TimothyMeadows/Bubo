@@ -181,6 +181,7 @@ public static class MotionValidation
             {
                 if (target is not null && (target.ContainsKey("shapeKey") || target.ContainsKey("key")))
                     throw new InvalidOperationException("Morph identities require a version 2 shapeKeyWeight channel");
+                if (version == 2) ValidateTransformFrames(Array(channel, "keyframes"), first, last);
                 continue;
             }
             if (version != 2 || target is null)
@@ -210,6 +211,22 @@ public static class MotionValidation
             if (keys[0]![0]!.GetValue<int>() != first || previous != last)
                 throw new InvalidOperationException("Morph keys must cover both declared endpoints");
         }
+    }
+
+    static void ValidateTransformFrames(JsonArray keys, int first, int last)
+    {
+        if (keys.Count < 2)
+            throw new InvalidOperationException("Version 2 transform channels require two or more keys");
+        var previous = first - 1;
+        foreach (var key in keys)
+        {
+            if (key is not JsonArray { Count: 2 } pair || pair[0] is not JsonValue value
+                || !value.TryGetValue<int>(out var frame) || frame <= previous || frame > last)
+                throw new InvalidOperationException("Version 2 transform keys require strictly increasing, in-range integer frames");
+            previous = frame;
+        }
+        if (keys[0]![0]!.GetValue<int>() != first || previous != last)
+            throw new InvalidOperationException("Version 2 transform keys must cover both declared endpoints");
     }
 
     public static JsonObject Glb(string absolutePath, long maximumBytes = 1073741824)
