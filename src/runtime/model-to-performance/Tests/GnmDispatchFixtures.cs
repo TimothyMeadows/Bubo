@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Bubo.Performance.Infrastructure;
@@ -72,6 +73,17 @@ internal static class GnmDispatchFixtures
                     && !File.Exists(Path.Combine(root, worker.Attempt!, "receipt.json")),
                     "A compatible substituted GNM " + substitution + " cannot receive the authorized producer's success receipt");
             }
+            foreach (var change in new[] { (Field: "cue", Seed: "54"), (Field: "model-path", Seed: "55"), (Field: "on-disk", Seed: "56") })
+            {
+                var originalRequest = Write(root, "inputs/request-" + change.Field + ".json",
+                    new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = change.Seed }));
+                var worker = new Worker(root, substitute: change.Field);
+                await Reject(() => Dispatch(root, "fixture-request-pose", originalRequest, worker),
+                    change.Field == "on-disk" ? "reference digest changed" : "complete authorized operation payload and model identities");
+                check(worker.Launches == 1 && Claims(root, "gnm-head", originalRequest) == 1
+                    && !File.Exists(Path.Combine(root, worker.Attempt!, "receipt.json")),
+                    "Changing the GNM pose request's " + change.Field + " under the original producer emits no success receipt");
+            }
 
             var interruption = Write(root, "inputs/interrupted.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "789" }));
             using var cancellation = new CancellationTokenSource();
@@ -100,6 +112,16 @@ internal static class GnmDispatchFixtures
             var rgb = Write(root, "inputs/prepared.npy", new { fixture = "RGB" });
             var timing = Write(root, "inputs/timeline.json", new { fixture = "presentation" });
             var capture = new GnmCapture(video, rgb, timing, "performer-a", "cpu", "edge_xxs", 450, true, 80);
+            var otherVideo = Write(root, "inputs/capture-eyes.mp4", new { fixture = "another synthetic capture" });
+            var eyesRequest = capture with { Original = otherVideo };
+            var eyesSource = Write(root, "inputs/eyes-request.json",
+                new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Capture: eyesRequest));
+            var changedEyes = new Worker(root, substitute: "eyes");
+            await Reject(() => Dispatch(root, "fixture-request-capture", eyesSource, changedEyes, eyesRequest),
+                "complete authorized operation payload and model identities");
+            check(changedEyes.Launches == 1 && Claims(root, "gnm-prediction", otherVideo) == 1
+                && !File.Exists(Path.Combine(root, changedEyes.Attempt!, "receipt.json")),
+                "Flipping captureEyes under the original GNM producer emits no success receipt");
             var prepared = Write(root, "inputs/capture.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Capture: capture));
             var captured = new Worker(root);
             await Reject(() => Dispatch(root, "fixture-d", prepared, captured, capture, performer: "performer-b"), "selected performer");
@@ -381,9 +403,21 @@ internal static class GnmDispatchFixtures
                 : [new(new Tick(50), -.7), new(new Tick(60), null)];
             var track = new Track("bubo-face-track/v1", input.Operation == "poses" ? "authored" : "capture",
                 wrongClock ? new Clock(Clock.Rate, new Tick(99)) : Clock, [new("blink.left", input.Source.Bindings[0].Neutral, values)]);
-            var request = Write(root, input.Attempt + "/worker-request.json", new { schemaVersion = "bubo-gnm-worker-request/v2",
-                input.Operation, producer = input.Producer, input.Source.Bindings, input.Source.Clock });
             var trackRef = Write(root, input.Attempt + "/worker-track.json", track);
+            var requestPath = input.Attempt + "/worker-request.json";
+            var fullRequest = Path.Combine(root, requestPath);
+            File.WriteAllBytes(fullRequest, input.WorkerRequestBytes.ToArray());
+            var request = new FileIdentity(requestPath, Workspace.Hash(fullRequest));
+            if (substitute is "cue" or "eyes" or "model-path" or "on-disk")
+            {
+                var changedRequest = JsonNode.Parse(input.WorkerRequestBytes.Span)!;
+                if (substitute == "eyes") changedRequest["capture"]!["captureEyes"] = false;
+                else if (substitute == "model-path")
+                    changedRequest["models"]!["mapper"] = Path.Combine(root, "inputs/model/other.tflite");
+                else changedRequest["pose"]!["cue"]![1]!["value"] = .2;
+                var changedIdentity = Write(root, requestPath, changedRequest);
+                if (substitute != "on-disk") request = changedIdentity;
+            }
             var observedProducer = input.Producer;
             if (substitute == "mapper")
             {

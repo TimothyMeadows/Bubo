@@ -1,5 +1,6 @@
 """Execute audited GNM adapter functions from one protected local attempt."""
 
+from contextlib import ExitStack
 from fractions import Fraction
 from hashlib import sha256
 import json
@@ -119,7 +120,7 @@ def capture_buffer(file):
     return frames
 
 
-def snapshot(file, target, reference, limit):
+def snapshot(file, target, reference, limit, leases):
     fields(reference, "path sha256")
     source = canonical_file(file)
     size = source.stat().st_size
@@ -129,7 +130,7 @@ def snapshot(file, target, reference, limit):
     if native.disk_usage(target.parent).free < size:
         raise ValueError("Insufficient local disk space to snapshot the authorized GNM input.")
     native.verify_checkpoint_file(source, target, size, expected, "the authorized OpenXR producer")
-    return target
+    return native.pin_snapshot(target, size, expected, leases)
 
 
 def run(packet, *, checkpoint_parent=None):
@@ -160,18 +161,19 @@ def run(packet, *, checkpoint_parent=None):
     if checkpoint_parent is None:
         raise ValueError("GNM requires a reserved attempt directory for verified input snapshots.")
     checkpoint_parent = canonical_file(checkpoint_parent, directory=True)
-    with TemporaryDirectory(prefix="gnm-inputs-", dir=checkpoint_parent) as scratch:
-        track, evidence = run_verified(packet, models, files, bindings, names, rate, length, Path(scratch))
+    with TemporaryDirectory(prefix="gnm-inputs-", dir=checkpoint_parent) as scratch, ExitStack() as leases:
+        track, evidence = run_verified(packet, models, files, bindings, names, rate, length, Path(scratch), leases)
     if tuple(evidence.get("openxrNames", ())) != tuple(names):
         raise ValueError("GNM observations were produced by a different OpenXR channel layout.")
     return track, {**evidence, "producer": producer}
 
 
-def run_verified(packet, models, files, bindings, names, rate, length, scratch):
-    basis = snapshot(models["headBasis"], scratch / "head.npz", files["headBasis"], 8 * 1024**3)
+def run_verified(packet, models, files, bindings, names, rate, length, scratch, leases):
+    basis = snapshot(models["headBasis"], scratch / "head.npz", files["headBasis"], 8 * 1024**3, leases)
     mapper_path = canonical_file(models["mapper"])
-    mapper = snapshot(mapper_path, scratch / "model.tflite", files["mapper"], RESULT_LIMIT)
-    snapshot(mapper_path.with_name("metadata.json"), scratch / "metadata.json", files["mapperMetadata"], 1024 * 1024)
+    mapper = snapshot(mapper_path, scratch / "model.tflite", files["mapper"], RESULT_LIMIT, leases)
+    metadata = snapshot(mapper_path.with_name("metadata.json"), scratch / "metadata.json", files["mapperMetadata"],
+                        1024 * 1024, leases)
     if packet["operation"] == "poses":
         pose = fields(packet["pose"], "label seed cue")
         seed = decimal(pose["seed"])
@@ -181,14 +183,14 @@ def run_verified(packet, models, files, bindings, names, rate, length, scratch):
             raise ValueError("A pose needs bounded editable key timings.")
         cue = [(checked_ticks(decimal(key["tick"])), key["value"]) for key in
                (fields(item, "tick value") for item in pose["cue"])]
-        decoder = snapshot(models["decoder"], scratch / "decoder.npz", files["decoder"], 8 * 1024**3)
-        return native.sample_pose(basis, mapper, decoder, openxr_names=names, label=pose["label"], seed=seed,
+        decoder = snapshot(models["decoder"], scratch / "decoder.npz", files["decoder"], 8 * 1024**3, leases)
+        return native.sample_pose(basis.path, mapper, metadata, decoder.path, openxr_names=names, label=pose["label"], seed=seed,
                                   bindings=bindings, cue=cue, rate=rate, length=length)
 
     capture = fields(packet["capture"], "rgb timeline accelerator preset minimumLandmarks captureEyes maximumGapMs")
-    timeline = snapshot(capture["timeline"], scratch / "timeline.json", files["timeline"], PACKET_LIMIT)
-    rgb = snapshot(capture["rgb"], scratch / "capture.npy", files["rgb"], native.MAX_CAPTURE_BYTES + 4096)
-    frames, timebase, origin, offset, mirrored = capture_timeline(timeline)
+    timeline = snapshot(capture["timeline"], scratch / "timeline.json", files["timeline"], PACKET_LIMIT, leases)
+    rgb = snapshot(capture["rgb"], scratch / "capture.npy", files["rgb"], native.MAX_CAPTURE_BYTES + 4096, leases)
+    frames, timebase, origin, offset, mirrored = capture_timeline(timeline.path)
     glr, gmr = (canonical_file(models[key], directory=True) for key in ("glr", "gmr"))
     preset = native.GLR_PRESETS.get(capture["preset"])
     pinned = {"glrMetadata": native.GLR_METADATA, "glrWeights": preset,
@@ -197,12 +199,12 @@ def run_verified(packet, models, files, bindings, names, rate, length, scratch):
         fields(files[role], "path sha256")
         if pin is None or files[role]["sha256"] != pin[1]:
             raise ValueError("The original capture authorization does not bind the pinned checkpoint producer.")
-    return native.fit_capture(capture_buffer(rgb), frames, basis, mapper, glr, gmr,
+    return native.fit_capture(capture_buffer(rgb.path), frames, basis.path, mapper, metadata, glr, gmr,
                               openxr_names=names, bindings=bindings, rate=rate, length=length,
                               timebase=timebase, origin=origin, offset=offset, mirrored=mirrored,
                               accelerator=capture["accelerator"], glr_preset=capture["preset"],
                               minimum_landmarks=capture["minimumLandmarks"], capture_eyes=capture["captureEyes"],
-                              maximum_gap_ms=capture["maximumGapMs"], checkpoint_workspace=scratch)
+                              maximum_gap_ms=capture["maximumGapMs"], checkpoint_workspace=scratch, leases=leases)
 
 
 def publish(file, result):

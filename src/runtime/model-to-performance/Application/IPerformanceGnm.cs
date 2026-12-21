@@ -27,7 +27,8 @@ public sealed record GnmSource(string SchemaVersion, Clock Clock, GnmBinding[] B
     GnmPose? Pose = null, GnmCapture? Capture = null);
 
 public sealed record GnmNativeInput(string Attempt, string Operation, GnmRequest Request,
-    GnmInstallation Installation, GnmSource Source, FileIdentity[] References, GnmProducer Producer);
+    GnmInstallation Installation, GnmSource Source, FileIdentity[] References, GnmProducer Producer,
+    ReadOnlyMemory<byte> WorkerRequestBytes);
 
 public sealed record GnmProducer(string SchemaVersion, string Attempt, string SourceRevision, string ModelId,
     GnmRequest Selection, IReadOnlyDictionary<string, FileIdentity> Files, string[] OpenxrNames);

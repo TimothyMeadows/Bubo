@@ -4,6 +4,7 @@
 from fractions import Fraction
 from hashlib import sha256
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -221,7 +222,7 @@ class GnmWorkerFixtures(unittest.TestCase):
                 worker.main([request, track_file, evidence_file, digest])
                 self.assertEqual(native_pose.call_args.kwargs["seed"], 2**64 - 1)
                 self.assertEqual(native_pose.call_args.kwargs["length"], 100)
-                self.assertNotEqual(native_pose.call_args.args[1], Path(packet["models"]["mapper"]))
+                self.assertNotEqual(native_pose.call_args.args[1].path, Path(packet["models"]["mapper"]))
                 self.assertEqual(json.loads(track_file.read_text(encoding="utf-8")), {"kind": "authored"})
                 self.assertEqual(json.loads(evidence_file.read_text(encoding="utf-8")), {
                     **result, "producer": packet["producer"], "workerRequestSha256": digest,
@@ -272,6 +273,85 @@ class GnmWorkerFixtures(unittest.TestCase):
             with mock.patch.object(worker.native, "sample_pose", return_value=({"kind": "authored"}, {"openxrNames": other_names})):
                 with self.assertRaisesRegex(ValueError, "different OpenXR channel layout"):
                     worker.run(packet, checkpoint_parent=folder)
+
+    def test_post_snapshot_compatible_mapper_is_never_consumed(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary)
+            packet = self.pose_packet(folder)
+            original = Path(packet["models"]["mapper"]).read_bytes()
+            replacement = folder / "compatible.tflite"
+            replacement.write_bytes(original.upper())
+            names = tuple(packet["producer"]["openxrNames"])
+            basis_names = tuple(f"pca_{index}" for index in range(383))
+            version = SimpleNamespace(V4="fixture-v4")
+            geometry = SimpleNamespace(major_version=version.V4, variant=SimpleNamespace(name="HEAD"),
+                                       expression_names=basis_names)
+            metadata = SimpleNamespace(gnm_shape_version=SimpleNamespace(name="V4_0"),
+                                       input_expression_names=basis_names, output_expression_names=names)
+            mapper = SimpleNamespace(input_dimension=383, output_dimension=68, metadata=metadata)
+            from_bytes = mock.Mock(return_value=mapper)
+            upstream = {
+                "gnm": SimpleNamespace(gnm_specs=SimpleNamespace(GNMMajorVersion=version)),
+                "gnm.shape": SimpleNamespace(gnm_numpy=SimpleNamespace(
+                    GNM=SimpleNamespace(from_custom_file=lambda _: geometry))),
+                "gnm.shape.conversion.openxr.pca_to_openxr": SimpleNamespace(
+                    expression_mapper=SimpleNamespace(ExpressionMapper=SimpleNamespace(from_tflite_bytes=from_bytes)),
+                    expression_mapper_metadata=SimpleNamespace(ExpressionMapperMetadata=SimpleNamespace(
+                        from_json_dict=lambda _: metadata))),
+            }
+
+            def consume(head, snapshot, metadata_snapshot, _decoder, **selected):
+                with mock.patch.dict(sys.modules, upstream):
+                    return_value = worker.native.load_basis_and_mapper(head, snapshot, metadata_snapshot,
+                                                                      selected["openxr_names"])
+                self.assertEqual(return_value[2], names)
+                return {"kind": "authored"}, {"openxrNames": names}
+
+            original_snapshot = worker.snapshot
+            attempts = []
+
+            def replace_after_snapshot(file, target, reference, limit, leases):
+                if target.name == "decoder.npz":
+                    consumed_path = target.parent / "model.tflite"
+                    self.assertEqual(consumed_path.read_bytes(), original)
+                    if os.name == "nt":
+                        with self.assertRaises(PermissionError):
+                            replacement.replace(consumed_path)
+                        with self.assertRaises(PermissionError):
+                            consumed_path.write_bytes(replacement.read_bytes())
+                    else:
+                        replacement.replace(consumed_path)
+                        self.assertEqual(consumed_path.read_bytes(), original.upper())
+                    attempts.append(consumed_path)
+                return original_snapshot(file, target, reference, limit, leases)
+
+            with (
+                mock.patch.object(worker, "snapshot", side_effect=replace_after_snapshot),
+                mock.patch.object(worker.native, "sample_pose", side_effect=consume),
+            ):
+                worker.run(packet, checkpoint_parent=folder)
+            self.assertEqual(len(attempts), 1)
+            from_bytes.assert_called_once_with(original, gnm_version=version.V4, metadata=metadata)
+            self.assertFalse(attempts[0].exists())
+
+    def test_mapper_replaced_after_copy_before_lease_is_rejected_before_sdk(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary)
+            packet = self.pose_packet(folder)
+            copy = worker.native.verify_checkpoint_file
+
+            def altered_copy(source, output, size, expected, label):
+                copy(source, output, size, expected, label)
+                if output.name == "model.tflite":
+                    output.write_bytes(output.read_bytes().upper())
+
+            with (
+                mock.patch.object(worker.native, "verify_checkpoint_file", side_effect=altered_copy),
+                mock.patch.object(worker.native, "sample_pose") as sample,
+            ):
+                with self.assertRaisesRegex(ValueError, "leased GNM snapshot"):
+                    worker.run(packet, checkpoint_parent=folder)
+                sample.assert_not_called()
 
     def test_capture_timeline_preserves_pts_and_explicit_missing_regions(self):
         with fixture_directory() as temporary:

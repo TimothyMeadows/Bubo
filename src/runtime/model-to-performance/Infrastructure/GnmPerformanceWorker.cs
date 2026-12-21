@@ -1,5 +1,5 @@
 using System.Runtime.InteropServices;
-using System.Text.Json;
+using System.Security.Cryptography;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
@@ -35,40 +35,15 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
         if (Directory.Exists(attempt) || File.Exists(attempt)) throw new InvalidOperationException("GNM private attempt already exists.");
         Directory.CreateDirectory(attempt);
         var capture = input.Source.Capture;
-        var models = new Dictionary<string, string>
-        {
-            ["headBasis"] = workspace.Resolve(install.Models.HeadBasis.Path), ["mapper"] = workspace.Resolve(install.Models.Mapper.Path)
-        };
-        var packet = new Dictionary<string, object>
-        {
-            ["schemaVersion"] = "bubo-gnm-worker-request/v2", ["operation"] = input.Operation,
-            ["models"] = models, ["clock"] = input.Source.Clock, ["bindings"] = input.Source.Bindings,
-            ["producer"] = input.Producer
-        };
-        if (capture is null)
-        {
-            models["decoder"] = workspace.Resolve(install.Models.Decoder!.Path);
-            packet["pose"] = input.Source.Pose!;
-        }
-        else
-        {
-            models["glr"] = workspace.Resolve(install.Models.Glr!);
-            models["gmr"] = workspace.Resolve(install.Models.Gmr!);
-            packet["capture"] = new
-            {
-                rgb = workspace.Resolve(capture.Rgb.Path), timeline = workspace.Resolve(capture.Timeline.Path),
-                capture.Accelerator, capture.Preset, capture.MinimumLandmarks, capture.CaptureEyes, capture.MaximumGapMs
-            };
-        }
         var request = input.Attempt + "/worker-request.json";
+        var requestIdentity = new FileIdentity(request, Convert.ToHexStringLower(SHA256.HashData(input.WorkerRequestBytes.Span)));
         using (var stream = new FileStream(workspace.ResolveWrite(request), FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
-            JsonSerializer.Serialize(stream, packet, Workspace.Json);
+            stream.Write(input.WorkerRequestBytes.Span);
             stream.Flush(flushToDisk: true);
         }
         var track = input.Attempt + "/worker-track.json";
         var evidence = input.Attempt + "/worker-evidence.json";
-        var requestIdentity = new FileIdentity(request, workspace.HashProjectFile(request));
         var executable = workspace.Resolve(install.Python.Path);
         var args = new[] { "-I", "-B", "-S", bundle["bootstrap.py"].Path, install.PythonVersion, Path.GetDirectoryName(executable)!,
             workspace.Resolve(install.SitePackages),

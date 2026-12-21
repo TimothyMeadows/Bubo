@@ -100,9 +100,10 @@ public sealed partial class PerformanceService
         var producer = ReadGnmProducer(attempt, selection, installation, source);
         var expectedProducer = JsonNode.Parse(PerformanceJson.Encode(producer));
         var expectedNames = JsonNode.Parse(PerformanceJson.Encode(producer.OpenxrNames));
-        var expectedBindings = JsonNode.Parse(PerformanceJson.Encode(source.Bindings));
+        var workerRequestBytes = GnmProtectedRequest.Encode(workspace, request.Operation, source, producer);
+        var expectedRequest = new FileIdentity(attempt + "/worker-request.json", PerformanceJson.Hash(workerRequestBytes));
         var input = new GnmNativeInput(attempt, request.Operation, selection, installation,
-            source with { Bindings = [.. source.Bindings] }, inputs.ToArray(), producer);
+            source with { Bindings = [.. source.Bindings] }, inputs.ToArray(), producer, workerRequestBytes);
         var result = await gnm.Generate(input, token =>
         {
             Fresh(token);
@@ -129,14 +130,11 @@ public sealed partial class PerformanceService
             || result.WorkerRequest.Path != attempt + "/worker-request.json")
             throw new InvalidOperationException("GNM worker output escaped its allocated private attempt.");
         var observations = PerformanceJson.Load<JsonObject>(workspace, result.Evidence, 2_097_152).Value;
-        var workerRequest = PerformanceJson.Load<JsonObject>(workspace, result.WorkerRequest, 2_097_152).Value;
-        if (workerRequest["schemaVersion"]?.GetValue<string>() != "bubo-gnm-worker-request/v2"
-            || workerRequest["operation"]?.GetValue<string>() != request.Operation
-            || !JsonNode.DeepEquals(workerRequest["producer"], expectedProducer)
-            || !JsonNode.DeepEquals(workerRequest["bindings"], expectedBindings)
-            || !JsonNode.DeepEquals(workerRequest["clock"], JsonNode.Parse(PerformanceJson.Encode(source.Clock)))
-            || !JsonNode.DeepEquals(observations["producer"], expectedProducer)
-            || observations["workerRequestSha256"]?.GetValue<string>() != result.WorkerRequest.Sha256
+        if (result.WorkerRequest != expectedRequest)
+            throw new InvalidOperationException("GNM worker request differs from the complete authorized operation payload and model identities.");
+        _ = PerformanceJson.Load<JsonObject>(workspace, expectedRequest, 2_097_152);
+        if (!JsonNode.DeepEquals(observations["producer"], expectedProducer)
+            || observations["workerRequestSha256"]?.GetValue<string>() != expectedRequest.Sha256
             || observations["workerTrackSha256"]?.GetValue<string>() != result.Track.Sha256
             || !JsonNode.DeepEquals(observations["openxrNames"], expectedNames))
             throw new InvalidOperationException("GNM output is missing its exact authorized OpenXR producer, request or track identity.");
