@@ -69,9 +69,9 @@ public static partial class Mixer
                 var delta = 0.0;
                 foreach (var (source, track, eventTicks) in active)
                 {
-                    var sourceTick = eventTicks.TryGetValue(tick, out var exact)
-                        ? exact : Timeline.Map(tick, recipe.Clock, source.Track.Clock, source.TimeMap);
-                    var sample = Sample(track.Keys, sourceTick);
+                    var position = eventTicks.TryGetValue(tick, out var exact)
+                        ? new SourcePosition(exact) : Timeline.Map(tick, recipe.Clock, source.Track.Clock, source.TimeMap);
+                    var sample = Sample(track.Keys, position);
                     if (sample is null) continue;
                     delta = sample.Value - track.Neutral;
                     break;
@@ -180,8 +180,9 @@ public static partial class Mixer
         var events = new Dictionary<long, long>();
         if (source.TimeMap is { } anchors)
             foreach (var anchor in anchors) ticks.Add(anchor.DestinationTick.Value);
-        foreach (var key in channel.Keys)
+        for (var index = 0; index < channel.Keys.Length; ++index)
         {
+            var key = channel.Keys[index];
             var input = key.Tick.Value;
             if (input < 0) continue;
             long result;
@@ -198,27 +199,34 @@ public static partial class Mixer
             if (result > destination.Length.Value) continue;
             if (!events.TryAdd(result, input)) throw new InvalidOperationException("Distinct source events collapse onto the same master tick.");
             ticks.Add(result);
+            if (key.Value is not null)
+            {
+                if (result > 0 && (index == 0 || channel.Keys[index - 1].Value is null)) ticks.Add(result - 1);
+                if (result < destination.Length.Value && (index + 1 == channel.Keys.Length || channel.Keys[index + 1].Value is null))
+                    ticks.Add(result + 1);
+            }
         }
         return events;
     }
 
-    static double? Sample(TrackKey[] keys, long position)
+    static double? Sample(TrackKey[] keys, SourcePosition position)
     {
         var left = 0;
         var right = keys.Length - 1;
-        if (position < keys[left].Tick.Value || position > keys[right].Tick.Value) return null;
+        if (position.Tick < keys[left].Tick.Value || position.Tick > keys[right].Tick.Value
+            || position.Tick == keys[right].Tick.Value && position.Fraction != 0) return null;
         while (right - left > 1)
         {
             var mid = left + (right - left) / 2;
-            if (keys[mid].Tick.Value <= position) left = mid;
+            if (keys[mid].Tick.Value <= position.Tick) left = mid;
             else right = mid;
         }
         var a = keys[left];
         var b = keys[right];
-        if (position == a.Tick.Value) return a.Value;
-        if (position == b.Tick.Value) return b.Value;
+        if (position.Tick == a.Tick.Value && position.Fraction == 0) return a.Value;
+        if (position.Tick == b.Tick.Value && position.Fraction == 0) return b.Value;
         if (a.Value is not double first || b.Value is not double last) return null;
-        var ratio = (double)(position - a.Tick.Value) / (b.Tick.Value - a.Tick.Value);
+        var ratio = (position.Tick - a.Tick.Value + position.Fraction) / (b.Tick.Value - a.Tick.Value);
         return first + (last - first) * ratio;
     }
 

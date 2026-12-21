@@ -28,7 +28,7 @@ def rigid_part(name, location, size, material, rig, bone):
     return obj
 
 
-def create(path, material_library=None):
+def create(path, material_library=None, inactive_body=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.fps = 30
@@ -111,6 +111,13 @@ def create(path, material_library=None):
                 key.data[vertex.index].co.y -= .012
     # Keep one nonzero rest value and visibly different left/right eye scales.
     face.data.shape_keys.key_blocks["BlinkLeft"].value = .075
+    eyelash = rigid_part("Eyelash", (.115, -.22, 1.65), (.05, .01, .015), iris, rig, "Head")
+    world = eyelash.matrix_world.copy()
+    eyelash.parent_type = "OBJECT"
+    eyelash.parent = face
+    eyelash.matrix_world = world
+    eyelash.shape_key_add(name="Basis")
+    eyelash.shape_key_add(name="BlinkLeft").data[0].co.z += .01
     rigid_part("EyeLeft", (.115, -.19, 1.6), (.075, .041, .052), iris, rig, "Head")
     rigid_part("EyeRight", (-.115, -.19, 1.6), (.057, .041, .05), iris, rig, "Head")
     rigid_part("UpperTeeth", (0, -.19, 1.37), (.08, .023, .017), enamel, rig, "Head")
@@ -130,6 +137,20 @@ def create(path, material_library=None):
     body = rig.animation_data.action
     body.name = "ForgeIdle"
     body.pose_markers.new("HoldHammer").frame = 60
+    if inactive_body:
+        owner = rig.animation_data
+        original_slot = owner.action_slot
+        stash = owner.nla_tracks.new()
+        stash.name = body.name
+        stash.strips.new(body.name, 0, body).action_slot = original_slot
+        stash.mute = True
+        preview = bpy.data.actions.new("UnselectedJawPreview")
+        owner.action = preview
+        owner.action_slot = preview.slots.new(id_type="OBJECT", name=rig.name)
+        jaw = rig.pose.bones["Jaw"]
+        for frame, offset in [(0, 0), (30, .02), (60, 0)]:
+            jaw.location.x = offset
+            jaw.keyframe_insert("location", frame=frame)
     scene.timeline_markers.new("HoldHammer", frame=60)
     scene.frame_set(0)
     if material_library is not None:
@@ -146,5 +167,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--material-library", type=Path)
+    parser.add_argument("--inactive-body", action="store_true")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    create(args.output, args.material_library)
+    create(args.output, args.material_library, args.inactive_body)

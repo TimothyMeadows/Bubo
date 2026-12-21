@@ -168,7 +168,7 @@ public sealed partial class PerformanceService
             throw new InvalidOperationException("Fresh-process Blender verification report changed.");
     }
 
-    Packet<RigReceipt> ReadPreparedRig(FileIdentity manifestRef, Manifest manifest, Rig map, bool requireCurrentAdmission = true)
+    Packet<RigReceipt> ReadPreparedRig(FileIdentity manifestRef, Manifest manifest, Rig map)
     {
         var path = RigReceiptPath(manifest);
         if (!File.Exists(workspace.Resolve(path)))
@@ -180,11 +180,8 @@ public sealed partial class PerformanceService
             || data.Inspection.Path != data.Attempt + "/inspect/inspection.json"
             || ReadInspection(data.Inspection.Path, data.Source, map).Identity != data.Inspection)
             throw new InvalidOperationException("Rig inspection differs from the exact registered source, manifest or map.");
-        if (requireCurrentAdmission)
-        {
-            _ = AdmitRig(data.Source, data.Authorization);
-            VerifyTool(data);
-        }
+        _ = AdmitRig(data.Source, data.Authorization);
+        VerifyTool(data);
         return receipt;
     }
 
@@ -394,7 +391,7 @@ public sealed partial class PerformanceService
 
     static object RigResult(FileIdentity manifest, Packet<RigReceipt> rig) => new
     {
-        manifest, stage = "rig-inspected", inspection = rig.Value.Inspection, rigReceipt = rig.Identity,
+        manifest, stage = "rig-inspected", valid = true, inspection = rig.Value.Inspection, rigReceipt = rig.Identity,
         rigFingerprint = rig.Value.RigFingerprint,
         review = new { kind = "rig", subject = "rig/" + rig.Value.Inspection.Sha256 }
     };

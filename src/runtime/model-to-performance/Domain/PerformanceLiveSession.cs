@@ -6,7 +6,8 @@ public enum LiveUnderrun { HoldThenRelease, Pause }
 
 public sealed record LivePerformanceLimits(
     int Rate, int AudioChannels, int Capacity, int MaximumBlock, int FacialCapacity,
-    int LookAhead, int Hold, int Release, long MaximumFrames, TimeSpan Lifetime, LiveUnderrun Underrun);
+    int MinimumFaceInterval, int LookAhead, int Hold, int Release, long MaximumFrames,
+    TimeSpan Lifetime, LiveUnderrun Underrun);
 
 /// <summary>Bounded single-line state for local provider and game audio ports.</summary>
 public sealed class PerformanceLiveSession
@@ -32,11 +33,15 @@ public sealed class PerformanceLiveSession
             || limits.AudioChannels is < 1 or > 2 || limits.Capacity < 2 || limits.Capacity > limits.Rate * 30
             || limits.MaximumBlock < 1 || limits.MaximumBlock > limits.Capacity
             || limits.FacialCapacity is < 2 or > 4096 || limits.LookAhead < 1 || limits.LookAhead > limits.Capacity
+            || limits.MinimumFaceInterval < 1 || limits.MinimumFaceInterval > limits.Rate
             || limits.Hold < 0 || limits.Hold > limits.Rate || limits.Release < 1 || limits.Release > limits.Rate
             || limits.MaximumFrames < limits.LookAhead || limits.MaximumFrames > 600L * limits.Rate
             || limits.Lifetime <= TimeSpan.Zero || limits.Lifetime > TimeSpan.FromMinutes(15)
             || !Enum.IsDefined(limits.Underrun) || neutral.IsEmpty || neutral.Length > 256)
             throw new ArgumentException("Invalid bounded live performance profile.");
+        var startupFrames = 1L + (limits.LookAhead + (long)limits.MinimumFaceInterval - 1) / limits.MinimumFaceInterval;
+        if (limits.FacialCapacity < startupFrames)
+            throw new ArgumentException("The facial buffer cannot reach the selected look-ahead at its declared maximum frame rate.");
         CheckNormalized(neutral);
         Session = session;
         Generation = generation;
@@ -95,7 +100,8 @@ public sealed class PerformanceLiveSession
         lock (sync)
         {
             if (!Active(session, generation)) return LiveInputResult.Stale;
-            if ((lastFace < 0 && tick != 0) || tick <= lastFace || tick > solverRead || values.Length != neutral.Length)
+            if ((lastFace < 0 && tick != 0) || tick <= lastFace || tick > solverRead || values.Length != neutral.Length
+                || (lastFace >= 0 && tick - lastFace < limits.MinimumFaceInterval && !(flushed && tick == written)))
                 throw new InvalidOperationException("Live facial clock, ordering or channel count changed.");
             if (future.Count >= limits.FacialCapacity) return LiveInputResult.Backpressure;
             CheckNormalized(values);

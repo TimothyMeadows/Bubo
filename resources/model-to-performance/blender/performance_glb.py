@@ -171,24 +171,45 @@ def verify_weight_ownership(document, items, values, sample_count):
     return width, by_target
 
 
-def compare_keyframes(times, values, keys, rate, error_limit):
-    expected_times = [int(key["tick"]) / rate for key in keys]
+def float32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def encoded_times(keys, rate):
+    expected = [float32(int(key["tick"]) / rate) for key in keys]
+    require(all(a < b for a, b in zip(expected, expected[1:])), "Distinct face keys collapse at float32 precision")
+    return expected
+
+
+def matching_time(actual, expected, rate):
+    encoded = float32(expected)
+    bits = struct.unpack("<I", struct.pack("<f", encoded))[0]
+    next_value = struct.unpack("<f", struct.pack("<I", bits + 1))[0]
+    return abs(actual - encoded) <= max(1 / rate, next_value - encoded)
+
+
+def delivered_samples(times, keys, rate):
+    """Bind each authored event to a separate representable key, then evaluate every delivered timestamp."""
+    expected = encoded_times(keys, rate)
+    indices = [nearest(times, time) for time in expected]
+    require(all(a < b for a, b in zip(indices, indices[1:])) and
+            all(matching_time(times[index], time, rate) for index, time in zip(indices, expected)),
+            "GLB lost a declared key time or collapsed distinct keys")
+    anchors = [times[index] for index in indices]
     expected_values = [key["value"] for key in keys]
-    max_error = 0.0
-    for t, expected in zip(expected_times, expected_values):
-        closest = nearest(times, t)
-        require(abs(times[closest] - t) <= max(1 / rate, 1e-6), "GLB lost a declared key time")
-        max_error = max(max_error, abs(values[closest] - expected))
-    for time, value in zip(times, values):
-        right = bisect_left(expected_times, time)
+    for time in times:
+        right = bisect_left(anchors, time)
         if right == 0:
-            expected = expected_values[0]
-        elif right == len(expected_times):
-            expected = expected_values[-1]
+            yield expected_values[0]
+        elif right == len(anchors):
+            yield expected_values[-1]
         else:
-            fraction = (time - expected_times[right - 1]) / (expected_times[right] - expected_times[right - 1])
-            expected = expected_values[right - 1] * (1 - fraction) + expected_values[right] * fraction
-        max_error = max(max_error, abs(value - expected))
+            fraction = (time - anchors[right - 1]) / (anchors[right] - anchors[right - 1])
+            yield expected_values[right - 1] * (1 - fraction) + expected_values[right] * fraction
+
+
+def compare_keyframes(times, values, keys, rate, error_limit):
+    max_error = max(abs(value - expected) for value, expected in zip(values, delivered_samples(times, keys, rate), strict=True))
     require(max_error <= error_limit, "GLB lost or changed a declared facial weight")
     return max_error
 
@@ -262,8 +283,8 @@ def verify(document, binary, curves, bindings):
     max_rotation_error = 0.0
     for identity, items in expected.items():
         times, values, interpolation = track(document, binary, clip, channels[identity])
-        require(interpolation == "LINEAR" and abs(times[0]) <= 1 / rate and
-                abs(times[-1] - length / rate) <= max(1 / rate, 1e-6),
+        require(interpolation == "LINEAR" and matching_time(times[0], 0, rate) and
+                matching_time(times[-1], length / rate, rate),
                 "Facial GLB clip duration or interpolation differs from the approved clock")
         if identity[1] == "weights":
             width, by_target = verify_weight_ownership(document, items, values, len(times))
@@ -280,14 +301,11 @@ def verify(document, binary, curves, bindings):
             reference = document["nodes"][item["node"]].get("rotation", [0, 0, 0, 1])
             require(quaternion_angle(reference, item["neutralQuaternion"]) < 1e-5,
                     "GLB rest rotation differs from the reviewed bone binding")
-            for key in keys:
-                t = int(key["tick"]) / rate
-                index = nearest(times, t)
-                require(abs(times[index] - t) <= max(1 / rate, 1e-6), "GLB lost a declared bone key time")
+            for actual, angle in zip(values, delivered_samples(times, keys, rate), strict=True):
                 # The Blender 4.5 exporter applies the bone's local bind rotation on
                 # the left. The source pose axis remains local to that bind basis.
-                orientation = quaternion_product(reference, axis_quaternion(item["axis"], key["value"]))
-                error = quaternion_angle(orientation, values[index])
+                orientation = quaternion_product(reference, axis_quaternion(item["axis"], angle))
+                error = quaternion_angle(orientation, actual)
                 max_rotation_error = max(max_rotation_error, math.degrees(error))
             require(max_rotation_error <= 0.25, "GLB lost or changed the signed orientation of a facial bone")
     if bindings.get("bodyClip"):

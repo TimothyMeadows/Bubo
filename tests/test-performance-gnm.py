@@ -2,16 +2,18 @@
 """CPU fixtures for GNM's named source boundary. No inference weights or footage."""
 
 from fractions import Fraction
+from hashlib import sha256
 import json
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resources/model-to-performance/providers/gnm"))
-from native import CaptureFrame, source_rois
+from native import CaptureFrame, fitter_device, source_rois, verified_checkpoint
 from track import Binding, Observation, authored_pose_track, capture_track, master_ticks
 import worker
 
@@ -42,6 +44,24 @@ def channel(track, name):
 
 
 class GnmTrackFixtures(unittest.TestCase):
+    def test_preset_requires_matching_checkpoint_and_explicit_fitter_device(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            metadata, binary = b"fixture model metadata", b"fixture model bytes"
+            (root / "metadata.json").write_bytes(metadata)
+            (root / "model.tflite").write_bytes(binary)
+            def identity(value):
+                return len(value), sha256(value).hexdigest()
+            self.assertEqual(verified_checkpoint(root, identity(metadata), identity(binary)), str(root))
+            with self.assertRaisesRegex(ValueError, "pinned official preset"):
+                verified_checkpoint(root, identity(metadata), identity(binary[::-1]))
+        device = SimpleNamespace(platform="cpu")
+        fake_jax = SimpleNamespace(devices=lambda backend: [device] if backend == "cpu" else [])
+        self.assertIs(fitter_device(fake_jax, "cpu"), device)
+        with self.assertRaisesRegex(ValueError, "requested GNM fitting device"):
+            fitter_device(fake_jax, "gpu")
+
     def test_canonical_ids_and_coarse_terminal_gap(self):
         track, evidence = capture_track([fitted(0)], NAMES, (
             Binding("eyes_closed_l", "blink.left"), Binding("jaw_drop", "jaw_open"),

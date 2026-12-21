@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+import gzip
 import hashlib
 import json
 import os
@@ -20,7 +21,8 @@ SCRIPTS = RESOURCES / "blender"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SCRIPTS))
 
-from performance_glb import CLIP, axis_quaternion, quaternion_product, read_glb, verify, write_glb
+from performance_glb import (CLIP, axis_quaternion, compare_keyframes, encoded_times, quaternion_product, read_glb,
+                             verify, write_glb)
 
 
 def fixture_curves(rig):
@@ -139,6 +141,42 @@ class PortableVerification(unittest.TestCase):
             self.binary = payload(quaternion_product(rest, wrong))
             with self.assertRaisesRegex(ValueError, "signed orientation"):
                 self.check_clip()
+        self.document["bufferViews"][0]["byteLength"] = 16
+        self.document["bufferViews"][1].update(byteOffset=16, byteLength=64)
+        self.document["accessors"][0]["count"] = self.document["accessors"][1]["count"] = 4
+        midpoint = quaternion_product(rest, axis_quaternion(axis, .15))
+        peak = quaternion_product(rest, axis_quaternion(axis, .3))
+        self.binary = struct.pack("<20f", 0, .5, 1, 2, *rest, *midpoint, *peak, *rest)
+        self.check_clip()
+        off_axis = quaternion_product(rest, axis_quaternion([0, 0, 1], 2.5))
+        self.binary = struct.pack("<20f", 0, .5, 1, 2, *rest, *off_axis, *peak, *rest)
+        with self.assertRaisesRegex(ValueError, "signed orientation"):
+            self.check_clip()
+
+    def test_float32_key_precision_and_collapsed_events(self):
+        keys = [{"tick": "0", "value": 0}, {"tick": "24580800", "value": .75},
+                {"tick": "28800000", "value": 0}]
+        self.assertEqual(compare_keyframes([0, 512.0999755859375, 600], [0, .75, 0], keys, 48000, .001), 0)
+        self.assertEqual(compare_keyframes([0, 512.0999755859375], [0, .75], keys[:2], 48000, .001), 0)
+        collapsed = [{"tick": str(tick), "value": 0} for tick in (512100000000, 512100000001)]
+        with self.assertRaisesRegex(ValueError, "collapse at float32 precision"):
+            encoded_times(collapsed, 1_000_000_000)
+
+    def test_audited_helper_cannot_be_shadowed(self):
+        evidence = ROOT / ".bubo/performance-blender-evidence"
+        evidence.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="audited-helper-", dir=evidence) as directory:
+            sandbox = Path(directory) / "resources"
+            scripts = sandbox / "model-to-performance/blender"
+            scripts.mkdir(parents=True)
+            for name in ("performance.py", "performance_glb.py", "scripts.json"):
+                shutil.copyfile(SCRIPTS / name, scripts / name)
+            helper = sandbox / "model-to-animation/blender/morph.py"
+            helper.parent.mkdir(parents=True)
+            shutil.copyfile(RESOURCES.parent / "model-to-animation/blender/morph.py", helper)
+            (scripts / "morph.py").write_text('raise AssertionError("unlisted helper ran")\n', encoding="utf-8")
+            subprocess.run([sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])", str(scripts / "performance.py")],
+                           check=True, cwd=scripts, capture_output=True)
 
 
 def executable(explicit):
@@ -185,7 +223,7 @@ def native_fixture(blender):
         run(SCRIPTS / "performance.py", "--job", write(attempt + ".json", job), label=attempt, error=error)
 
     source = work / "smith.blend"
-    run(RESOURCES / "fixtures/rigs/create_actor.py", "--output", source, label="fixture")
+    run(RESOURCES / "fixtures/rigs/create_actor.py", "--output", source, "--inactive-body", label="fixture")
     source_id = ref(source)
     stage("inspect", source)
     inspection = json.loads((work / "inspect/inspection.json").read_bytes())
@@ -204,6 +242,7 @@ def native_fixture(blender):
     assert {"ForgeIdle", CLIP} == names
     assert [scene["name"] for scene in doc["scenes"]] == ["Scene"]
     assert "UnselectedSceneObject" not in {item["name"] for item in doc["nodes"]}
+    assert "Eyelash" in {item["name"] for item in doc["nodes"]}
     report = json.loads((baked / "bindings.json").read_bytes())
     assert {binding["primitive"] for binding in report["channels"] if binding["id"] == "blink.left"} == {0, 1}
     reported_frame_rate = report["frameRate"]
@@ -215,13 +254,18 @@ def native_fixture(blender):
     conflicting["id"] = "hand.motion"
     conflicting["target"]["name"] = "HandR"
     authored["channels"].append(conflicting)
-    stage("bake", source, attempt="conflicting-bone", error="already belongs to the prior body action",
+    stage("bake", source, attempt="conflicting-bone", error="already belongs to the selected body action",
           curves=ref(write("conflict.json", authored)), bodyClip="ForgeIdle")
 
     linked = work / "linked.blend"
     run(RESOURCES / "fixtures/rigs/create_actor.py", "--output", linked, "--material-library", source,
         label="linked-fixture")
     stage("inspect", linked, attempt="linked-material", error="linked libraries or unpacked external dependencies")
+    assert b"Read blend:" not in (work / "linked-material.log").read_bytes()
+    compressed = work / "compressed.blend"
+    compressed.write_bytes(gzip.compress(source.read_bytes()))
+    stage("inspect", compressed, attempt="compressed-source", error="uncompressed little-endian 64-bit")
+    assert b"Read blend:" not in (work / "compressed-source.log").read_bytes()
     print("PASS: actual Blender 4.5 independent directed pose round trip with two face primitives and prior body clip.", flush=True)
 
 

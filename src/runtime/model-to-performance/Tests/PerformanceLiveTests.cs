@@ -8,9 +8,13 @@ internal static class PerformanceLiveTests
         var time = new TestClock();
         var limits = new LivePerformanceLimits(
             Rate: 24_000, AudioChannels: 1, Capacity: 8, MaximumBlock: 4, FacialCapacity: 8,
-            LookAhead: 2, Hold: 1, Release: 2, MaximumFrames: 30, Lifetime: TimeSpan.FromSeconds(2),
+            MinimumFaceInterval: 1, LookAhead: 2, Hold: 1, Release: 2, MaximumFrames: 30, Lifetime: TimeSpan.FromSeconds(2),
             Underrun: LiveUnderrun.HoldThenRelease);
         var live = new PerformanceLiveSession(id, 1, limits, [.1f], time);
+        var rejectedCapacity = false;
+        try { _ = new PerformanceLiveSession(id, 1, limits with { FacialCapacity = 2, LookAhead = 3 }, [.1f], time); }
+        catch (ArgumentException error) { rejectedCapacity = error.Message.Contains("look-ahead", StringComparison.Ordinal); }
+        check(rejectedCapacity, "live rejects a face queue too small to reach startup look-ahead");
         var buffer = new float[4];
         var pose = new float[1];
         check(live.PushAudio(id, 1, 0, 0, [.1f, .2f, .3f, .4f]) == LiveInputResult.Accepted

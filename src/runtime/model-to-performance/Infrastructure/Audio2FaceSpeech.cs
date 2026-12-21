@@ -69,13 +69,19 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var spec = new GpuProcessSpec(worker, [workspace.Resolve(install.Model.Path), workspace.Resolve(pcmPath), workspace.ResolveWrite(resultPath)],
             directory, workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
             host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));
-        await runner.RunGpu(spec, cancellation, reserve);
+        await runner.RunGpu(spec, cancellation, token =>
+        {
+            // The guardian has already rehashed the declared files under the lease.
+            // Check the complete directory inventory again so new dependencies cannot join the launch.
+            _ = AdmitInstallation(install, token, verifyBytes: false);
+            return reserve(token);
+        });
         _ = AdmitInstallation(install, cancellation);
         using var stream = File.OpenRead(workspace.Resolve(resultPath));
         return Audio2FaceTrack.Decode(stream, input.Clock, install.SamplingRate, pcm.Length, input.Mapping, cancellation);
     }
 
-    FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation)
+    FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true)
     {
         var platform = OperatingSystem.IsWindows() ? "win-x64" : OperatingSystem.IsLinux() ? "linux-x64" : "";
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || platform == "" || install.Target != platform)
@@ -98,7 +104,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             while (parent is not null && parent.StartsWith(toolRoot + "/", Comparison) && directories.Add(parent))
                 parent = Path.GetDirectoryName(parent)?.Replace('\\', '/');
             var actual = new FileInfo(workspace.Resolve(entry.Path));
-            if (!actual.Exists || actual.Length is < 1 or > 8L * 1024 * 1024 * 1024 || workspace.HashProjectFile(entry.Path) != entry.Sha256)
+            if (!actual.Exists || actual.Length is < 1 or > 8L * 1024 * 1024 * 1024
+                || verifyBytes && workspace.HashProjectFile(entry.Path) != entry.Sha256)
                 throw new InvalidOperationException("Audio2Face dependency digest or size differs: " + entry.Path);
         }
         if (!closure.TryGetValue(install.Worker.Path, out var worker) || worker != install.Worker
@@ -119,7 +126,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var workerFolder = Path.GetDirectoryName(worker.Path)!.Replace('\\', '/');
         if (!closure.ContainsKey(workerFolder + "/" + sdkName))
             throw new InvalidOperationException("The pinned SDK library must be inventoried next to the worker executable.");
-        CheckRegressionModel(install.Model, closure);
+        if (verifyBytes) CheckRegressionModel(install.Model, closure);
         return install.Files;
     }
 

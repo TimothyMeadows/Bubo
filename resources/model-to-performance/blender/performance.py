@@ -8,15 +8,30 @@ from pathlib import Path, PurePosixPath
 import re
 import struct
 import sys
+from tempfile import TemporaryDirectory
+from types import ModuleType
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent.parent / "model-to-animation" / "blender"))
-sys.path.insert(0, str(HERE))
+RESOURCE_ROOT = HERE.parents[1]
+SCRIPT_INVENTORY = json.loads((HERE / "scripts.json").read_bytes())["files"]
 
-from morph import assign_typed_slot, key_scalar, linearize, shape_target
-from performance_glb import (CLIP, animation, axis_quaternion, body_signature, indexed, quaternion_angle,
-                             read_glb, require, verify, verify_scene_clips, write_glb)
+
+def audited_helper(relative, name):
+    path = RESOURCE_ROOT / relative
+    contents = path.read_bytes()
+    if sha256(contents).hexdigest() != SCRIPT_INVENTORY.get("resources/" + relative):
+        raise ValueError("Audited Blender helper changed: " + relative)
+    module = ModuleType(name)
+    module.__file__ = str(path)
+    exec(compile(contents, str(path), "exec"), vars(module))
+    return module
+
+
+morph = audited_helper("model-to-animation/blender/morph.py", "_bubo_performance_morph")
+glb = audited_helper("model-to-performance/blender/performance_glb.py", "_bubo_performance_glb")
+require = glb.require
+CLIP = glb.CLIP
 
 MAX_JSON = 16 * 1024 * 1024
 MAX_LENGTH_SECONDS = 600
@@ -223,14 +238,56 @@ def validate_curves(curves):
             if target["kind"] == "boneRotation":
                 require(-math.pi <= value <= math.pi, "Jaw rotation exceeds the supported angular range")
         require(keys[0]["tick"] == "0" and previous == length, "Curve does not span the complete clock")
+        glb.encoded_times(keys, rate)
     return rate
 
 
-def load_actor(source):
+def preflight_actor(path):
+    block = struct.Struct("<4siQii")
+    size = path.stat().st_size
+    with path.open("rb") as source:
+        header = source.read(12)
+        require(re.fullmatch(rb"BLENDER-v[0-9]{3}", header) and 280 <= int(header[9:]) <= 405,
+                "Performance needs an uncompressed little-endian 64-bit Blender 2.80–4.5 working copy")
+        found_dna = False
+        for _ in range(2_000_000):
+            raw = source.read(block.size)
+            require(len(raw) == block.size, "Incomplete Blender block inventory")
+            kind, length, _, _, _ = block.unpack(raw)
+            require(kind not in {b"LI\0\0", b"LIBR", b"ID\0\0"},
+                    "Actor contains linked libraries or unpacked external dependencies")
+            require(0 <= length <= size - source.tell(), "Invalid Blender block length")
+            if kind == b"ENDB":
+                require(found_dna and length == 0 and source.tell() == size, "Invalid Blender file terminator")
+                return
+            if kind == b"DNA1":
+                require(not found_dna and length > 0, "Invalid Blender DNA inventory")
+                found_dna = True
+            source.seek(length, 1)
+    raise ValueError("Blender block inventory exceeds the supported budget")
+
+
+def copy_admitted(source, snapshot, expected, limit):
+    digest = sha256()
+    size = 0
+    with source.open("rb") as incoming, snapshot.open("xb") as staged:
+        for chunk in iter(lambda: incoming.read(128 * 1024), b""):
+            size += len(chunk)
+            require(size <= limit, "Actor snapshot exceeds the source byte budget")
+            digest.update(chunk)
+            staged.write(chunk)
+    require(digest.hexdigest() == expected, "Actor bytes changed before dependency admission")
+
+
+def load_actor(source, expected, output):
     import bpy
     require(source.suffix.lower() == ".blend", "Directed performance requires a verified editable Blender source")
-    require("FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(source), use_scripts=False, load_ui=False),
-            "Blender failed to open the immutable actor source")
+    with TemporaryDirectory(prefix="admitted-actor-", dir=output) as temp:
+        snapshot = Path(temp) / "actor.blend"
+        copy_admitted(source, snapshot, expected, 512 * 1024 * 1024)
+        preflight_actor(snapshot)
+        require("FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(snapshot), use_scripts=False, load_ui=False),
+                "Blender failed to open the immutable actor source")
     check_dependencies()
 
 
@@ -264,7 +321,7 @@ def run_export(path, clips):
     require("FINISHED" in result and path.is_file(), "Blender failed to export the actual animation")
 
 
-def write_face_actions(curves, fps):
+def write_face_actions(curves, fps, body_targets):
     import bpy
     from mathutils import Quaternion
     action = bpy.data.actions.new(CLIP)
@@ -272,21 +329,16 @@ def write_face_actions(curves, fps):
     owners = set()
     mappings = []
     nodes = {obj.name: obj for obj in current_objects()}
-    original_bone_channels = {}
-    for owner in nodes.values():
-        state = owner.animation_data
-        if owner.type == "ARMATURE" and state and state.action:
-            original_bone_channels[owner] = tuple(
-                curve.data_path for layer in state.action.layers for strip in layer.strips
-                for bag in strip.channelbags if bag.slot_handle == state.action_slot_handle for curve in bag.fcurves)
     clock = curves["clock"]
     for channel in curves["channels"]:
+        frames = [glb.float32(int(sample["tick"]) * fps / clock["rate"]) for sample in channel["keys"]]
+        require(all(a < b for a, b in zip(frames, frames[1:])), "Distinct face keys collapse at Blender frame precision")
         target = channel["target"]
         obj = nodes.get(target["object"])
         require(obj is not None, "Facial target references an absent scene object")
         kind = target["kind"]
         if kind == "shapeKeyWeight":
-            owner, key, _ = shape_target(obj, target["name"])
+            owner, key, _ = morph.shape_target(obj, target["name"])
             require(abs(key.value - channel["neutral"]) <= 0.00001, "Shape neutral differs from the rig")
             id_type = "KEY"
             binding = {"object": obj.name, "name": key.name, "min": key.slider_min, "max": key.slider_max}
@@ -297,18 +349,16 @@ def write_face_actions(curves, fps):
             require(not bone.constraints, "Constrained facial bones require an explicitly baked owner")
             require(abs(bone.matrix_basis.to_quaternion().w) >= 1 - 1e-6,
                     "Facial bone has a non-rest rotation and needs an explicitly calibrated neutral")
-            stem = bone.path_from_id() + "."
-            require(not any(path.startswith(stem) for path in original_bone_channels.get(owner, ())),
-                    "The selected facial bone already belongs to the prior body action")
+            require(bone.name not in body_targets, "The selected facial bone already belongs to the selected body action")
             binding = {"object": obj.name, "name": bone.name, "axis": target["axis"],
                        "path": "rotation", "quaternionOrder": "xyzw"}
         if owner not in owners:
             prior = getattr(owner, "animation_data", None)
-            require(not prior or not prior.nla_tracks,
+            require(not prior or all(track.mute for track in prior.nla_tracks),
                     "Existing NLA ownership needs an explicitly prepared actor before facial authoring")
             if prior and prior.action:
                 require(prior.action_slot is not None and prior.action_blend_type == "REPLACE" and
-                        prior.action_influence == 1 and not prior.use_tweak_mode and not prior.nla_tracks,
+                        prior.action_influence == 1 and not prior.use_tweak_mode,
                         "Prior active action needs an independently reviewed nonambiguous NLA ownership")
                 require(id_type == "OBJECT", "Previously animated shape keys need a reviewed separate owner")
                 previous = prior.action
@@ -319,26 +369,25 @@ def write_face_actions(curves, fps):
                 strip = track.strips.new(previous.name, int(start), previous)
                 strip.action_slot = prior.action_slot
                 track.mute = True
-            assign_typed_slot(owner, action, id_type)
+            morph.assign_typed_slot(owner, action, id_type)
             owners.add(owner)
-        for sample in channel["keys"]:
-            frame = int(sample["tick"]) * fps / clock["rate"]
+        for frame, sample in zip(frames, channel["keys"], strict=True):
             if kind == "shapeKeyWeight":
                 key.value = sample["value"]
-                key_scalar(owner, key, frame, sample["value"])
+                morph.key_scalar(owner, key, frame, sample["value"])
             else:
                 bone.rotation_mode = "QUATERNION"
                 bone.rotation_quaternion = Quaternion(target["axis"], sample["value"])
                 require(bone.keyframe_insert("rotation_quaternion", frame=frame), "Blender failed to key a facial bone")
         mappings.append({**binding, "id": channel["id"], "kind": kind, "neutral": channel["neutral"]})
     action.use_fake_user = True
-    linearize(action)
+    morph.linearize(action)
     bpy.context.scene.frame_set(0)
     return mappings
 
 
 def bind_glb(document, mappings):
-    face = animation(document, CLIP)
+    face = glb.animation(document, CLIP)
     nodes = {}
     for index, node in enumerate(document.get("nodes", [])):
         name = node.get("name")
@@ -352,7 +401,7 @@ def bind_glb(document, mappings):
         if source["kind"] == "shapeKeyWeight":
             require(source["object"] in nodes, "Exporter lost the mesh bound to facial weights")
             index = nodes[source["object"]]
-            mesh = indexed(document["meshes"], document["nodes"][index].get("mesh"), "facial mesh")
+            mesh = glb.indexed(document["meshes"], document["nodes"][index].get("mesh"), "facial mesh")
             names = mesh.get("extras", {}).get("targetNames", [])
             require(names.count(source["name"]) == 1, "Exporter lost the named shape target")
             require(mesh.get("primitives"), "Exporter lost the shape primitive")
@@ -388,7 +437,41 @@ def imported_curves(owner, action, path):
                    for curve in bag.fcurves if curve.data_path == path), key=lambda curve: curve.array_index)
 
 
-def check_reimport(curves, document, bindings):
+def import_actor(source, expected, output, document):
+    import bpy
+    from io_scene_gltf2.blender.imp.blender_gltf import BlenderGlTF
+    from io_scene_gltf2.io.imp.gltf2_io_gltf import glTFImporter
+
+    require(not any("uri" in item for collection in ("buffers", "images") for item in document.get(collection, ())),
+            "Performance GLB must embed its complete media closure")
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    properties = bpy.ops.import_scene.gltf.get_rna_type().properties
+    keys = ("bone_shape_scale_factor", "disable_bone_shape", "export_import_convert_lighting_mode",
+            "guess_original_bind_pose", "import_merge_material_slots", "import_pack_images",
+            "import_scene_as_collection", "import_scene_extras", "import_select_created_objects",
+            "import_shading", "import_unused_materials", "import_webp_texture", "loglevel", "merge_vertices")
+    settings = {key: properties[key].default for key in keys}
+    settings.update(bone_heuristic="BLENDER", import_user_extensions=[])
+    with TemporaryDirectory(prefix="reimport-actor-", dir=output) as temp:
+        snapshot = Path(temp) / "actor.glb"
+        copy_admitted(source, snapshot, expected, glb.MAX_GLB)
+        importer = glTFImporter(str(snapshot), settings)
+        importer.read()
+        importer.checks()
+        BlenderGlTF.create(importer)
+    return importer
+
+
+def imported_mesh_owner(importer, node_index, mesh_index):
+    require(importer.data.nodes[node_index].mesh == mesh_index, "Fresh import changed the admitted mesh index")
+    candidates = [node.blender_object for node in importer.vnodes.values()
+                  if node.mesh_node_idx == node_index and node.blender_object is not None]
+    require(len(candidates) == 1 and candidates[0].type == "MESH" and candidates[0].data.shape_keys,
+            "Fresh Blender import lost the exact admitted mesh instance")
+    return candidates[0].data.shape_keys
+
+
+def check_reimport(curves, document, binary, bindings, importer):
     import bpy
     nodes = {obj.name: obj for obj in current_objects()}
     action = bpy.data.actions.get(CLIP)
@@ -403,51 +486,42 @@ def check_reimport(curves, document, bindings):
     weight_error = 0.0
     rotation_error = 0.0
     checked = 0
+    clip = glb.animation(document, CLIP)
+    channels = {(item["target"]["node"], item["target"]["path"]): item for item in clip["channels"]}
+    rate = curves["clock"]["rate"]
     for channel in curves["channels"]:
         target = channel["target"]
-        obj = nodes.get(target["object"])
-        require(obj is not None, "Fresh Blender import lost a named facial object")
-        keys = channel["keys"]
-        frames = [offset + int(key["tick"]) * fps / curves["clock"]["rate"] for key in keys]
+        binding = next(item for item in bindings["channels"] if item["id"] == channel["id"])
+        rotation = target["kind"] == "boneRotation"
+        native = channels[binding["node"], "rotation" if rotation else "weights"]
+        times, _, _ = glb.track(document, binary, clip, native)
+        frames = [offset + glb.float32(time * fps) for time in times]
+        expected = glb.delivered_samples(times, channel["keys"], rate)
         if target["kind"] == "shapeKeyWeight":
-            owners = [candidate.data.shape_keys for candidate in (obj, *obj.children_recursive)
-                      if candidate.type == "MESH" and candidate.data.shape_keys and
-                      candidate.data.shape_keys.key_blocks.get(target["name"])]
-            if not owners:
-                # Blender can reparent an imported skinned primitive to its armature
-                # while retaining the original exported mesh node as an empty.
-                binding = next(item for item in bindings["channels"] if item["id"] == channel["id"])
-                mesh = document["meshes"][document["nodes"][binding["node"]]["mesh"]]
-                mesh_name = mesh.get("name")
-                candidates = [candidate for candidate in nodes.values()
-                              if candidate.type == "MESH" and candidate.data.name == mesh_name and
-                              candidate.data.shape_keys and candidate.data.shape_keys.key_blocks.get(target["name"])]
-                require(isinstance(mesh_name, str) and len(candidates) == 1,
-                        "Fresh Blender import has ambiguous reparented morph ownership")
-                owners = [candidates[0].data.shape_keys]
-            require(owners, "Fresh Blender import lost a named shape")
-            for owner in owners:
-                binding = owner.key_blocks[target["name"]].path_from_id("value")
-                matched = imported_curves(owner, action, binding)
-                require(len(matched) == 1, "Fresh Blender import lost a scalar face curve")
-                curve = matched[0]
-                weight_error = max(weight_error, *(abs(curve.evaluate(frame) - key["value"])
-                                                   for frame, key in zip(frames, keys)))
-                checked += 1
+            mesh_index = document["nodes"][binding["node"]]["mesh"]
+            owner = imported_mesh_owner(importer, binding["node"], mesh_index)
+            key = owner.key_blocks.get(target["name"])
+            require(key is not None and key == owner.key_blocks[binding["targetIndex"] + 1],
+                    "Fresh Blender import changed the admitted shape target order")
+            matched = imported_curves(owner, action, key.path_from_id("value"))
+            require(len(matched) == 1, "Fresh Blender import lost a scalar face curve")
+            weight_error = max(weight_error, max(abs(matched[0].evaluate(frame) - value)
+                                                  for frame, value in zip(frames, expected, strict=True)))
         else:
-            require(obj.type == "ARMATURE" and target["name"] in obj.pose.bones,
+            obj = nodes.get(target["object"])
+            require(obj is not None and obj.type == "ARMATURE" and target["name"] in obj.pose.bones,
                     "Fresh Blender import lost the expected jaw bone")
             path = obj.pose.bones[target["name"]].path_from_id("rotation_quaternion")
             matched = imported_curves(obj, action, path)
             require([curve.array_index for curve in matched] == [0, 1, 2, 3],
                     "Fresh Blender import lost a facial quaternion curve")
-            for frame, key in zip(frames, keys):
+            for frame, angle in zip(frames, expected, strict=True):
                 w, x, y, z = [curve.evaluate(frame) for curve in matched]
                 # The matching BLENDER import mode restores the original pose-local
                 # axes, and the quaternion F-curves are stored in Blender's wxyz order.
-                expected = axis_quaternion(target["axis"], key["value"])
-                rotation_error = max(rotation_error, math.degrees(quaternion_angle(expected, [x, y, z, w])))
-            checked += 1
+                orientation = glb.axis_quaternion(target["axis"], angle)
+                rotation_error = max(rotation_error, math.degrees(glb.quaternion_angle(orientation, [x, y, z, w])))
+        checked += 1
     require(weight_error <= .001 and rotation_error <= .25,
             "Fresh Blender import changed reviewed facial motion")
     return {"sampledTargets": checked, "maxWeightError": weight_error,
@@ -492,18 +566,16 @@ def main():
         input_refs.append(job["authored"])
         require(packet.get("schemaVersion") == "bubo-performance-blender-bindings/v1",
                 "Performance binding packet has the wrong schema")
-        gltf, binary = read_glb(source)
-        metrics = verify(gltf, binary, curves, packet)
-        bpy.ops.wm.read_factory_settings(use_empty=True)
-        require("FINISHED" in bpy.ops.import_scene.gltf(filepath=str(source), bone_heuristic="BLENDER"),
-                "Fresh Blender process failed to re-import GLB")
-        metrics["reimport"] = check_reimport(curves, gltf, packet)
+        gltf, binary = glb.read_glb(source)
+        metrics = glb.verify(gltf, binary, curves, packet)
+        importer = import_actor(source, job["input"]["sha256"], output, gltf)
+        metrics["reimport"] = check_reimport(curves, gltf, binary, packet, importer)
         report = {"schemaVersion": "bubo-performance-blender-verification/v1", "freshImport": True,
                   "glb": job["input"], "bindings": job["authored"], "curves": job["curves"], "metrics": metrics,
                   "blenderVersion": bpy.app.version_string}
         result = output / "verification.json"
     else:
-        load_actor(source)
+        load_actor(source, job["input"]["sha256"], output)
         identity = inspect_scene()
         if mode == "inspect":
             report, result = {**identity, "input": job["input"], "blenderVersion": bpy.app.version_string}, output / "inspection.json"
@@ -517,30 +589,33 @@ def main():
             require(curves["rigFingerprint"] == identity["rigFingerprint"], "Facial curves were calibrated for a different rig")
             scene_inventory = admitted_scene()
             prior = {}
+            body_targets = set()
             clips = [CLIP]
             if "bodyClip" in job:
                 require(isinstance(job["bodyClip"], str) and job["bodyClip"] not in ("", CLIP), "Invalid prior body clip name")
                 baseline = output / "body-baseline.glb"
                 run_export(baseline, [job["bodyClip"]])
-                base, payload = read_glb(baseline)
-                verify_scene_clips(base, scene_inventory, [job["bodyClip"]])
-                prior = {"bodyClip": job["bodyClip"], "bodyClipSha256": body_signature(base, payload, job["bodyClip"])}
+                base, payload = glb.read_glb(baseline)
+                glb.verify_scene_clips(base, scene_inventory, [job["bodyClip"]])
+                prior = {"bodyClip": job["bodyClip"], "bodyClipSha256": glb.body_signature(base, payload, job["bodyClip"])}
+                body_targets = {base["nodes"][entry["target"]["node"]]["name"]
+                                for entry in glb.animation(base, job["bodyClip"])["channels"]}
                 clips.append(job["bodyClip"])
                 del base, payload
-                load_actor(source)
-            mappings = write_face_actions(curves, fps)
+                load_actor(source, job["input"]["sha256"], output)
+            mappings = write_face_actions(curves, fps, body_targets)
             editable = output / "performance.blend"
             require("FINISHED" in bpy.ops.wm.save_as_mainfile(filepath=str(editable), copy=True),
                     "Failed to write editable performance")
             exported = output / "native-export.glb"
             run_export(exported, clips)
-            gltf, binary = read_glb(exported)
+            gltf, binary = glb.read_glb(exported)
             packet = {"schemaVersion": "bubo-performance-blender-bindings/v1", "rigFingerprint": identity["rigFingerprint"],
                       "clip": CLIP, "clock": curves["clock"], "durationSeconds": int(curves["clock"]["length"]) / curves["clock"]["rate"],
                       "frameRate": frame_rate, "scene": scene_inventory, "channels": bind_glb(gltf, mappings), **prior}
-            metrics = verify(gltf, binary, curves, packet)
+            metrics = glb.verify(gltf, binary, curves, packet)
             portable = output / "performance.glb"
-            write_glb(portable, gltf, binary)
+            glb.write_glb(portable, gltf, binary)
             bindings = output / "bindings.json"
             new_json(bindings, packet)
             report = {"schemaVersion": "bubo-performance-blender-bake/v1", "input": job["input"],

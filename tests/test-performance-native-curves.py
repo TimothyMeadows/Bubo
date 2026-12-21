@@ -37,8 +37,9 @@ def seal(directory):
     return sha256(file.read_bytes()).hexdigest()
 
 
-def build(directory, wrong_sample=False, missing_primitive=False):
+def build(directory, wrong_sample=False, missing_primitive=False, extra_scene=False):
     document = {
+        "scene": 0, "scenes": [{"name": "Scene", "nodes": [0, 1]}],
         "nodes": [{"name": "Face", "mesh": 0}, {"name": "Jaw"}],
         "meshes": [{
             "weights": [0.1, 0.3], "extras": {"targetNames": ["WinkLeft", "BodySupport"]},
@@ -52,6 +53,8 @@ def build(directory, wrong_sample=False, missing_primitive=False):
                         "channels": [{"sampler": 0, "target": {"node": 0, "path": "weights"}},
                                      {"sampler": 1, "target": {"node": 1, "path": "rotation"}}]}],
     }
+    if extra_scene:
+        document["scenes"].append({"name": "OtherScene", "nodes": []})
     binary = struct.pack("<21f", 0, 0.5, 1, 0.1, 0.3, 0.8, 0.7 if wrong_sample else 0.3, 0.1, 0.3,
                          0, 0, 0, 1, 0.6, 0, 0, 0.8, 0, 0, 0, 1)
     bindings = [{"id": "lid.left", "kind": "shapeKeyWeight", "node": 0, "primitive": primitive,
@@ -62,6 +65,7 @@ def build(directory, wrong_sample=False, missing_primitive=False):
     put(directory / "bindings.json", {
         "schemaVersion": "bubo-performance-blender-bindings/v1", "rigFingerprint": "f" * 64,
         "clock": {"rate": 1_000_000_000, "length": "1000000000"}, "clip": "PerformanceFace", "channels": bindings,
+        "scene": {"name": "Scene", "nodes": ["Face", "Jaw"]},
     })
     write_glb(directory / "performance.glb", document, binary)
     return seal(directory)
@@ -88,6 +92,13 @@ class NativeCurves(unittest.TestCase):
                 digest = build(directory, **kwargs)
                 with self.assertRaisesRegex(ValueError, bad):
                     native_curves.decode(directory, digest)
+
+    def test_unapproved_scene_fails_even_when_the_packaging_digest_matches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            digest = build(directory, extra_scene=True)
+            with self.assertRaisesRegex(ValueError, "outside the admitted actor"):
+                native_curves.decode(directory, digest)
 
     def test_bytes_and_extra_inventory(self):
         with tempfile.TemporaryDirectory() as temporary:

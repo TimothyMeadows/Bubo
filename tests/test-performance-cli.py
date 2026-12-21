@@ -217,6 +217,14 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     assert prepared == invoke("prepare-rig", **args)
     assert prepared["rigFingerprint"] == inspection["rigFingerprint"] and prepared["stage"] == "rig-inspected"
     assert invoke("status", manifest=manifest)["stage"] == "rig-inspected"
+    inspection_file = project / prepared["inspection"]["path"]
+    original_inspection = inspection_file.read_bytes()
+    inspection_file.write_bytes(original_inspection + b"\n")
+    invoke("validate", manifest=manifest, expected="Rig inspection differs")
+    inspection_file.write_bytes(original_inspection)
+    references.pop(authorized["path"])
+    invoke("status", manifest=manifest, expected="matching registered host reference")
+    admit(authorized, "rights")
     subject = prepared["review"]["subject"]
     # Synthetic receipt exercises validation; this context has no production promotion permission.
     review = {"kind": "rig", "human": False, "decision": "approved", "reviewer": "fixture-independent",

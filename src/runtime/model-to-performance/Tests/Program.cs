@@ -71,6 +71,22 @@ var coarseRecipe = Recipe("captured", 1) with { Clock = coarseClock, FrameRate =
 var ramp = Track("capture", new TrackChannel("lid-left", 0, [new(At(0), 0), new(At(10), 1)])) with { Clock = coarseClock };
 var bent = Mixer.Compose(coarseRecipe, rig, [new(ramp, [new(At(0), At(0)), new(At(5), At(2)), new(At(10), At(10))])]);
 Check(Math.Abs(Value(bent, "lid-left", 5) - .3) < 1e-12, "retime anchors preserve destination slope changes between output frames");
+var sourceClock = new Clock(1, At(1));
+var fineClock = new Clock(60, At(60));
+var coarseRamp = ramp with { Clock = sourceClock, Channels = [new("lid-left", 0, [new(At(0), 0), new(At(1), 1)])] };
+var fineRecipe = Recipe("captured", 1) with { Clock = fineClock };
+var upsampled = Mixer.Compose(fineRecipe, rig, [new(coarseRamp, null)]);
+Check(Math.Abs(Value(upsampled, "lid-left", 30) - .6) < 1e-12, "interpolation keeps fractional source positions on a finer master clock");
+var wordRetime = new TimeAnchor[] { new(At(0), At(0)), new(At(40), At(1)), new(At(60), At(2)) };
+var retimed = Mixer.Compose(fineRecipe, rig, [new(coarseRamp with { Clock = new(2, At(2)),
+    Channels = [new("lid-left", 0, [new(At(0), 0), new(At(2), 1)])] }, wordRetime)]);
+Check(Math.Abs(Value(retimed, "lid-left", 20) - .35) < 1e-12, "piecewise retime preserves fractional source positions");
+var sparseClock = new Clock(1000, At(1000));
+var sparseRecipe = Recipe("directed", 1) with { Clock = sparseClock, FrameRate = new(1, 1) };
+var isolatedPeak = authored with { Clock = sparseClock, Channels = [new("lid-left", 0, [new(At(500), .7)])] };
+var sparse = Mixer.Compose(sparseRecipe, rig, [new(isolatedPeak, null)]);
+Check(Math.Abs(Value(sparse, "lid-left", 500) - .8) < 1e-12 && Value(sparse, "lid-left", 499) == .1
+    && Value(sparse, "lid-left", 501) == .1, "linear delivery cannot extend an isolated authored value into unowned time");
 var overrideTrack = Track("authored", new TrackChannel("smile-left", 0, [new(At(48_000), 0), new(At(49_000), null)]));
 var revised = Mixer.Compose(Recipe("hybrid", 3), rig, [new(speech, null), new(capture, map), new(overrideTrack, null)]);
 Check(Value(revised, "smile-left", 48_000) == 0 && Value(revised, "smile-left", 49_000) > 0, "authored zero differs from a missing masked expression");
@@ -113,8 +129,12 @@ var speechMap = new Audio2FaceMap("bubo-audio2face-map/v1", [
     new("skin", "jawOpen", "jaw", 0),
     new("tongue", "TongueOut", "tongue", 0)
 ]);
-Reject(() => Audio2FaceTrack.ValidateMap(speechMap with { Bindings = [speechMap.Bindings[0], speechMap.Bindings[0]] }),
+Reject(() => Audio2FaceTrack.ValidateMap(speechMap with { Bindings = [speechMap.Bindings[0], speechMap.Bindings[0]] }, clock),
     "duplicate provider bindings fail the pre-launch mapping check");
+var largeSpeechMap = new Audio2FaceMap("bubo-audio2face-map/v1",
+    Enumerable.Range(1, 101).Select(index => new Audio2FaceBinding("skin", "pose" + index, "pose-" + index, 0)).ToArray());
+Reject(() => Audio2FaceTrack.ValidateMap(largeSpeechMap, new Clock(24_000, At(2_400_000))),
+    "oversized predicted speech tracks fail before an inference attempt");
 using var callbackBytes = CreateCallbacks();
 var projected = Audio2FaceTrack.Decode(callbackBytes, new Clock(24_000, At(2400)), 16_000, 1600, speechMap);
 Check(projected.Track.Kind == "speech" && projected.FirstCallback == -267 && projected.FinalCallbackEnd == 1600

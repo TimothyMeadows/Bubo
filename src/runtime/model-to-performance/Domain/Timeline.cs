@@ -2,6 +2,8 @@ using System.Numerics;
 
 namespace Bubo.Performance.Domain;
 
+internal readonly record struct SourcePosition(long Tick, double Fraction = 0);
+
 public static class Timeline
 {
     public const int MaximumSamples = 250_000;
@@ -80,9 +82,9 @@ public static class Timeline
         }
     }
 
-    internal static long Map(long tick, Clock destination, Clock source, TimeAnchor[]? anchors)
+    internal static SourcePosition Map(long tick, Clock destination, Clock source, TimeAnchor[]? anchors)
     {
-        if (anchors is null) return Convert(tick, destination.Rate, source.Rate);
+        if (anchors is null) return FractionalPosition(0, (Int128)tick * source.Rate, destination.Rate);
         var left = 0;
         var right = anchors.Length - 1;
         while (right - left > 1)
@@ -93,7 +95,13 @@ public static class Timeline
         }
         var a = anchors[left];
         var b = anchors[right];
-        return checked(a.SourceTick.Value + Round((BigInteger)(tick - a.DestinationTick.Value)
-            * (b.SourceTick.Value - a.SourceTick.Value), b.DestinationTick.Value - a.DestinationTick.Value));
+        return FractionalPosition(a.SourceTick.Value, (Int128)(tick - a.DestinationTick.Value)
+            * (b.SourceTick.Value - a.SourceTick.Value), b.DestinationTick.Value - a.DestinationTick.Value);
+    }
+
+    static SourcePosition FractionalPosition(long start, Int128 numerator, long denominator)
+    {
+        var (whole, remainder) = Int128.DivRem(numerator, denominator);
+        return new SourcePosition(checked(start + (long)whole), (double)remainder / denominator);
     }
 }

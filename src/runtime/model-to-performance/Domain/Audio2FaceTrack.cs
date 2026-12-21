@@ -12,6 +12,7 @@ public static class Audio2FaceTrack
     const int WeightLimit = 512;
     const int FrameLimit = 24_004;
     const int ValueLimit = 1_000_000;
+    const int RegressionFramesPerSecond = 60;
     public const int MaximumOutputBytes = 8 * 1024 * 1024;
     static readonly UTF8Encoding Utf8 = new(false, true);
 
@@ -49,7 +50,7 @@ public static class Audio2FaceTrack
         var count = reader.ReadInt32();
         if (rate is < 8000 or > 96000 || rate != expectedRate || samples != sentSamples || samples < 1
             || samples > rate * PcmWave.MaximumSeconds || numerator is < 1 or > 240000 || denominator is < 1 or > 1001
-            || numerator > 240 * denominator || width is < 1 or > WeightLimit || count is < 1 or > FrameLimit
+            || numerator != RegressionFramesPerSecond * denominator || width is < 1 or > WeightLimit || count is < 1 or > FrameLimit
             || (long)width * count > ValueLimit)
             throw new InvalidOperationException("Audio2Face worker timing or named dimensions differ from the admitted request.");
         var interval = ((long)rate * denominator + numerator - 1) / numerator;
@@ -73,7 +74,7 @@ public static class Audio2FaceTrack
             if (size != bytes.Length || !NameValid(name) || !registry.Add((group, name)))
                 throw new InvalidOperationException("Audio2Face solver names are truncated or ambiguous.");
             if (bindings.TryGetValue((group, name), out var binding))
-                mapped[channel] = (binding, new List<TrackKey>(count));
+                mapped[channel] = (binding, new List<TrackKey>(Math.Min(count, Mixer.MaximumKeys / bindings.Count)));
             else unmapped.Add(group + "/" + name);
         }
         if (bindings.Keys.Any(key => !registry.Contains(key)))
@@ -83,6 +84,7 @@ public static class Audio2FaceTrack
 
         long first = 0, previous = long.MinValue, previousNext = long.MinValue, previousMaster = long.MinValue;
         var measuredMotion = false;
+        var emittedKeys = 0;
         for (var frame = 0; frame < count; frame++)
         {
             if ((frame & 127) == 0) cancellation.ThrowIfCancellationRequested();
@@ -104,6 +106,8 @@ public static class Audio2FaceTrack
                 if (!float.IsFinite(value) || Math.Abs(value) > 16)
                     throw new InvalidOperationException("Audio2Face worker emitted invalid weights.");
                 if (mapped[channel] is not { } target || position > master.Length.Value) continue;
+                if (++emittedKeys > Mixer.MaximumKeys)
+                    throw new InvalidOperationException("Audio2Face generated more than the supported composition source key budget.");
                 var bound = Math.Clamp(target.Binding.Neutral + value * target.Binding.Gain, -1, 1);
                 if (position >= 0 && Math.Abs(bound - target.Binding.Neutral) > .0001) measuredMotion = true;
                 target.Keys.Add(new(new Tick(position), bound));
@@ -118,7 +122,14 @@ public static class Audio2FaceTrack
             count, new FrameRate(numerator, denominator), rate, first, previousNext, [.. unmapped]);
     }
 
-    public static void ValidateMap(Audio2FaceMap map) => _ = Index(map);
+    public static void ValidateMap(Audio2FaceMap map, Clock clock)
+    {
+        var bindings = Index(map);
+        Timeline.ValidateClock(clock);
+        var playableFrames = clock.Length.Value * RegressionFramesPerSecond / clock.Rate;
+        if (playableFrames * bindings.Count > Mixer.MaximumKeys)
+            throw new InvalidOperationException("The Audio2Face mapping and playable duration exceed the composition source key budget.");
+    }
 
     static Dictionary<(string, string), Audio2FaceBinding> Index(Audio2FaceMap map)
     {

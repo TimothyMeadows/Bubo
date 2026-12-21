@@ -15,6 +15,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
   let position = 0;
   let speed = 1;
   let retired = false;
+  let terminal = false;
 
   function ready() {
     if (retired || !range || !buffer) throw new Error('Prepare a playable audio interval first.');
@@ -28,7 +29,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
   }
 
   function read() {
-    if (!source) return {state: 'paused', tick: position};
+    if (!source) return {state: terminal ? 'ended' : 'paused', tick: position};
     if (context.state !== 'running') return {state: 'lost', tick: position};
     const {contextTime} = context.getOutputTimestamp();
     if (!Number.isFinite(contextTime) || contextTime < 0) return {state: 'lost', tick: position};
@@ -39,7 +40,9 @@ export function createWebAudioPerformanceTransport({context, destination = conte
 
   function start() {
     ready();
-    if (source || position >= range.length) return;
+    if (source) return;
+    terminal = position === range.length;
+    if (terminal) return;
     if (context.state !== 'running') throw new Error('Resume the host AudioContext before starting dialogue.');
     scheduledAt = context.currentTime + leadSeconds;
     const node = context.createBufferSource();
@@ -73,6 +76,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
       buffer = selected;
       position = 0;
       speed = 1;
+      terminal = false;
     },
     read,
     play({signal}) {
@@ -83,6 +87,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
       signal.throwIfAborted();
       position = read().tick;
       stopSource();
+      terminal = false;
     },
     seek(tick, {signal}) {
       signal.throwIfAborted();
@@ -91,6 +96,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
       const restart = Boolean(source);
       stopSource();
       position = tick;
+      terminal = false;
       if (restart) start();
     },
     setRate(value, {signal}) {
@@ -106,6 +112,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
     stop() {
       stopSource();
       position = 0;
+      terminal = false;
     },
     dispose() {
       retired = true;
@@ -113,6 +120,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
       buffer = undefined;
       range = undefined;
       position = 0;
+      terminal = false;
     }
   });
 }

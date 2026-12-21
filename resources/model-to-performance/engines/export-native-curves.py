@@ -9,7 +9,10 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
-from performance_glb import MAX_GLB, animation, decode_glb, indexed, quaternion_angle, require, track, verify_weight_ownership
+from performance_glb import (
+    MAX_GLB, animation, decode_glb, indexed, matching_time, quaternion_angle, require, track,
+    verify_scene_clips, verify_weight_ownership,
+)
 
 
 FILES = {"package.json", "performance.glb", "bindings.json"}
@@ -68,6 +71,10 @@ def decode(package_dir, digest):
             and all(bindings[key] == package[key] for key in ("clock", "rigFingerprint", "clip", "channels")),
             "Bindings differ from the reviewed seal")
     gltf, binary = decode_glb(artifact(package["glb"], "performance.glb", MAX_GLB))
+    admitted_clips = [package["clip"]]
+    if bindings.get("bodyClip") is not None:
+        admitted_clips.append(bindings["bodyClip"])
+    verify_scene_clips(gltf, bindings.get("scene"), admitted_clips)
     face = animation(gltf, package["clip"])
     channels = {}
     for channel in face["channels"]:
@@ -100,9 +107,8 @@ def decode(package_dir, digest):
                     gltf, morph_bindings[node_index], values, len(times))
         times, values, interpolation = samples[target]
         key_budget -= len(times)
-        tolerance = max(1 / rate, 1e-6)
-        require(key_budget >= 0 and interpolation == "LINEAR" and times[0] <= tolerance
-                and abs(times[-1] - int(end) / rate) <= tolerance, "Invalid or excessive face keys")
+        require(key_budget >= 0 and interpolation == "LINEAR" and matching_time(times[0], 0, rate)
+                and matching_time(times[-1], int(end) / rate, rate), "Invalid or excessive face keys")
         common = {"id": binding["id"], "kind": kind, "node": node_index, "nodeName": node["name"],
                   "name": binding["name"], "times": times}
         if morph:

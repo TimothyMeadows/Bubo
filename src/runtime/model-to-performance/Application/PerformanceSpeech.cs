@@ -32,7 +32,7 @@ public sealed partial class PerformanceService
             || terms.Purpose != "local-audio2face-inference" || terms.MaximumAttempts is < 1 or > 16)
             throw new InvalidOperationException("Current model and SDK terms must cover the exact selection and finite attempt budget.");
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144);
-        Audio2FaceTrack.ValidateMap(mapping);
+        Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
         void Fresh()
         {
             cancellation.ThrowIfCancellationRequested();

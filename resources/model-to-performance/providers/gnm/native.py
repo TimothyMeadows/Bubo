@@ -1,6 +1,7 @@
 """Local-only GNM v4 adapters. The caller owns installation, rights and process limits."""
 
 from dataclasses import dataclass
+from hashlib import file_digest
 from itertools import groupby
 from pathlib import Path
 
@@ -13,6 +14,15 @@ from track import (
 
 MAX_SHOT_FRAMES = 240
 MAX_CAPTURE_BYTES = 512 * 1024 * 1024
+GLR_REVISION = "e7139c988ea7c1c6f0fc481fc0a5d7198f0f217a"
+GMR_REVISION = "d035e2875e132e7b82924862c5e05974b041364c"
+GLR_METADATA = (74_506, "6e3426d4e9d84eeef0fc6fd29b00ed01ce7ea57d7da85e729a00c16bf41102b2")
+GLR_PRESETS = {
+    "edge_xxs": (33_359_088, "3bc19356b095dd4973e9781c771eb0838787f7dc5c3e1544b56c7670d01cb174"),
+    "vit_large": (1_587_717_808, "78a9d416fa61f290d0c1a22be8a60626e0b6ce4befab048b8f8ba0e5039459cc"),
+}
+GMR_METADATA = (1_615, "2f5a27643cbf29a6d534668f2228aa8b86e2d701e61c9c78d19225025dad15e8")
+GMR_CHECKPOINT = (1_872_660_656, "6ad55f8ce0404940b7ac1da758ec7a663f7b433de20f6d3146c41506ddf7e877")
 
 
 @dataclass(frozen=True)
@@ -29,12 +39,25 @@ def local_file(path, suffix):
     return str(path)
 
 
-def checkpoint_dir(path):
+def verified_checkpoint(path, metadata, checkpoint):
     path = Path(path)
     if not path.is_absolute() or path.is_symlink() or not path.is_dir():
         raise ValueError("GNM requires an admitted local checkpoint directory.")
-    local_file(path / "metadata.json", ".json")
+    for name, (size, sha256) in (("metadata.json", metadata), ("model.tflite", checkpoint)):
+        file = Path(local_file(path / name, Path(name).suffix))
+        with file.open("rb") as stream:
+            if file.stat().st_size != size or file_digest(stream, "sha256").hexdigest() != sha256:
+                raise ValueError("The local GNM checkpoint differs from its pinned official preset.")
     return str(path)
+
+
+def fitter_device(jax, accelerator):
+    if accelerator not in {"cpu", "gpu"}:
+        raise ValueError("The GNM fitter requires an explicit CPU or GPU device.")
+    devices = jax.devices(accelerator)
+    if not devices or devices[0].platform != accelerator:
+        raise ValueError("The requested GNM fitting device is unavailable.")
+    return devices[0]
 
 
 def load_basis_and_mapper(head_basis, mapper_file):
@@ -153,6 +176,7 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
                 bindings, rate, length, timebase, origin, offset, mirrored, accelerator,
                 glr_preset, minimum_landmarks, capture_eyes, maximum_gap_ms=80):
     """Fit staged RGB frames and selected ROIs. Decoder, scope and model digests are host inputs."""
+    import jax
     import numpy as np
     from gnm.prediction import gnm_loader
     from gnm.prediction.predictors import gmr, landmarks
@@ -182,11 +206,14 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
     if (len({shot for shot, _ in shots}) != len(shots) or any(len(indices) > MAX_SHOT_FRAMES for _, indices in shots)):
         raise ValueError("A shot must be contiguous and at most 240 frames in the initial fitter profile.")
 
+    glr = verified_checkpoint(glr_checkpoint, GLR_METADATA, GLR_PRESETS[glr_preset])
+    gmr_path = verified_checkpoint(gmr_checkpoint, GMR_METADATA, GMR_CHECKPOINT)
+    device = fitter_device(jax, accelerator)
     head, mapper, names = load_basis_and_mapper(head_basis, mapper_file)
     bind_names(names, bindings)
     gnm_loader.register_fitter_vertex_groups(head)
-    landmark_model = landmarks.LandmarkModel.from_custom_dir(checkpoint_dir(glr_checkpoint), accelerator=accelerator)
-    gmr_model = gmr.GMRModel.from_custom_dir(checkpoint_dir(gmr_checkpoint), accelerator=accelerator,
+    landmark_model = landmarks.LandmarkModel.from_custom_dir(glr, accelerator=accelerator)
+    gmr_model = gmr.GMRModel.from_custom_dir(gmr_path, accelerator=accelerator,
                                             signature="inference_with_camera_to_image")
     if landmark_model.num_landmarks != LANDMARK_COUNT:
         raise ValueError("The selected GLR checkpoint must supply the full 729-landmark layout.")
@@ -206,8 +233,9 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
         inputs = images[[order[index] for index in indices]]
         if mirrored:
             inputs = np.ascontiguousarray(inputs[:, :, ::-1])
-        expression, rotations, landmarks_valid = fit_shot(
-            inputs, [boxes[index] for index in indices], sample_selection, head, landmark_model, gmr_model)
+        with jax.default_device(device):
+            expression, rotations, landmarks_valid = fit_shot(
+                inputs, [boxes[index] for index in indices], sample_selection, head, landmark_model, gmr_model)
         for index, frame in enumerate(sample_frames):
             count = int(landmarks_valid[index])
             counts.append((frame.pts, count))
@@ -226,6 +254,9 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
     track, masks = capture_track(observations, names, bindings, rate=rate, length=length, timebase=timebase,
                                  origin=origin, offset=offset, gap_ms=maximum_gap_ms)
     return track, {"sourceRevision": SOURCE_REVISION, "preset": glr_preset, "accelerator": accelerator,
+                   "fitterPlatform": device.platform, "glrModelRevision": GLR_REVISION,
+                   "glrCheckpointSha256": GLR_PRESETS[glr_preset][1], "gmrModelRevision": GMR_REVISION,
+                   "gmrCheckpointSha256": GMR_CHECKPOINT[1],
                    "basis": "full-head-v4.0", "camera": "estimated-from-source-frame-size",
                    "headMotion": "unavailable", "capturesAudio": False, "eyesObserved": any(
                        frame.observed_eyes for frame in observations), "visibility": masks,

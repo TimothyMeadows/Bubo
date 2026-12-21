@@ -119,7 +119,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         if (inputs.Recipe.Mode != manifest.Mode) throw new InvalidOperationException("Performance manifest mode differs from the exact recipe.");
         var directory = manifest.Directory + "/" + CompositionDirectory;
         var compositionExists = Directory.Exists(workspace.Resolve(directory));
-        if (request.Operation == "status" && !compositionExists && !File.Exists(workspace.Resolve(RigReceiptPath(manifest))))
+        var rigExists = File.Exists(workspace.Resolve(RigReceiptPath(manifest)));
+        if (request.Operation == "status" && !compositionExists && !rigExists)
             return new { manifest = manifestRef, mode = manifest.Mode, stage = "initialized", rigFingerprint = inputs.Rig.RigFingerprint };
         var curves = Mixer.Compose(inputs.Recipe, inputs.Rig, inputs.Sources, cancellation);
         if (request.Operation == "inspect")
@@ -138,8 +139,11 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         var packageExists = File.Exists(workspace.Resolve(BakeReceiptPath(manifest)));
         if (request.Operation is "export" or "verify-package" || packageExists && request.Operation is ("status" or "validate"))
             return VerifyBaked(manifestRef, manifest, inputs, curves, cancellation);
-        if (!compositionExists && request.Operation == "status")
-            return RigResult(manifestRef, ReadPreparedRig(manifestRef, manifest, inputs.Rig, requireCurrentAdmission: false));
+        if (rigExists && request.Operation is ("status" or "validate"))
+        {
+            var prepared = ReadPreparedRig(manifestRef, manifest, inputs.Rig);
+            if (!compositionExists) return RigResult(manifestRef, prepared);
+        }
         if (compositionExists) return VerifyComposition(manifestRef, manifest, curves);
         if (request.Operation == "validate")
             return new { manifest = manifestRef, mode = manifest.Mode, stage = "initialized", valid = true, rigFingerprint = curves.RigFingerprint };
