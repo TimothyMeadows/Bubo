@@ -258,6 +258,21 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle", expected="exact original bake receipt")
     assert baked == invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle", bakeReceipt=saved_bake)
     assert baked == invoke("export", **exact_bake) == invoke("verify-package", **exact_bake) == invoke("validate", **exact_bake)
+    composition = project / (state + "/composition")
+    rig_receipt = project / prepared["rigReceipt"]["path"]
+    closure = (composition / "curves.json", composition / "receipt.json", rig_receipt)
+    assert all(path.resolve().is_relative_to(project) for path in (*closure, composition))
+    earlier_bytes = {path: path.read_bytes() for path in closure}
+    try:
+        for path in closure:
+            path.unlink()
+        composition.rmdir()
+        invoke("status", manifest=manifest, expected="exact original bake receipt")
+        invoke("status", **exact_bake, expected="Prepare the exact rig")
+    finally:
+        composition.mkdir(exist_ok=True)
+        for path, contents in earlier_bytes.items():
+            path.write_bytes(contents)
     assert ref(source_path) == source and ref(manifest["path"]) == manifest
     package_path = project / baked["package"]["path"]
     package = json.loads(package_path.read_bytes())

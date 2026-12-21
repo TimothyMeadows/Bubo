@@ -43,8 +43,11 @@ internal static class RigPublicationTests
         File.WriteAllText(executable, "Simulated process identity only.");
 
         using var cancellation = new CancellationTokenSource();
-        var authoring = new LateCancellationAuthoring(fixture, rigFingerprint, cancellation);
-        PerformanceService Service()
+        var authoring = new FixtureAuthoring(fixture, rigFingerprint, calls =>
+        {
+            if (calls == 2) cancellation.Cancel();
+        });
+        PerformanceService Service(IPerformanceAuthoring runner)
         {
             const string path = "host.json";
             fixture.Save(path, new
@@ -60,38 +63,93 @@ internal static class RigPublicationTests
                 budgets = new { timeoutSeconds = 30, maxLogBytes = 65_536 }, permissions = new { promotion = false, provisioning = false }
             });
             var context = HostExecutionContext.Load(root, path);
-            return new PerformanceService(new Workspace(root, context), context, new string('e', 64), authoring, new RejectSpeech());
+            return new PerformanceService(new Workspace(root, context), context, new string('e', 64), runner, new RejectSpeech());
         }
 
         var init = Save("inputs/init.json", new PerformanceRequest("bubo-performance-request/v1", "fixture-init", "init",
             Recipe: recipe, Output: directory));
-        _ = Service().Execute("init", init.Path, cancellation.Token).GetAwaiter().GetResult();
+        _ = Service(authoring).Execute("init", init.Path, cancellation.Token).GetAwaiter().GetResult();
         var manifest = Register(Identity(directory + "/manifest.json"));
         var prepare = Save("inputs/prepare.json", new PerformanceRequest("bubo-performance-request/v1", "fixture-rig", "prepare-rig",
             Manifest: manifest, Source: source, Blender: executable, Authorization: rights));
-        var service = Service();
+        var service = Service(authoring);
         reject(() => service.Execute("prepare-rig", prepare.Path, cancellation.Token).GetAwaiter().GetResult(),
             "late bundle verification cancellation stops rig receipt publication");
         check(authoring.VerificationCalls == 2 && cancellation.IsCancellationRequested
             && !File.Exists(fixture.Resolve(directory + "/rig-receipt.json"))
             && Directory.EnumerateFiles(fixture.Resolve("staging"), "inspection.json", SearchOption.AllDirectories).Any(),
             "a canceled final rig publication retains the private attempt without a successful receipt");
+
+        var readyRig = new FixtureAuthoring(fixture, rigFingerprint);
+        _ = Service(readyRig).Execute("prepare-rig", prepare.Path, default).GetAwaiter().GetResult();
+        var prepared = fixture.Load<JsonObject>(directory + "/rig-receipt.json");
+        var fingerprint = prepared["inspection"]!["sha256"]!.GetValue<string>();
+        const string reviewer = "fixture-reviewer";
+        var review = Save("inputs/rig-review.json", new
+        {
+            kind = "rig", fingerprint, decision = "approved", human = false, reviewer, reason = "Synthetic receipt race fixture.",
+            modelReview = new
+            {
+                schemaVersion = "hephaera-model-review/v1", subject = "rig/" + fingerprint,
+                summary = "Fixture review of the exact rig receipt.", verdict = "pass", findings = Array.Empty<string>(),
+                reviewer = new { id = reviewer, mode = "higher-effort", model = "fixture", effort = "high" },
+                workers = new[] { new { id = "fixture-worker", model = "fixture", effort = "medium" } }
+            }
+        }, "review");
+        var compose = Save("inputs/compose.json", new PerformanceRequest("bubo-performance-request/v1", "fixture-compose", "compose",
+            Manifest: manifest));
+        _ = Service(readyRig).Execute("compose", compose.Path, default).GetAwaiter().GetResult();
+        var savedBake = Save(directory + "/bake-receipt.json", new { fixture = "protected receipt to withdraw before rereading" });
+        var repeat = Save("inputs/repeat-bake.json", new PerformanceRequest("bubo-performance-request/v1", "fixture-repeat", "bake",
+            Manifest: manifest, Source: source, Blender: executable, Authorization: rights, RigReview: review, BakeReceipt: savedBake));
+        var receiptPath = fixture.Resolve(savedBake.Path);
+        var racing = new FixtureAuthoring(fixture, rigFingerprint, _ => File.Move(receiptPath, receiptPath + ".withdrawn"));
+        service = Service(racing);
+        var missingReceiptRejected = false;
+        try { _ = service.Execute("bake", repeat.Path, default).GetAwaiter().GetResult(); }
+        catch (InvalidOperationException error)
+        {
+            missingReceiptRejected = error.Message.Contains("exact registered bake receipt is missing", StringComparison.Ordinal);
+        }
+        check(missingReceiptRejected && racing.VerificationCalls == 1 && racing.Launches == 0
+            && !Directory.EnumerateDirectories(fixture.Resolve("staging"), "bake-*").Any(),
+            "a protected repeat rejects a receipt withdrawn during rig verification before starting Blender");
+
+        File.Move(receiptPath + ".withdrawn", receiptPath);
+        var omitted = Save("inputs/bake-without-receipt.json", new PerformanceRequest("bubo-performance-request/v1", "fixture-omitted", "bake",
+            Manifest: manifest, Source: source, Blender: executable, Authorization: rights, RigReview: review));
+        var omittedRacing = new FixtureAuthoring(fixture, rigFingerprint, _ => File.Move(receiptPath, receiptPath + ".withdrawn"));
+        service = Service(omittedRacing);
+        var omittedReceiptRejected = false;
+        try { _ = service.Execute("bake", omitted.Path, default).GetAwaiter().GetResult(); }
+        catch (InvalidOperationException error)
+        {
+            omittedReceiptRejected = error.Message.Contains("exact original bake receipt", StringComparison.Ordinal);
+        }
+        check(omittedReceiptRejected && omittedRacing.VerificationCalls == 1 && omittedRacing.Launches == 0
+            && !Directory.EnumerateDirectories(fixture.Resolve("staging"), "bake-*").Any(),
+            "a previously observed receipt is required even if it was omitted from the request and withdrawn during rig verification");
     }
 
-    sealed class LateCancellationAuthoring(Workspace workspace, string rigFingerprint, CancellationTokenSource cancellation)
+    sealed class FixtureAuthoring(Workspace workspace, string rigFingerprint, Action<int>? onVerification = null)
         : IPerformanceAuthoring
     {
         internal int VerificationCalls { get; private set; }
+        internal int Launches { get; private set; }
 
         public string VerifyBundle()
         {
-            if (++VerificationCalls == 2) cancellation.Cancel();
+            VerificationCalls++;
+            onVerification?.Invoke(VerificationCalls);
             return new string('d', 64);
         }
 
         public Task Run(string executable, string jobPath, string logPath, CancellationToken token)
         {
+            Launches++;
             var job = JsonNode.Parse(File.ReadAllText(workspace.Resolve(jobPath)))!.AsObject();
+            if (job["operation"]!.GetValue<string>() != "inspect")
+                throw new InvalidOperationException("Unexpected Blender launch in the protected receipt fixture.");
             var output = job["outputDir"]!.GetValue<string>() + "/inspection.json";
             workspace.Save(output, new
             {

@@ -135,10 +135,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         var directory = manifest.Directory + "/" + CompositionDirectory;
         var compositionExists = Directory.Exists(workspace.Resolve(directory));
         var rigExists = File.Exists(workspace.Resolve(RigReceiptPath(manifest)));
-        var packageExists = File.Exists(workspace.Resolve(BakeReceiptPath(manifest)));
-        if (request.BakeReceipt is not null && !packageExists)
-            throw new InvalidOperationException("No completed bake matches the registered receipt.");
-        if (request.Operation == "status" && !compositionExists && !rigExists)
+        var completedBake = request.BakeReceipt is not null || File.Exists(workspace.Resolve(BakeReceiptPath(manifest)));
+        if (request.Operation == "status" && !compositionExists && !rigExists && !completedBake)
             return new { manifest = manifestRef, mode = manifest.Mode, stage = "initialized", rigFingerprint = inputs.Rig.RigFingerprint };
         var curves = Mixer.Compose(inputs.Recipe, inputs.Rig, inputs.Sources, cancellation);
         if (request.Operation == "inspect")
@@ -153,10 +151,10 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         if (request.Operation == "prepare-rig")
             return await PrepareRig(request, manifest, inputs, cancellation);
         if (request.Operation == "bake")
-            return await Bake(request, manifest, inputs, curves, cancellation);
+            return await Bake(request, manifest, inputs, curves, completedBake, cancellation);
         if (request.Operation == "contact-qa")
             return await MeasureContact(request, manifest, inputs, curves, cancellation);
-        if (request.Operation is "export" or "verify-package" || packageExists && request.Operation is ("status" or "validate"))
+        if (request.Operation is "export" or "verify-package" || completedBake && request.Operation is ("status" or "validate"))
             return VerifyBaked(manifestRef, manifest, inputs, curves, ReadBakeReceipt(manifest, request.BakeReceipt), cancellation);
         if (rigExists && request.Operation is ("status" or "validate"))
         {

@@ -61,7 +61,8 @@ public sealed partial class PerformanceService
         return RigResult(request.Manifest!, new Packet<RigReceipt>(identity, receipt));
     }
 
-    async Task<object> Bake(PerformanceRequest request, Manifest manifest, Inputs inputs, Curves curves, CancellationToken cancellation)
+    async Task<object> Bake(PerformanceRequest request, Manifest manifest, Inputs inputs, Curves curves,
+        bool completedBake, CancellationToken cancellation)
     {
         if (curves.Clock.Length.Value > (long)curves.Clock.Rate * NativeDurationSeconds
             || curves.Channels.Sum(channel => (long)channel.Keys.Length) > NativeCurveKeyLimit)
@@ -74,7 +75,7 @@ public sealed partial class PerformanceService
         _ = VerifyComposition(manifestRef, manifest, curves);
         var curveRef = CompositionCurves(manifest, curves);
         var receiptPath = BakeReceiptPath(manifest);
-        if (File.Exists(workspace.Resolve(receiptPath)))
+        if (completedBake || File.Exists(workspace.Resolve(receiptPath)))
         {
             var existing = ReadBakeReceipt(manifest, request.BakeReceipt);
             if (existing.Value.RigReview != request.RigReview || existing.Value.BodyClip != request.BodyClip || existing.Value.Audio != request.Audio)
@@ -141,10 +142,18 @@ public sealed partial class PerformanceService
 
     Packet<BakeReceipt> ReadBakeReceipt(Manifest manifest, FileIdentity? expectedReceipt)
     {
-        if (expectedReceipt is null || expectedReceipt.Path != BakeReceiptPath(manifest)
-            || context.HashReference(expectedReceipt.Path, "input") != expectedReceipt.Sha256)
+        if (expectedReceipt is null || expectedReceipt.Path != BakeReceiptPath(manifest))
             throw new InvalidOperationException("Supply the exact original bake receipt registered by the host.");
-        return PerformanceJson.Load<BakeReceipt>(workspace, expectedReceipt, 65_536);
+        try
+        {
+            if (context.HashReference(expectedReceipt.Path, "input") != expectedReceipt.Sha256)
+                throw new InvalidOperationException("Supply the exact original bake receipt registered by the host.");
+            return PerformanceJson.Load<BakeReceipt>(workspace, expectedReceipt, 65_536);
+        }
+        catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new InvalidOperationException("The exact registered bake receipt is missing.", error);
+        }
     }
 
     void VerifyProduct(BakeReceipt receipt, Curves curves, CancellationToken cancellation)
