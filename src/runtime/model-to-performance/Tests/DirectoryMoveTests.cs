@@ -1,6 +1,10 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using System.Text;
 using Bubo.Performance.Application;
 using Bubo.Performance.Infrastructure;
 using Hephaera.AssetProduction;
+using Microsoft.Win32.SafeHandles;
 
 internal static class DirectoryMoveTests
 {
@@ -67,6 +71,9 @@ internal static class DirectoryMoveTests
                 check(guarded.MoveNoReplace(workspace.Resolve(live), workspace.Resolve(recovered), owner)
                     && rejectedParents == 2 && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(recovered)) == owner,
                     "Windows leases both directory ancestries against replacement through the actual no-replace rename");
+                check(mover.MoveNoReplace(workspace.Resolve(recovered), workspace.Resolve(live), owner),
+                    "Windows parent-handle-relative restoration leaves the withdrawal parent empty for the reparse fixture");
+                CheckWindowsReparseRace(workspace, live, recovered, owner, check);
             }
             else if (OperatingSystem.IsLinux())
             {
@@ -112,6 +119,67 @@ internal static class DirectoryMoveTests
             return ((PerformanceDirectoryMoveResult)execution.Data).Status;
         }
     }
+
+    static void CheckWindowsReparseRace(Workspace workspace, string live, string recovered,
+        PerformanceDirectoryIdentity owner, Action<bool, string> check)
+    {
+        var source = workspace.Resolve(live);
+        var destination = workspace.Resolve(recovered);
+        var parent = Path.GetDirectoryName(destination)!;
+        var elsewhere = workspace.ResolveWrite("unrelated-destination");
+        Directory.CreateDirectory(elsewhere);
+        File.WriteAllText(Path.Combine(elsewhere, "outside-marker"), "fixture with no publication authority");
+        var attached = false;
+        var ordinaryLookupWasRedirected = false;
+        var mover = new NativePerformanceDirectoryMover(() =>
+        {
+            SetJunction(parent, elsewhere);
+            attached = true;
+            ordinaryLookupWasRedirected = File.Exists(Path.Combine(parent, "outside-marker"));
+        });
+        try { _ = mover.MoveNoReplace(source, destination, owner); }
+        catch (IOException) when (attached) { }
+        finally { if (attached) SetJunction(parent, null); }
+
+        var recoverable = Directory.Exists(source) ? source : destination;
+        check(attached && ordinaryLookupWasRedirected && !Directory.Exists(Path.Combine(elsewhere, "output"))
+            && NativePerformanceDirectoryMover.Inspect(recoverable) == owner,
+            "Windows handle-relative rename cannot follow a junction attached to the destination parent after its verification");
+    }
+
+    static void SetJunction(string directory, string? target)
+    {
+        const uint genericWrite = 0x40000000, shareReadWriteDelete = 7, openExisting = 3;
+        const uint openReparsePointAndDirectory = 0x02200000, setReparsePoint = 0x000900a4, deleteReparsePoint = 0x000900ac;
+        using var handle = OpenJunctionFixture(directory, genericWrite, shareReadWriteDelete, IntPtr.Zero, openExisting,
+            openReparsePointAndDirectory, IntPtr.Zero);
+        if (handle.IsInvalid) throw new IOException("Cannot open the synthetic Windows junction fixture (" + Marshal.GetLastPInvokeError() + ").");
+        var data = new byte[8];
+        if (target is not null)
+        {
+            var substitution = Encoding.Unicode.GetBytes("\\??\\" + target);
+            var printName = Encoding.Unicode.GetBytes(target);
+            data = new byte[16 + substitution.Length + printName.Length + 4];
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(4), checked((ushort)(data.Length - 8)));
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(10), checked((ushort)substitution.Length));
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(12), checked((ushort)(substitution.Length + 2)));
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(14), checked((ushort)printName.Length));
+            substitution.CopyTo(data, 16);
+            printName.CopyTo(data, 16 + substitution.Length + 2);
+        }
+        BinaryPrimitives.WriteUInt32LittleEndian(data, 0xa0000003); // IO_REPARSE_TAG_MOUNT_POINT
+        if (!DeviceIoControl(handle, target is null ? deleteReparsePoint : setReparsePoint, data, data.Length,
+            IntPtr.Zero, 0, out _, IntPtr.Zero))
+            throw new IOException("Cannot change the synthetic Windows junction fixture (" + Marshal.GetLastPInvokeError() + ").");
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle OpenJunctionFixture(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool DeviceIoControl(SafeFileHandle file, uint code, byte[] input, int inputBytes,
+        IntPtr output, int outputBytes, out uint returned, IntPtr overlapped);
 
     static async Task Reject(Func<Task<string>> execution, string expected)
     {
