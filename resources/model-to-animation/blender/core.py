@@ -225,6 +225,7 @@ def load_job():
     import bpy
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", required=True)
+    parser.add_argument("--scripts-sha256")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
     path = Path(args.job).absolute()
     if not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
@@ -270,6 +271,11 @@ def load_job():
     if source.suffix.lower() == ".glb":
         read_glb(source)
     recipe = validate_recipe(job.get("recipe"), job.get("profile"))
+    if recipe.get("schemaVersion", 1) == 2:
+        if not isinstance(args.scripts_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", args.scripts_sha256):
+            raise ValueError("Mixed motion requires the exact staged script inventory digest")
+        # Take the inventory identity from the protected process arguments.
+        job["scriptsSha256"] = args.scripts_sha256
     return job, root, source, output, result, recipe
 
 

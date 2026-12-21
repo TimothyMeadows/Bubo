@@ -2,6 +2,8 @@
 
 import argparse
 import copy
+from hashlib import sha256
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -24,8 +26,12 @@ def fixture():
              "interpolation": "LINEAR", "keyframes": [[0, .125], [6, .8], [12, .125]]}
     transform = {"target": {"node": "Prop"}, "property": "location",
                  "keyframes": [[0, [1.5, 0, .4]], [6, [1.5, 0, .6]], [12, [1.5, 0, .4]]]}
+    rotation = {"target": {"node": "Prop"}, "property": "rotation_quaternion",
+                "keyframes": [[0, [0, 0, 0, 1]], [6, [0, .3826834324, 0, .9238795325]], [12, [0, 0, 0, 1]]]}
+    scale = {"target": {"node": "Prop"}, "property": "scale",
+             "keyframes": [[0, [1, 1, 1]], [6, [1.1, .9, 1.2]], [12, [1, 1, 1]]]}
     talk = {"id": "talk", "role": "speech", "loop": False, "rootMotion": "in-place",
-            "startFrame": 0, "endFrame": 12, "channels": [morph, transform], "markers": []}
+            "startFrame": 0, "endFrame": 12, "channels": [morph, transform, rotation, scale], "markers": []}
     reaction = {**copy.deepcopy(talk), "id": "reaction", "role": "reaction", "startFrame": 13, "endFrame": 25}
     reaction["channels"] = [reaction["channels"][0]]
     reaction["channels"][0]["keyframes"] = [[13, .125], [19, .45], [25, .125]]
@@ -75,6 +81,16 @@ def native(blender, cli=None):
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="m-", dir=output))
     prefix = ".art-staging/model-to-animation/fixture/v2/attempts/"
+    bundle = work / "verified-scripts"
+    bundle.mkdir()
+    inventory = (SCRIPTS / "scripts.json").read_bytes()
+    shared = ROOT / "resources/model-to-performance/blender/performance_glb.py"
+    for name, digest in json.loads(inventory)["files"].items():
+        data = (shared if name == shared.name else SCRIPTS / name).read_bytes()
+        assert sha256(data).hexdigest() == digest
+        (bundle / name).write_bytes(data)
+    staged_inventory = bundle / "scripts.json"
+    staged_inventory.write_bytes(inventory)
 
     def execute(script, arguments, name, error=None):
         command = [str(blender), "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
@@ -85,15 +101,15 @@ def native(blender, cli=None):
         if (error is None and run.returncode) or (error is not None and (not run.returncode or error not in output)):
             raise AssertionError(output[-8000:])
 
-    def stage(operation, source, recipe, suffix="", **options):
+    def stage(operation, source, recipe, suffix="", error=None, **options):
         name = operation + suffix
         job = {"schemaVersion": 1, "root": str(work), "operation": operation, "input": source,
                "outputDir": prefix + name, "result": prefix + name + "/result.json", "asset": "fixture",
-               "version": "v2", "profile": "rigid", "recipe": recipe, **options}
+               "version": "v2", "profile": recipe["profile"], "recipe": recipe, **options}
         path = work / f"{name}.json"
         path.write_text(json.dumps(job), encoding="utf-8")
-        execute(SCRIPTS / "motion.py", ["--job", path], name)
-        return json.loads((work / job["result"]).read_bytes())
+        execute(bundle / "motion.py", ["--job", path, "--scripts-sha256", sha256(inventory).hexdigest()], name, error=error)
+        return json.loads((work / job["result"]).read_bytes()) if error is None else None
 
     initial = prefix + "initial/source.blend"
     source = work / initial
@@ -118,6 +134,51 @@ def native(blender, cli=None):
     qa = stage("review", exported["artifacts"]["glb"], revised)
     report = json.loads((work / qa["artifacts"]["reviewReport"]).read_bytes())
     assert report["independentReimport"]["morphBindings"]["talk"] == packet["clips"][0]["morphBindings"]
+    assert report["independentReimport"]["verifiedTransformChannels"] == {"talk": 3, "reaction": 0}
+    skinned = copy.deepcopy(revised)
+    skinned["profile"] = "skinned"
+    skinned["rig"]["rootBone"] = "Base"
+    skinned["budgets"].update(maxBones=2, maxInfluences=1)
+    for channel in skinned["clips"][0]["channels"][1:]:
+        channel["target"] = {"bone": "Jaw"}
+        if channel["property"] == "location":
+            channel["keyframes"] = [[0, [0, 0, 0]], [6, [.01, .02, .015]], [12, [0, 0, 0]]]
+    skin_source = prefix + "initial-skin/source.blend"
+    (work / skin_source).parent.mkdir()
+    execute(ROOT / "tests/fixtures/model-animation/create_morph_asset.py", [work / skin_source, "--skinned"], "create-skin")
+    skin = skin_source
+    for operation in ("prepare", "rig", "author", "bake", "export", "review"):
+        result = stage(operation, skin, skinned, "-skin")
+        if operation != "review":
+            skin = result["artifacts"]["glb" if operation == "export" else "blend"]
+    skin_qa = json.loads((work / result["artifacts"]["reviewReport"]).read_bytes())
+    assert skin_qa["independentReimport"]["verifiedTransformChannels"] == {"talk": 3, "reaction": 0}
+    reader_spec = importlib.util.spec_from_file_location("motion_test_glb", shared)
+    reader = importlib.util.module_from_spec(reader_spec)
+    reader_spec.loader.exec_module(reader)
+    document, binary = reader.read_glb(work / exported["artifacts"]["glb"])
+    animation = reader.animation(document, "talk")
+    prop = next(index for index, node in enumerate(document["nodes"]) if node["name"] == "Prop")
+    removed = next(channel for channel in animation["channels"] if channel["target"] == {"node": prop, "path": "translation"})
+    animation["channels"].remove(removed)
+    assert any(channel["target"]["path"] == "weights" for channel in animation["channels"])
+    dropped = "lost-prop-location.glb"
+    reader.write_glb(work / dropped, document, binary)
+    stage("review", dropped, revised, "-missing-transform", error="Export lost the exact declared transform track: Prop.location")
+    staged_inventory.unlink()
+    try:
+        stage("review", exported["artifacts"]["glb"], revised, "-missing-inventory",
+              error="requires the staged audited GLB reader and script inventory")
+    finally:
+        staged_inventory.write_bytes(inventory)
+    staged_reader = bundle / shared.name
+    staged_reader.write_bytes(staged_reader.read_bytes() + b"\nraise RuntimeError('untrusted reader executed')\n")
+    stage("review", exported["artifacts"]["glb"], revised, "-changed-reader", error="Shared audited GLB reader changed")
+    changed_inventory = json.loads(inventory)
+    changed_inventory["files"][shared.name] = sha256(staged_reader.read_bytes()).hexdigest()
+    staged_inventory.write_text(json.dumps(changed_inventory), encoding="utf-8")
+    stage("review", exported["artifacts"]["glb"], revised, "-changed-inventory",
+          error="Staged motion script inventory differs from the protected digest")
     legacy = work / "legacy-action-guard.py"
     legacy.write_text("from pathlib import Path\nimport sys\n"
                       "scripts, glb = sys.argv[sys.argv.index('--')+1:]\n"

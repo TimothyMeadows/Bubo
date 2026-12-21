@@ -34,6 +34,25 @@ prop = bpy.context.object
 prop.name = "Prop"
 prop.parent = root
 outputs = sys.argv[sys.argv.index("--") + 1:]
+if "--skinned" in outputs:
+    outputs.remove("--skinned")
+    skeleton = bpy.data.armatures.new("FixtureSkeleton")
+    armature = bpy.data.objects.new("FixtureRig", skeleton)
+    scene.collection.objects.link(armature)
+    armature.parent = root
+    bpy.context.view_layer.objects.active = armature
+    armature.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    base = skeleton.edit_bones.new("Base")
+    base.head, base.tail = (0, 0, 0), (0, 0, .25)
+    jaw = skeleton.edit_bones.new("Jaw")
+    jaw.head, jaw.tail, jaw.parent = (0, 0, .4), (.12, .02, .55), base
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for mesh, joint in ((face, "Jaw"), (prop, "Base")):
+        group = mesh.vertex_groups.new(name=joint)
+        group.add([vertex.index for vertex in mesh.data.vertices], 1, "REPLACE")
+        modifier = mesh.modifiers.new("FixtureSkin", "ARMATURE")
+        modifier.object = armature
 bpy.ops.wm.save_as_mainfile(filepath=str(Path(outputs[0])))
 if len(outputs) > 1:
     bpy.ops.export_scene.gltf(filepath=str(Path(outputs[1])), export_format="GLB", export_animations=False,

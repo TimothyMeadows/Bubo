@@ -4,7 +4,7 @@ import math
 
 from core import all_curves, armatures, digest, finite, identity, inventory, meshes, no_excluded_providers, objects, owned_curves, read_glb, relative, rig_identity, safe_id, save_blend, save_json, text, vector
 from morph import key_scalar
-from morph_motion import (PROPERTY, REST, SLOTS, add_slot, mixed, morph_channels, rest_values, set_slot,
+from morph_motion import (PROPERTY, REST, SLOTS, add_slot, compare_export_transforms, mixed, morph_channels, rest_values, set_slot,
                           slot_owners, target_on, verify_portable)
 
 
@@ -760,7 +760,10 @@ def export_package(job, root, source, output, recipe):
         from mechanical import normalize_export_frames
         normalize_export_frames(raw_glb,glb,mechanical_frames,recipe)
     document = read_glb(glb, recipe["budgets"]["maxRuntimeBytes"])
-    morph_bindings = verify_portable(glb, recipe) if mixed(recipe) else None
+    morph_bindings = None
+    if mixed(recipe):
+        morph_bindings, transforms = verify_portable(glb, recipe, job["scriptsSha256"])
+        compare_export_transforms(transforms, recipe["fps"])
     animations = document.get("animations", [])
     names = [value.get("name") for value in animations]
     if len(names) != len(set(names)) or not {clip["id"] for clip in clips} <= set(names):

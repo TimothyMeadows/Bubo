@@ -1,5 +1,6 @@
 """Version 2 morph channels for the audited motion stages."""
 
+from bisect import bisect_right
 from hashlib import sha256
 import json
 import math
@@ -12,6 +13,7 @@ from morph import assign_typed_slot, shape_target
 SLOTS = "hephaera_typed_slots"
 REST = "hephaera_morph_rest"
 PROPERTY = "shapeKeyWeight"
+TRANSFORM_PATHS = {"location": "translation", "rotation_quaternion": "rotation", "scale": "scale"}
 
 
 def mixed(recipe):
@@ -131,16 +133,20 @@ def owner_handle(owner, action):
     return next(iter(slots), None)
 
 
-def portable_reader():
+def portable_reader(inventory_digest):
     root = Path(__file__).resolve().parent
     path = root / "performance_glb.py"
-    if not path.is_file():
-        path = root.parents[1] / "model-to-performance/blender/performance_glb.py"
-    module = ModuleType("_bubo_motion_glb")
-    source = path.read_bytes()
     inventory = root / "scripts.json"
-    if inventory.is_file() and sha256(source).hexdigest() != json.loads(inventory.read_bytes())["files"].get("performance_glb.py"):
+    if not inventory.is_file() or inventory.is_symlink() or not path.is_file() or path.is_symlink():
+        raise ValueError("Motion verification requires the staged audited GLB reader and script inventory")
+    inventory_bytes = inventory.read_bytes()
+    if sha256(inventory_bytes).hexdigest() != inventory_digest:
+        raise ValueError("Staged motion script inventory differs from the protected digest")
+    spec = json.loads(inventory_bytes)
+    source = path.read_bytes()
+    if spec.get("schemaVersion") != 1 or sha256(source).hexdigest() != spec.get("files", {}).get(path.name):
         raise ValueError("Shared audited GLB reader changed")
+    module = ModuleType("_bubo_motion_glb")
     exec(compile(source, str(path), "exec"), vars(module))
     return module
 
@@ -174,11 +180,146 @@ def import_mesh_bindings(source):
             if index in owners or node.blender_object.type != "MESH":
                 raise ValueError("Fresh GLB import has ambiguous node/mesh ownership")
             owners[index] = node.blender_object
-    return owners
+    return importer, owners
 
 
-def verify_portable(source, recipe):
-    reader = portable_reader()
+def transform_tracks(reader, document, binary, action, clip, names, fps):
+    joints = {index for skin in document.get("skins", []) for index in skin["joints"]}
+    slots = {}
+    for item in action["channels"]:
+        binding = item["target"]
+        signature = (binding["node"], binding["path"])
+        if signature in slots:
+            raise ValueError("GLB duplicates a motion target property")
+        slots[signature] = item
+    results = []
+    for channel in clip["channels"]:
+        prop = channel["property"]
+        if prop == PROPERTY:
+            continue
+        target = channel["target"]
+        is_bone = "bone" in target
+        name = target["bone" if is_bone else "node"]
+        node = names.get(name)
+        binding = slots.get((node, TRANSFORM_PATHS[prop]))
+        if binding is None or (node in joints) != is_bone:
+            raise ValueError("Export lost the exact declared transform track: " + name + "." + prop)
+        times, values, interpolation = reader.track(document, binary, action, binding)
+        duration = (clip["endFrame"] - clip["startFrame"]) / fps
+        if (interpolation != "LINEAR" or not reader.matching_time(times[0], 0, fps)
+                or not reader.matching_time(times[-1], duration, fps)):
+            raise ValueError("Export changed the declared transform interpolation or duration: " + name + "." + prop)
+        results.append((channel, node, times, values))
+    return results
+
+
+def transform_curves(action, owner, target, prop):
+    position = owner_handle(owner, action)
+    path = target.path_from_id(prop)
+    found = [curve for layer in action.layers for strip in layer.strips for bag in strip.channelbags
+             if bag.slot_handle == position for curve in bag.fcurves if curve.data_path == path]
+    dimension = 4 if prop == "rotation_quaternion" else 3
+    if sorted(curve.array_index for curve in found) != list(range(dimension)):
+        raise ValueError("Motion action lost the exact declared transform F-curves: " + path)
+    return sorted(found, key=lambda curve: curve.array_index)
+
+
+def vector_at(times, values, time, rotation):
+    if time <= times[0]:
+        return values[0]
+    if time >= times[-1]:
+        return values[-1]
+    right = bisect_right(times, time)
+    left_time, right_time = times[right - 1:right + 1]
+    factor = (time - left_time) / (right_time - left_time)
+    left, right = values[right - 1:right + 1]
+    if rotation:
+        from mathutils import Quaternion
+        first, second = (Quaternion((item[3], *item[:3])).normalized() for item in (left, right))
+        result = first.slerp(second if first.dot(second) >= 0 else -second, factor)
+        return result.x, result.y, result.z, result.w
+    return tuple(a + (b - a) * factor for a, b in zip(left, right, strict=True))
+
+
+def same_transform(expected, actual, rotation):
+    if rotation:
+        dot = abs(sum(a * b for a, b in zip(expected, actual, strict=True)))
+        norm = math.hypot(*expected) * math.hypot(*actual)
+        return abs(norm - 1) < .002 and dot / norm >= math.cos(math.radians(.25) / 2)
+    return all(math.isclose(a, b, rel_tol=1e-6, abs_tol=.0001) for a, b in zip(expected, actual, strict=True))
+
+
+def compare_export_transforms(tracks, fps):
+    from mathutils import Matrix, Quaternion, Vector
+    from io_scene_gltf2.blender.com.gltf2_blender_math import mathutils_to_gltf, swizzle_yup, transform
+    from authoring import find_action, target_for
+
+    axis = Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1)))
+    for clip_id, channels in tracks.items():
+        action = find_action(clip_id)
+        for channel, _, times, values in channels:
+            prop = channel["property"]
+            rotation = prop == "rotation_quaternion"
+            owner, target = target_for(channel)
+            curves = transform_curves(action, owner, target, prop)
+            is_bone = "bone" in channel["target"]
+            if is_bone:
+                parent = target.parent.bone.matrix_local.inverted() if target.parent else axis
+                correction = parent @ target.bone.matrix_local
+            else:
+                correction = owner.matrix_parent_inverse if owner.parent else Matrix.Identity(4)
+            # Baked motion has been rebased to zero before the GLB export. Include
+            # every native key and every interval midpoint alongside portable keys.
+            samples = sorted(set(times) | {key.co.x / fps for curve in curves for key in curve.keyframe_points})
+            for time in [*samples, *((a + b) / 2 for a, b in zip(samples, samples[1:]))]:
+                raw = [curve.evaluate(time * fps) for curve in curves]
+                local = transform(Quaternion(raw) if rotation else Vector(raw), prop, correction)
+                expected = mathutils_to_gltf(local if is_bone else swizzle_yup(local, prop))
+                if not same_transform(expected, vector_at(times, values, time, rotation), rotation):
+                    raise ValueError("Export changed the sampled declared transform: " + target.name + "." + prop)
+
+
+def compare_import_transforms(importer, action, tracks, fps):
+    from io_scene_gltf2.blender.imp.vnode import VNode
+    from mathutils import Vector
+
+    for channel, index, times, values in tracks:
+        prop = channel["property"]
+        vnode = importer.vnodes[index]
+        is_bone = "bone" in channel["target"]
+        if (vnode.type == VNode.Bone) != is_bone:
+            raise ValueError("Fresh import changed declared transform node ownership")
+        if is_bone:
+            owner = importer.vnodes[vnode.bone_arma].blender_object
+            target = owner.pose.bones[vnode.blender_bone_name]
+        else:
+            owner = target = vnode.blender_object
+        if owner is None:
+            raise ValueError("Fresh import lost the exact declared transform node")
+        curves = transform_curves(action, owner, target, prop)
+        rotation = prop == "rotation_quaternion"
+        for time in [*times, *((a + b) / 2 for a, b in zip(times, times[1:]))]:
+            raw = vector_at(times, values, time, rotation)
+            if rotation:
+                expected = vnode.base_rots_to_final_rots([importer.quaternion_gltf_to_blender(raw)])[0]
+                if is_bone:
+                    expected = vnode.editbone_rot.conjugated() @ expected
+            elif prop == "location":
+                expected = vnode.base_locs_to_final_locs([importer.loc_gltf_to_blender(raw)])[0]
+                parent = importer.vnodes[vnode.parent] if vnode.parent is not None else None
+                if is_bone:
+                    expected = vnode.editbone_rot.conjugated() @ (expected - vnode.editbone_trans)
+                elif parent is not None and parent.type == VNode.Bone:
+                    expected += Vector((0, -parent.bone_length, 0))
+            else:
+                expected = vnode.base_scales_to_final_scales([importer.scale_gltf_to_blender(raw)])[0]
+            actual = [curve.evaluate(time * fps) for curve in curves]
+            if not same_transform(expected, actual, rotation):
+                raise ValueError("Fresh import changed the sampled declared transform: " + target.name + "." + prop)
+
+
+def verify_portable(source, recipe, inventory_digest):
+    reader = portable_reader(inventory_digest)
     document, binary = reader.read_glb(source)
     clips = [action.get("name") for action in document.get("animations", [])]
     if len(clips) != len(recipe["clips"]) or set(clips) != {clip["id"] for clip in recipe["clips"]}:
@@ -187,8 +328,10 @@ def verify_portable(source, recipe):
     if len(names) != len(document["nodes"]):
         raise ValueError("GLB morph owner names must be unambiguous")
     output = {}
+    transforms = {}
     for clip in recipe["clips"]:
         action = reader.animation(document, clip["id"])
+        transforms[clip["id"]] = transform_tracks(reader, document, binary, action, clip, names, recipe["fps"])
         tracks = {}
         for channel in action["channels"]:
             if channel["target"]["path"] == "weights":
@@ -235,4 +378,4 @@ def verify_portable(source, recipe):
             reader.verify_weight_ownership(document, rows, values, len(times))
             bindings.extend(rows)
         output[clip["id"]] = bindings
-    return output
+    return output, transforms

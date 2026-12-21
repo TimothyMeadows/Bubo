@@ -5,11 +5,11 @@ import math
 
 from core import all_curves, digest, identity, inventory, meshes, objects, read_glb, relative, save_json
 from authoring import activate, analyze_clips, reset_pose
-from morph_motion import (REST, SLOTS, mixed, morph_channels, owner_handle, register_rest, rest_values,
+from morph_motion import (REST, SLOTS, compare_import_transforms, mixed, morph_channels, owner_handle, register_rest, rest_values,
                           target_on, verify_portable)
 
 
-def restore_imported_actions(recipe, imported=None, verified=None):
+def restore_imported_actions(recipe, imported=None, verified=None, transforms=None):
     import bpy
     from authoring import remember_rest
     for clip in recipe["clips"]:
@@ -26,11 +26,13 @@ def restore_imported_actions(recipe, imported=None, verified=None):
                 if mixed(recipe):
                     slots.append({"node": obj.name, "key": None, "slot": owner_handle(obj, action)})
         if mixed(recipe):
+            importer, imported_meshes = imported
+            compare_import_transforms(importer, action, transforms[clip["id"]], recipe["fps"])
             mesh_slots = {}
             for channel in morph_channels(clip):
                 binding = next(item for item in verified[clip["id"]] if item["sourceNode"] == channel["target"]["node"]
                                and item["shapeKey"] == channel["target"]["shapeKey"])
-                obj = imported.get(binding["node"])
+                obj = imported_meshes.get(binding["node"])
                 if obj is None:
                     raise ValueError("Fresh import lost the exact GLB morph node and mesh binding")
                 register_rest(obj, channel, imported=True)
@@ -109,8 +111,8 @@ def review(job, root, source, output, recipe, imported=None):
         from mechanical import approved_numerics, compare_runtime, verify_portable_geometry
         compare_runtime(job["mechanicalHandoff"]["bindings"], document, job["mechanicalHandoff"]["components"], approved_numerics(root,job["mechanicalHandoff"],job["mechanicalMetadata"]))
         verify_portable_geometry(root, source, job["mechanicalHandoff"], recipe)
-    verified = verify_portable(source, recipe) if mixed(recipe) else None
-    restore_imported_actions(recipe, imported, verified)
+    verified, transforms = verify_portable(source, recipe, job["scriptsSha256"]) if mixed(recipe) else (None, None)
+    restore_imported_actions(recipe, imported, verified, transforms)
     clips = analyze_clips(recipe)
     measured = inventory(recipe, recipe["profile"] == "skinned")
     review_spec = recipe["review"]
@@ -223,6 +225,7 @@ def review(job, root, source, output, recipe, imported=None):
     data = {"schemaVersion":"hephaera-motion-review/v1","asset":job["asset"],"profile":recipe["profile"],"inputSha256":digest(source),"frameCount":len(artifacts),"requestedFrameCount":requested,"renderer":review_spec["renderer"],"previewFps":review_spec["fps"],"resolution":review_spec["resolution"],"cameras":cameras,"fit":{"kind":"one shared full-motion bounds fit","min":list(minimum),"max":list(maximum),"center":list(center),"orthoScale":camera_data.ortho_scale},"clips":clips,"packets":packets,"metrics":measured,"independentReimport":{"actualGlb":True,"skinCount":len(document.get("skins",[])),"animationCount":len(document.get("animations",[]))},"limits":["Sampled playback covers the complete declared duration; it is not a native engine transition/collision/feel verdict.","Workbench previews assess form/deformation; final materials and target rendering require actual engine evidence."],"humanApproval":"pending","independentReview":"pending","runtimeVerification":"not-run"}
     if verified is not None:
         data["independentReimport"]["morphBindings"] = verified
+        data["independentReimport"]["verifiedTransformChannels"] = {clip: len(channels) for clip, channels in transforms.items()}
     path=output/"motion-review.json";save_json(path,data);artifacts["reviewReport"]=relative(root,path)
     # Scripts consume only JSON we author and relative local images; content is escaped.
     html_packets=[]
