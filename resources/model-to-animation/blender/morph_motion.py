@@ -268,6 +268,14 @@ def same_transform(expected, actual, rotation):
     return all(math.isclose(a, b, rel_tol=1e-6, abs_tol=.0001) for a, b in zip(expected, actual, strict=True))
 
 
+def transform_samples(keys, rotation):
+    yield from keys
+    fractions = (.25, .5, .75) if rotation else (.5,)
+    for left, right in zip(keys, keys[1:]):
+        for fraction in fractions:
+            yield left + (right - left) * fraction
+
+
 def compare_export_transforms(tracks, fps):
     from mathutils import Matrix, Quaternion, Vector
     from io_scene_gltf2.blender.com.gltf2_blender_math import mathutils_to_gltf, swizzle_yup, transform
@@ -287,10 +295,11 @@ def compare_export_transforms(tracks, fps):
                 correction = parent @ target.bone.matrix_local
             else:
                 correction = owner.matrix_parent_inverse if owner.parent else Matrix.Identity(4)
-            # Baked motion has been rebased to zero before the GLB export. Include
-            # every native key and every interval midpoint alongside portable keys.
+            # Baked motion has been rebased to zero before the GLB export. At
+            # the midpoint normalized component interpolation and slerp agree.
+            # Quarter frames detect fast rotations whose timing differs elsewhere.
             samples = sorted(set(times) | {key.co.x / fps for curve in curves for key in curve.keyframe_points})
-            for time in [*samples, *((a + b) / 2 for a, b in zip(samples, samples[1:]))]:
+            for time in transform_samples(samples, rotation):
                 raw = [curve.evaluate(time * fps) for curve in curves]
                 local = transform(Quaternion(raw) if rotation else Vector(raw), prop, correction)
                 expected = mathutils_to_gltf(local if is_bone else swizzle_yup(local, prop))
@@ -317,7 +326,7 @@ def compare_import_transforms(importer, action, tracks, fps):
             raise ValueError("Fresh import lost the exact declared transform node")
         curves = transform_curves(action, owner, target, prop)
         rotation = prop == "rotation_quaternion"
-        for time in [*times, *((a + b) / 2 for a, b in zip(times, times[1:]))]:
+        for time in transform_samples(times, rotation):
             raw = vector_at(times, values, time, rotation)
             if rotation:
                 expected = vnode.base_rots_to_final_rots([importer.quaternion_gltf_to_blender(raw)])[0]

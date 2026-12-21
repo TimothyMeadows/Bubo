@@ -136,6 +136,12 @@ def native(blender, cli=None):
     assert authored["clips"][1]["motionSha256"] != revision["clips"][1]["motionSha256"]
     baked = stage("bake", revision["artifacts"]["blend"], revised)
     exported = stage("export", baked["artifacts"]["blend"], revised)
+    rapid = copy.deepcopy(revised)
+    rapid["clips"][0]["channels"][2]["keyframes"][2][1] = [0, math.sin(math.radians(60)), 0, .5]
+    rapid_author = stage("author", rigged, rapid, "-rapid")
+    rapid_bake = stage("bake", rapid_author["artifacts"]["blend"], rapid, "-rapid")
+    stage("export", rapid_bake["artifacts"]["blend"], rapid, "-rapid",
+          error="Export changed the sampled declared transform: Prop.rotation_quaternion")
     packet = json.loads((work / exported["artifacts"]["package"]).read_bytes())
     assert packet["schemaVersion"] == "hephaera-motion-package/v2"
     for clip in packet["clips"]:
@@ -176,6 +182,16 @@ def native(blender, cli=None):
     rotation_output = document["accessors"][animation["samplers"][rotation["sampler"]]["output"]]
     rotation_view = document["bufferViews"][rotation_output["bufferView"]]
     offset = rotation_view.get("byteOffset", 0) + rotation_output.get("byteOffset", 0)
+    wide_encoded = bytearray(binary)
+    key_index = next(index for index, time in enumerate(rotation_times) if abs(time - 6 / revised["fps"]) < 1e-6)
+    axis = fast_keys[1][:3]
+    extent = math.hypot(*axis)
+    extended = [component * math.sin(math.radians(60)) / extent for component in axis] + [.5]
+    struct.pack_into("<4f", wide_encoded, offset + key_index * rotation_view.get("byteStride", 16), *extended)
+    wide_rotation = "rapid-rotation-key.glb"
+    reader.write_glb(work / wide_rotation, document, wide_encoded)
+    stage("review", wide_rotation, revised, "-rapid-rotation-key",
+          error="Fresh import changed the sampled declared transform: Prop.rotation_quaternion")
     scaled_key = bytearray(binary)
     quaternion = struct.unpack_from("<4f", scaled_key, offset)
     struct.pack_into("<4f", scaled_key, offset, *(component * .98 for component in quaternion))
