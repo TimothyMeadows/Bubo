@@ -114,6 +114,21 @@ internal static class RigPublicationTests
         check(missingReceiptRejected && racing.VerificationCalls == 1 && racing.Launches == 0
             && !Directory.EnumerateDirectories(fixture.Resolve("staging"), "bake-*").Any(),
             "a protected repeat rejects a receipt withdrawn during rig verification before starting Blender");
+
+        File.Move(receiptPath + ".withdrawn", receiptPath);
+        var omitted = Save("inputs/bake-without-receipt.json", new PerformanceRequest("bubo-performance-request/v1", "fixture-omitted", "bake",
+            Manifest: manifest, Source: source, Blender: executable, Authorization: rights, RigReview: review));
+        var omittedRacing = new FixtureAuthoring(fixture, rigFingerprint, _ => File.Move(receiptPath, receiptPath + ".withdrawn"));
+        service = Service(omittedRacing);
+        var omittedReceiptRejected = false;
+        try { _ = service.Execute("bake", omitted.Path, default).GetAwaiter().GetResult(); }
+        catch (InvalidOperationException error)
+        {
+            omittedReceiptRejected = error.Message.Contains("exact original bake receipt", StringComparison.Ordinal);
+        }
+        check(omittedReceiptRejected && omittedRacing.VerificationCalls == 1 && omittedRacing.Launches == 0
+            && !Directory.EnumerateDirectories(fixture.Resolve("staging"), "bake-*").Any(),
+            "a previously observed receipt is required even if it was omitted from the request and withdrawn during rig verification");
     }
 
     sealed class FixtureAuthoring(Workspace workspace, string rigFingerprint, Action<int>? onVerification = null)

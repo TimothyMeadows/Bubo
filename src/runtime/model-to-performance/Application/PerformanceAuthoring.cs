@@ -61,7 +61,8 @@ public sealed partial class PerformanceService
         return RigResult(request.Manifest!, new Packet<RigReceipt>(identity, receipt));
     }
 
-    async Task<object> Bake(PerformanceRequest request, Manifest manifest, Inputs inputs, Curves curves, CancellationToken cancellation)
+    async Task<object> Bake(PerformanceRequest request, Manifest manifest, Inputs inputs, Curves curves,
+        bool completedBake, CancellationToken cancellation)
     {
         if (curves.Clock.Length.Value > (long)curves.Clock.Rate * NativeDurationSeconds
             || curves.Channels.Sum(channel => (long)channel.Keys.Length) > NativeCurveKeyLimit)
@@ -74,7 +75,7 @@ public sealed partial class PerformanceService
         _ = VerifyComposition(manifestRef, manifest, curves);
         var curveRef = CompositionCurves(manifest, curves);
         var receiptPath = BakeReceiptPath(manifest);
-        if (request.BakeReceipt is not null || File.Exists(workspace.Resolve(receiptPath)))
+        if (completedBake || File.Exists(workspace.Resolve(receiptPath)))
         {
             var existing = ReadBakeReceipt(manifest, request.BakeReceipt);
             if (existing.Value.RigReview != request.RigReview || existing.Value.BodyClip != request.BodyClip || existing.Value.Audio != request.Audio)

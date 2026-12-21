@@ -104,8 +104,10 @@ export function bindClockedPerformance({
       if (prior && stopImmediately) {
         // A transport may finish an operation after abort. Silence it now and again
         // after the stale operation settles, so a late restart cannot become audible.
-        controller.signal.throwIfAborted();
-        const silence = Promise.resolve().then(() => transport.stop(operation));
+        const silence = Promise.resolve().then(() => {
+          controller.signal.throwIfAborted();
+          return transport.stop(operation);
+        });
         await Promise.allSettled([prior, silence]);
       } else if (prior) {
         await Promise.allSettled([prior]);

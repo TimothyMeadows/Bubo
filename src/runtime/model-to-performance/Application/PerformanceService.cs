@@ -136,7 +136,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         if (request.Operation == "prepare-rig")
             return await PrepareRig(request, manifest, inputs, cancellation);
         if (request.Operation == "bake")
-            return await Bake(request, manifest, inputs, curves, cancellation);
+            return await Bake(request, manifest, inputs, curves, completedBake, cancellation);
         if (request.Operation is "export" or "verify-package" || completedBake && request.Operation is ("status" or "validate"))
             return VerifyBaked(manifestRef, manifest, inputs, curves, ReadBakeReceipt(manifest, request.BakeReceipt), cancellation);
         if (rigExists && request.Operation is ("status" or "validate"))
