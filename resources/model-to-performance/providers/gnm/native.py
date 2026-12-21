@@ -17,7 +17,8 @@ from track import (
 )
 
 
-MAX_SHOT_FRAMES = 240
+MAX_WINDOW_FRAMES = 240
+OVERLAP_FRAMES = 24
 MAX_CAPTURE_BYTES = 512 * 1024 * 1024
 GLR_REVISION = "e7139c988ea7c1c6f0fc481fc0a5d7198f0f217a"
 GMR_REVISION = "d035e2875e132e7b82924862c5e05974b041364c"
@@ -35,6 +36,21 @@ class CaptureFrame:
     pts: int
     shot: str
     roi: tuple[float, float, float, float] | None
+
+
+@dataclass(frozen=True)
+class WindowFit:
+    observations: list[Observation]
+    counts: list[int]
+    calibration: object = None
+    boundary: object = None
+    seeded_frames: int = 0
+
+
+@dataclass(frozen=True)
+class FitBoundary:
+    reliable: tuple[bool, ...]
+    values: tuple
 
 
 @dataclass(frozen=True)
@@ -262,7 +278,89 @@ def source_rois(frames, width, height, mirrored):
     return boxes, selected
 
 
-def fit_shot(images, boxes, selected, head, landmark_model, gmr_model):
+def stitch_overlap(previous, incoming, names):
+    """Blend only duplicate observations, using their original presentation time."""
+    first, last = incoming[0].pts, incoming[-1].pts
+    gaze = tuple(name.startswith("eyes_look_") for name in names)
+    rows = []
+    both, one, neither, compared, difference, maximum = 0, 0, 0, 0, 0.0, 0.0
+    for left, right in zip(previous, incoming, strict=True):
+        if (left.pts, left.shot) != (right.pts, right.shot):
+            raise ValueError("GNM overlap must refer to the same prepared frames within a shot.")
+        if left.weights is None or right.weights is None:
+            if left.weights is not None or right.weights is not None:
+                one += 1
+            else:
+                neither += 1
+            rows.append(right if left.weights is None else left)
+            continue
+        both += 1
+        blend = (right.pts - first) / (last - first)
+        weights = []
+        for a, b, is_gaze in zip(left.weights, right.weights, gaze, strict=True):
+            if is_gaze and not (left.observed_eyes and right.observed_eyes):
+                weights.append(b if right.observed_eyes else a)
+                continue
+            delta = abs(b - a)
+            difference += delta
+            maximum = max(maximum, delta)
+            compared += 1
+            weights.append((1 - blend) * a + blend * b)
+        rows.append(Observation(right.pts, right.shot, tuple(weights), left.observed_eyes or right.observed_eyes))
+    return rows, {"firstPts": str(first), "lastPts": str(last), "bothFitted": both, "singleFitted": one,
+                  "neitherFitted": neither, "comparedWeights": compared, "maxWeightDelta": maximum if compared else None,
+                  "meanAbsoluteWeightDelta": difference / compared if compared else None}
+
+
+def fit_overlapping_windows(frames, names, fit, *, window_frames=MAX_WINDOW_FRAMES, overlap=OVERLAP_FRAMES):
+    """Carry a shot's calibration and one bounded boundary between calls to a fitted provider."""
+    if (not 4 <= window_frames <= MAX_WINDOW_FRAMES or not 2 <= overlap <= window_frames // 2
+            or not 1 <= len(frames) <= MAX_FRAMES):
+        raise ValueError("Invalid GNM capture window and overlap bounds.")
+    shot = frames[0].shot
+    if (any(frame.shot != shot for frame in frames)
+            or any(right.pts <= left.pts for left, right in zip(frames, frames[1:]))):
+        raise ValueError("GNM capture windows require one shot with ordered presentation positions.")
+    observations, counts, windows, seams = [], [], [], []
+    calibration, boundary = None, None
+    for start in range(0, len(frames), window_frames - overlap):
+        stop = min(start + window_frames, len(frames))
+        result = fit(start, stop, calibration, boundary)
+        if (len(result.observations) != stop - start or len(result.counts) != stop - start
+                or any((row.pts, row.shot) != (frame.pts, frame.shot)
+                       for row, frame in zip(result.observations, frames[start:stop], strict=True))):
+            raise ValueError("GNM window observations do not match the admitted frame sequence.")
+        windows.append({"firstPts": str(frames[start].pts), "lastPts": str(frames[stop - 1].pts),
+                        "frames": stop - start, "fitted": sum(row.weights is not None for row in result.observations),
+                        "retainedCalibration": calibration is not None and result.calibration is not None,
+                        "seededFrames": result.seeded_frames})
+        if calibration is None:
+            calibration = result.calibration
+        boundary = result.boundary
+        duplicate = len(observations) - start
+        if duplicate:
+            rows, seam = stitch_overlap(observations[start:], result.observations[:duplicate], names)
+            observations[start:] = rows
+            counts[start:] = map(max, zip(counts[start:], result.counts[:duplicate], strict=True))
+            seams.append(seam)
+        observations.extend(result.observations[duplicate:])
+        counts.extend(result.counts[duplicate:])
+        if stop == len(frames):
+            break
+    return observations, counts, {"shot": shot, "windows": windows, "seams": seams}
+
+
+def overlap_seed_indices(boundary, reliable):
+    if boundary is None:
+        return []
+    return [index for index, valid in enumerate(boundary.reliable) if valid and reliable[index]]
+
+
+CAMERA_PARAMETERS = ("focal_length", "principal_point", "image_size", "position", "rotation")
+
+
+def create_window_fitter(head, landmark_model, gmr_model):
+    import jax.numpy as jnp
     import numpy as np
     from gnm.prediction.fitter import bounding_box, collection, first_order_fitter, forward, parameters
     from gnm.prediction.fitter.losses import face_losses
@@ -272,35 +370,84 @@ def fit_shot(images, boxes, selected, head, landmark_model, gmr_model):
     from gnm.shape import gnm_jax
 
     model = gnm_jax.GNM.from_gnm(head)
-    prepared_boxes = bounding_box.BoundingBox.create(
-        xyxy=np.asarray(boxes, dtype=np.float32), mask=np.asarray(selected, dtype=bool).reshape(1, -1, 1))
-    builder = collection_builder.CollectionBuilder.from_scenario(
-        scenario.Scenario.SINGLE_PERSON_VIDEO, gnm_np=head,
-        image_processor=image_io.ImageProcessor.from_images(list(images)))
-    fitter = first_order_fitter.FirstOrderFitter(
-        stages=presets.video_preset(),
-        forward_fn=lambda parameters, collection: forward.landmark_fitting_forward(
+    stages = presets.video_preset()
+    full = first_order_fitter.FirstOrderFitter(
+        stages=stages, forward_fn=lambda parameters, collection: forward.landmark_fitting_forward(
             gnm_jnp=model, parameters=parameters, collection=collection),
         losses=face_losses.build_face_loss(gnm_np=head), verbose=False)
-    steps = pipeline.ProcessorPipeline(processors=(
-        builder.processors[0], box.ConstantBoxProcessor.create(prepared_boxes),
-        landmarks.DenseLandmarksProcessor(model=landmark_model, refinement_steps=1),
-        *builder.processors[1:], landmark_weights.OutOfFrameWeightsProcessor(),
-        intrinsics.IntrinsicsFromImageSizeProcessor(), gmr.GMRProcessor(model=gmr_model, gnm_np=head),
-        pnp_initializer.GNMPnPInitializer(gnm_np=head), fitter,
-    ))
-    observed, fitted = steps.process(collection.Collection(), parameters.FittingParameters())
-    valid = np.asarray(observed.landmark_mask)
-    precision = np.asarray(observed.weights)
-    if (valid.shape != (1, len(images), 1, LANDMARK_COUNT) or precision.shape != valid.shape
-            or not np.isfinite(precision).all()):
-        raise ValueError("GNM did not return finite 729-landmark observation weights for this take.")
-    expression = np.asarray(fitted.gnm.expression.value)
-    rotations = np.asarray(fitted.gnm.rotations.value)
-    if (expression.shape != (1, len(images), 1, EXPRESSION_DIMENSION)
-            or rotations.shape != (1, len(images), 1, head.num_joints, 3)):
-        raise ValueError("GNM did not return the expected single-performer Head sample layout.")
-    return expression[0, :, 0], rotations[0, :, 0], (valid & (precision > 0))[0, :, 0].sum(axis=-1)
+    continuation = full.replace(stages=stages[1:])
+    regress = gmr.GMRProcessor(model=gmr_model, gnm_np=head)
+    initialize_pose = pnp_initializer.GNMPnPInitializer(gnm_np=head)
+
+    def fit(images, boxes, selected, calibration, boundary, minimum_landmarks):
+        size = len(images)
+        prepared_boxes = bounding_box.BoundingBox.create(
+            xyxy=np.asarray(boxes, dtype=np.float32), mask=np.asarray(selected, dtype=bool).reshape(1, -1, 1))
+        builder = collection_builder.CollectionBuilder.from_scenario(
+            scenario.Scenario.SINGLE_PERSON_VIDEO, gnm_np=head,
+            image_processor=image_io.ImageProcessor.from_images(list(images)))
+        steps = pipeline.ProcessorPipeline(processors=(
+            builder.processors[0], box.ConstantBoxProcessor.create(prepared_boxes),
+            landmarks.DenseLandmarksProcessor(model=landmark_model, refinement_steps=1),
+            *builder.processors[1:], landmark_weights.OutOfFrameWeightsProcessor(),
+            intrinsics.IntrinsicsFromImageSizeProcessor(),
+        ))
+        observed, initial = steps.process(collection.Collection(), parameters.FittingParameters())
+        valid = np.asarray(observed.landmark_mask)
+        precision = np.asarray(observed.weights)
+        if (valid.shape != (1, size, 1, LANDMARK_COUNT) or precision.shape != valid.shape
+                or not np.isfinite(precision).all()):
+            raise ValueError("GNM did not return finite 729-landmark observation weights for this take.")
+        counts = (valid & (precision > 0))[0, :, 0].sum(axis=-1)
+        reliable = np.asarray(selected, dtype=bool) & (counts >= minimum_landmarks)
+        if not reliable.any():
+            return None, None, counts, None, None, 0
+        if calibration is not None:
+            identity, camera = calibration
+            initial = initial.replace(camera=camera)
+        observed, initial = regress.process(observed, initial)
+        if calibration is not None:
+            initial = initial.replace(gnm=initial.gnm.replace(identity=identity))
+        observed, initial = initialize_pose.process(observed, initial)
+        seeded = overlap_seed_indices(boundary, reliable)
+        pose_fields = ("expression", "rotations", "translation")
+        if seeded:
+            updates = {}
+            seed_indices = jnp.asarray(seeded)
+            for name, previous in zip(pose_fields, boundary.values, strict=True):
+                parameter = getattr(initial.gnm, name)
+                value = jnp.asarray(parameter.value).at[:, seed_indices].set(previous[:, seeded])
+                updates[name] = parameter.replace(value=value)
+            initial = initial.replace(gnm=initial.gnm.replace(**updates))
+        solved = (continuation if calibration is not None else full).fit(observed, initial).parameters
+        previous_values = tuple(np.asarray(getattr(solved.gnm, name).value) for name in pose_fields)
+        expression, rotations, translation = previous_values
+        if (expression.shape != (1, size, 1, EXPRESSION_DIMENSION)
+                or rotations.shape != (1, size, 1, head.num_joints, 3) or translation.shape != (1, size, 1, 3)):
+            raise ValueError("GNM did not return the expected single-performer Head sample layout.")
+        fitted_identity = np.asarray(solved.gnm.identity.value)
+        camera_values = [np.asarray(getattr(solved.camera, name).value) for name in CAMERA_PARAMETERS]
+        if fitted_identity.shape != (1, 1, 1, head.identity_dim) or not np.isfinite(fitted_identity).all() or any(
+                not np.isfinite(value).all() for value in camera_values):
+            raise ValueError("GNM did not return a finite shared identity and camera.")
+        if calibration is not None and (not np.array_equal(fitted_identity, np.asarray(identity.value))
+                or any(not np.array_equal(value, np.asarray(getattr(camera, name).value))
+                       for name, value in zip(CAMERA_PARAMETERS, camera_values, strict=True))):
+            raise ValueError("GNM changed the frozen shot identity or camera during continuation.")
+        if calibration is None:
+            camera = solved.camera.replace(**{
+                name: getattr(solved.camera, name).replace(optimize=False) for name in CAMERA_PARAMETERS})
+            calibration = solved.gnm.identity.replace(optimize=False), camera
+        finite_pose = tuple(all(np.isfinite(value[:, index]).all() for value in previous_values)
+                            for index in range(size))
+        boundary = FitBoundary(tuple(bool(valid and finite) for valid, finite in
+                                     zip(reliable[-OVERLAP_FRAMES:], finite_pose[-OVERLAP_FRAMES:], strict=True)),
+                               tuple(value[:, -OVERLAP_FRAMES:].copy() for value in previous_values))
+        if not (reliable & np.isfinite(expression[0, :, 0]).all(axis=-1)).any():
+            calibration, boundary = None, None
+        return expression[0, :, 0], rotations[0, :, 0], counts, calibration, boundary, len(seeded)
+
+    return fit
 
 
 def fit_capture(images, frames, head_basis, mapper_snapshot, mapper_metadata, glr_checkpoint, gmr_checkpoint, *, openxr_names,
@@ -334,8 +481,8 @@ def fit_capture(images, frames, head_basis, mapper_snapshot, mapper_metadata, gl
     if not any(selected):
         raise ValueError("No selected performer is visible in the prepared capture.")
     shots = [(shot, list(indices)) for shot, indices in groupby(range(len(ordered)), lambda index: ordered[index].shot)]
-    if (len({shot for shot, _ in shots}) != len(shots) or any(len(indices) > MAX_SHOT_FRAMES for _, indices in shots)):
-        raise ValueError("A shot must be contiguous and at most 240 frames in the initial fitter profile.")
+    if len({shot for shot, _ in shots}) != len(shots):
+        raise ValueError("A closed shot cannot resume later in the same capture.")
 
     workspace = Path(checkpoint_workspace)
     glr = verified_checkpoint(glr_checkpoint, GLR_METADATA, GLR_PRESETS[glr_preset], workspace / "glr", leases)
@@ -354,34 +501,51 @@ def fit_capture(images, frames, head_basis, mapper_snapshot, mapper_metadata, gl
         capture_eyes and joint_names.count("left_eye") == joint_names.count("right_eye") == 1) else None
     eye_mapper = eye_look_converter.EyeLookConverter(names) if eyes is not None else None
 
-    observations, counts = [], []
+    with jax.default_device(device):
+        fit_window = create_window_fitter(head, landmark_model, gmr_model)
+    columns = slice(None, None, -1 if mirrored else 1)
+    observations, counts, window_evidence = [], [], []
+    single_window_shots = 0
     for shot, indices in shots:
         sample_frames = [ordered[index] for index in indices]
-        sample_selection = [selected[index] for index in indices]
-        if not any(sample_selection):
-            observations.extend(Observation(frame.pts, shot, None) for frame in sample_frames)
-            counts.extend((frame.pts, 0) for frame in sample_frames)
-            continue
-        inputs = images[[order[index] for index in indices]]
-        if mirrored:
-            inputs = np.ascontiguousarray(inputs[:, :, ::-1])
-        with jax.default_device(device):
-            expression, rotations, landmarks_valid = fit_shot(
-                inputs, [boxes[index] for index in indices], sample_selection, head, landmark_model, gmr_model)
-        for index, frame in enumerate(sample_frames):
-            count = int(landmarks_valid[index])
-            counts.append((frame.pts, count))
-            if not sample_selection[index] or count < minimum_landmarks or not np.isfinite(expression[index]).all():
-                observations.append(Observation(frame.pts, shot, None))
-                continue
-            weights = mapper(expression[index])
-            eye_valid = eyes is not None and np.isfinite(rotations[index, list(eyes)]).all()
-            if eye_valid:
-                left, right = eyes
-                weights = eye_mapper(weights, rotations[index, left], rotations[index, right])
-            if weights.shape != (OPENXR_DIMENSION,):
-                raise ValueError("The capture mapper returned an unexpected output layout.")
-            observations.append(Observation(frame.pts, shot, tuple(float(weight) for weight in weights), bool(eye_valid)))
+
+        def fit(start, stop, calibration, boundary):
+            window = sample_frames[start:stop]
+            window_indices = indices[start:stop]
+            selection = [selected[index] for index in window_indices]
+            missing = [Observation(frame.pts, shot, None) for frame in window]
+            if not any(selection):
+                return WindowFit(missing, [0] * len(window))
+            inputs = np.ascontiguousarray(images[[order[index] for index in window_indices], :, columns])
+            with jax.default_device(device):
+                expression, rotations, landmark_counts, calibration, boundary, seeded = fit_window(
+                    inputs, [boxes[index] for index in window_indices], selection, calibration, boundary,
+                    minimum_landmarks)
+            landmark_counts = [int(count) for count in landmark_counts]
+            if expression is None:
+                return WindowFit(missing, landmark_counts)
+            for index, frame in enumerate(window):
+                if (not selection[index] or landmark_counts[index] < minimum_landmarks
+                        or not np.isfinite(expression[index]).all()):
+                    continue
+                weights = mapper(expression[index])
+                eye_valid = eyes is not None and np.isfinite(rotations[index, list(eyes)]).all()
+                if eye_valid:
+                    left, right = eyes
+                    weights = eye_mapper(weights, rotations[index, left], rotations[index, right])
+                if weights.shape != (OPENXR_DIMENSION,):
+                    raise ValueError("The capture mapper returned an unexpected output layout.")
+                named_weights = tuple(checked_number(float(weight), 0, 1) for weight in weights)
+                missing[index] = Observation(frame.pts, shot, named_weights, bool(eye_valid))
+            return WindowFit(missing, landmark_counts, calibration, boundary, seeded)
+
+        rows, shot_counts, evidence = fit_overlapping_windows(sample_frames, names, fit)
+        observations.extend(rows)
+        counts.extend(shot_counts)
+        if evidence["seams"]:
+            window_evidence.append(evidence)
+        else:
+            single_window_shots += 1
 
     track, masks = capture_track(observations, names, bindings, rate=rate, length=length, timebase=timebase,
                                  origin=origin, offset=offset, gap_ms=maximum_gap_ms)
@@ -392,4 +556,7 @@ def fit_capture(images, frames, head_basis, mapper_snapshot, mapper_metadata, gl
                    "basis": "full-head-v4.0", "camera": "estimated-from-source-frame-size",
                    "headMotion": "unavailable", "capturesAudio": False, "eyesObserved": any(
                        frame.observed_eyes for frame in observations), "visibility": masks,
-                   "validLandmarkCounts": [[str(pts), count] for pts, count in counts]}
+                   "validLandmarkCounts": [[str(frame.pts), count] for frame, count in zip(ordered, counts, strict=True)],
+                   "windowFitting": {"profile": "overlapping-shot-fit/v1", "maxFrames": MAX_WINDOW_FRAMES,
+                                     "overlapFrames": OVERLAP_FRAMES, "singleWindowShots": single_window_shots,
+                                     "shots": window_evidence}}
