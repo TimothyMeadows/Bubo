@@ -115,6 +115,17 @@ internal static class Audio2FaceRegistrationTests
         var changedInstall = install with { Files = install.Files.Select(file => file == sdk ? renamedBinary : file).ToArray() };
         await Reject(() => Dispatch([renamedBinary, model], changedInstall), "bounded UTF-8 text",
             "Audio2Face registration rejects binary content even at the selected SDK notice path with a matching inventory digest");
+        var descriptorNotice = Write(sdk.Path, File.ReadAllBytes(Path.Combine(root, descriptor.Path)));
+        var overlapping = install with { Files = install.Files.Select(file => file == sdk ? descriptorNotice : file).ToArray() };
+        const string separateRoles = "model and worker files cannot serve as license notices";
+        await Reject(() => Dispatch([descriptorNotice, model], overlapping with { Model = descriptorNotice }), separateRoles,
+            "Audio2Face registration rejects a model descriptor declared at a reserved notice path");
+        await Reject(() => Dispatch([descriptorNotice, model], overlapping), separateRoles,
+            "Audio2Face registration rejects an exact copy of its selected model descriptor as a notice");
+        var workerNotice = Write(sdk.Path, File.ReadAllBytes(Path.Combine(root, worker.Path)));
+        var copiedWorker = install with { Files = install.Files.Select(file => file == sdk ? workerNotice : file).ToArray() };
+        await Reject(() => Dispatch([workerNotice, model], copiedWorker), separateRoles,
+            "Audio2Face registration rejects an exact copy of its selected worker as a notice");
         check(!Directory.Exists(Path.Combine(root, State)), "Rejected Audio2Face registrations never create a receipt or task state");
         _ = Write(sdk.Path, "Synthetic SDK license fixture\n"u8.ToArray());
 

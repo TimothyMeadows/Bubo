@@ -68,11 +68,15 @@ public sealed partial class PerformanceService
         if (request.Notices is not { Length: 2 } notices || installation.Files is null
             || !notices.Any(notice => notice?.Path == sdkPath) || !notices.Any(notice => notice?.Path == modelPath))
             throw new InvalidOperationException("Audio2Face registration requires the exact SDK and model license notices from the selected installation.");
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         foreach (var notice in notices)
         {
             PerformanceJson.ValidateIdentity(notice);
             if (!installation.Files.Contains(notice))
                 throw new InvalidOperationException("Audio2Face registration notices must belong to the selected checked inventory.");
+            if (notice.Path.Equals(installation.Model.Path, pathComparison) || notice.Path.Equals(installation.Worker.Path, pathComparison)
+                || notice.Sha256 == installation.Model.Sha256 || notice.Sha256 == installation.Worker.Sha256)
+                throw new InvalidOperationException("Audio2Face model and worker files cannot serve as license notices.");
         }
         return new ExistingInstallation(installation.Target, installation.ModelId, installation.SdkRevision, notices, terms.ExpiresAt,
             cancellation =>
