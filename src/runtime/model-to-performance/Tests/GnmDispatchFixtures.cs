@@ -62,6 +62,16 @@ internal static class GnmDispatchFixtures
             await Reject(() => Dispatch(root, "fixture-c", alternate, badOutput), "track kind, clock or channel count");
             check(badOutput.Launches == 1 && Claims(root, "gnm-head", alternate) == 1 && !File.Exists(Path.Combine(root, badOutput.Attempt!, "receipt.json")),
                 "GNM invalid worker output preserves the reserved attempt and emits no accepted receipt");
+            foreach (var substitution in new[] { "mapper", "track" })
+            {
+                var substituted = Write(root, "inputs/substitute-" + substitution + ".json",
+                    new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = substitution == "mapper" ? "52" : "53" }));
+                var worker = new Worker(root, substitute: substitution, priorTrack: first.Attempt + "/worker-track.json");
+                await Reject(() => Dispatch(root, "fixture-producer", substituted, worker), "exact authorized OpenXR producer");
+                check(worker.Launches == 1 && Claims(root, "gnm-head", substituted) == 1
+                    && !File.Exists(Path.Combine(root, worker.Attempt!, "receipt.json")),
+                    "A compatible substituted GNM " + substitution + " cannot receive the authorized producer's success receipt");
+            }
 
             var interruption = Write(root, "inputs/interrupted.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "789" }));
             using var cancellation = new CancellationTokenSource();
@@ -272,9 +282,34 @@ internal static class GnmDispatchFixtures
         var operation = capture is null ? "poses" : "capture";
         var deadline = DateTimeOffset.UtcNow.AddDays(1);
         var metadata = Write(root, "inputs/policy.json", new { fixture = true });
+        const string modelRoot = "inputs/model";
+        var head = Write(root, modelRoot + "/head.npz", new { fixture = "head" });
+        var mapper = Write(root, modelRoot + "/mapper.tflite", new { fixture = "mapper" });
+        var mapperMetadata = Write(root, modelRoot + "/metadata.json", new
+        {
+            gnm_shape_version = "V4_0", gnm_shape_variant = "HEAD", input_dimension = 383, output_dimension = 68,
+            input_expression_names = Enumerable.Range(0, 383).Select(i => "input_" + i).ToArray(),
+            output_expression_names = OpenxrNames
+        });
+        FileIdentity[] modelFiles = [head, mapper, mapperMetadata];
+        GnmModels models;
+        if (capture is not null)
+        {
+            var glr = modelRoot + "/glr";
+            var gmr = modelRoot + "/gmr";
+            models = new GnmModels(head, mapper, Glr: glr, Gmr: gmr);
+            modelFiles = [..modelFiles, ..new[] { glr, gmr }.SelectMany(rootPath => new[] { "metadata.json", "model.tflite" }
+                .Select(name => Write(root, rootPath + "/" + name, new { fixture = rootPath + "/" + name })))];
+        }
+        else
+        {
+            var decoder = Write(root, modelRoot + "/decoder.npz", new { fixture = "decoder" });
+            models = new GnmModels(head, mapper, decoder);
+            modelFiles = [..modelFiles, decoder];
+        }
         var installation = Write(root, "inputs/install.json", new GnmInstallation("bubo-gnm-installation/v1", PerformanceService.GnmSourceRevision,
-            "win-x64", backend, "fixture-model", "3.12.1", "local-tools", metadata, "local-tools/site", metadata,
-            new GnmModels(metadata, metadata), [], capture?.Preset));
+            "win-x64", backend, "fixture-model", "3.12.1", modelRoot, metadata, modelRoot + "/site", metadata,
+            models, modelFiles, capture?.Preset));
         var terms = Write(root, "inputs/terms.json", new GnmTerms("bubo-gnm-terms/v1", task, "local-gnm-inference", backend,
             "fixture-model", installation, mediaState, termsExpireAt ?? deadline, true, 1));
         var authority = Write(root, "inputs/grant.json", new GnmAuthorization("bubo-gnm-source-authorization/v1", task, "model-to-performance",
@@ -307,6 +342,7 @@ internal static class GnmDispatchFixtures
     }
 
     static object Reference(FileIdentity identity, string kind) => new { identity.Path, identity.Sha256, kind };
+    static readonly string[] OpenxrNames = ["eyes_closed_l", ..Enumerable.Range(1, 67).Select(i => "fixture_" + i)];
 
     static FileIdentity Write<T>(string root, string relative, T value)
     {
@@ -317,7 +353,8 @@ internal static class GnmDispatchFixtures
     }
 
     private sealed class Worker(string root, bool wrongClock = false, CancellationTokenSource? cancel = null,
-        CancellationTokenSource? callback = null, bool waitForExpiry = false, string? executable = null)
+        CancellationTokenSource? callback = null, bool waitForExpiry = false, string? executable = null, string? substitute = null,
+        string? priorTrack = null)
         : IPerformanceAuthoring, IPerformanceSpeech, IPerformanceGnm
     {
         public int Launches { get; private set; }
@@ -340,15 +377,31 @@ internal static class GnmDispatchFixtures
             cancel?.Cancel();
             cancellation.ThrowIfCancellationRequested();
             if (waitForExpiry) await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
-            var values = input.Operation == "poses" ? new TrackKey[] { new(new Tick(50), .7) }
+            var values = input.Operation == "poses" ? new TrackKey[] { new(new Tick(50), substitute == "track" ? .2 : .7) }
                 : [new(new Tick(50), -.7), new(new Tick(60), null)];
             var track = new Track("bubo-face-track/v1", input.Operation == "poses" ? "authored" : "capture",
                 wrongClock ? new Clock(Clock.Rate, new Tick(99)) : Clock, [new("blink.left", input.Source.Bindings[0].Neutral, values)]);
+            var request = Write(root, input.Attempt + "/worker-request.json", new { schemaVersion = "bubo-gnm-worker-request/v2",
+                input.Operation, producer = input.Producer, input.Source.Bindings, input.Source.Clock });
+            var trackRef = Write(root, input.Attempt + "/worker-track.json", track);
+            var observedProducer = input.Producer;
+            if (substitute == "mapper")
+            {
+                var files = new Dictionary<string, FileIdentity>(input.Producer.Files, StringComparer.Ordinal)
+                { ["mapper"] = new FileIdentity(input.Producer.Files["mapper"].Path, new string('f', 64)) };
+                observedProducer = input.Producer with { Files = files };
+            }
             var evidence = new { sourceRevision = PerformanceService.GnmSourceRevision, label = input.Source.Pose?.Label,
                 seed = input.Source.Pose?.Seed, preset = input.Source.Capture?.Preset,
-                accelerator = input.Source.Capture?.Accelerator, capturesAudio = false };
-            return new GnmWorkerResult(Write(root, input.Attempt + "/worker-track.json", track),
-                Write(root, input.Attempt + "/worker-evidence.json", evidence));
+                accelerator = input.Source.Capture?.Accelerator, capturesAudio = false, producer = observedProducer,
+                openxrNames = input.Producer.OpenxrNames, workerRequestSha256 = request.Sha256, workerTrackSha256 = trackRef.Sha256 };
+            if (substitute == "track")
+            {
+                var copied = Path.Combine(root, trackRef.Path);
+                File.Copy(Path.Combine(root, priorTrack!), copied, overwrite: true);
+                trackRef = trackRef with { Sha256 = Workspace.Hash(copied) };
+            }
+            return new GnmWorkerResult(trackRef, Write(root, input.Attempt + "/worker-evidence.json", evidence), request);
         }
     }
 }

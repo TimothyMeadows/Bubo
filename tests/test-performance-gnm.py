@@ -25,12 +25,6 @@ BINDINGS = (Binding("eyes_closed_l", "blink-left"), Binding("eyes_closed_r", "bl
             Binding("eyes_look_right_l", "gaze-right-left-eye"), Binding("jaw_drop", "jaw", 0.1))
 
 
-def fixture_directory():
-    root = Path(__file__).resolve().parents[1] / ".bubo/performance-gnm-fixtures"
-    root.mkdir(parents=True, exist_ok=True)
-    return TemporaryDirectory(dir=root)
-
-
 def fitted(pts, shot="line", left=0.8, eyes=False):
     return Observation(pts, shot, (0.1, 0.2 if eyes else 0.0, left, 0.4), eyes)
 
@@ -200,7 +194,8 @@ class GnmWorkerFixtures(unittest.TestCase):
             bootstrap = Path(worker.__file__).with_name("bootstrap.py")
             version = ".".join(str(value) for value in sys.version_info[:3])
             track = folder / "track.json"
-            label = [str(bootstrap), version, sys.base_prefix, str(package_dir), str(fake_worker), "fixture-request", str(track), "fixture-evidence"]
+            label = [str(bootstrap), version, sys.base_prefix, str(package_dir), str(fake_worker),
+                     "fixture-request", str(track), "fixture-evidence", "0" * 64]
             command = [sys.executable, "-I", "-B", "-S", *label]
             outcome = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=15)
             self.assertEqual(outcome.returncode, 0, outcome.stderr)
@@ -213,30 +208,70 @@ class GnmWorkerFixtures(unittest.TestCase):
     def test_pose_worker_has_a_private_exact_output_and_explicit_seed(self):
         with fixture_directory() as temporary:
             folder = Path(temporary)
-            models = {}
-            for name in ("headBasis", "mapper", "decoder"):
-                file = folder / name
-                file.write_bytes(b"fixture only")
-                models[name] = str(file)
+            packet = self.pose_packet(folder)
             request = folder / "request.json"
             track_file, evidence_file = folder / "track.json", folder / "evidence.json"
-            packet = {"schemaVersion": "bubo-gnm-worker-request/v1", "operation": "poses", "models": models,
-                      "clock": {"rate": 1000, "length": "100"},
-                      "bindings": [{"providerName": "eyes_closed_l", "semanticId": "blink-left", "neutral": 0}],
-                      "pose": {"label": "WINK_LEFT", "seed": str(2**64 - 1),
-                               "cue": [{"tick": "0", "value": 0}, {"tick": "100", "value": 0}]}}
             request.write_text(json.dumps(packet), encoding="utf-8")
-            with mock.patch.object(worker.native, "sample_pose", return_value=({"kind": "authored"}, {"fixture": True})) as native_pose:
-                worker.main([request, track_file, evidence_file])
+            digest = sha256(request.read_bytes()).hexdigest()
+            result = {"openxrNames": packet["producer"]["openxrNames"]}
+            with mock.patch.object(worker.native, "sample_pose", return_value=({"kind": "authored"}, result)) as native_pose:
+                with self.assertRaisesRegex(ValueError, "exact protected dispatch"):
+                    worker.main([request, track_file, evidence_file, "0" * 64])
+                native_pose.assert_not_called()
+                worker.main([request, track_file, evidence_file, digest])
                 self.assertEqual(native_pose.call_args.kwargs["seed"], 2**64 - 1)
                 self.assertEqual(native_pose.call_args.kwargs["length"], 100)
+                self.assertNotEqual(native_pose.call_args.args[1], Path(packet["models"]["mapper"]))
                 self.assertEqual(json.loads(track_file.read_text(encoding="utf-8")), {"kind": "authored"})
-                self.assertEqual(json.loads(evidence_file.read_text(encoding="utf-8")), {"fixture": True})
+                self.assertEqual(json.loads(evidence_file.read_text(encoding="utf-8")), {
+                    **result, "producer": packet["producer"], "workerRequestSha256": digest,
+                    "workerTrackSha256": sha256(track_file.read_bytes()).hexdigest()
+                })
                 with self.assertRaisesRegex(ValueError, "fresh files"):
-                    worker.main([request, track_file, evidence_file])
+                    worker.main([request, track_file, evidence_file, digest])
             packet["pose"]["seed"] = "-1"
             with self.assertRaisesRegex(ValueError, "64-bit seed"):
-                worker.run(packet)
+                worker.run(packet, checkpoint_parent=folder)
+
+    @staticmethod
+    def pose_packet(folder):
+        models, files = {}, {}
+        names = [*NAMES, *(f"test_{index}" for index in range(64))]
+        for role, filename in {"headBasis": "head.npz", "mapper": "model.tflite", "decoder": "decoder.npz",
+                               "mapperMetadata": "metadata.json"}.items():
+            file = folder / filename
+            payload = json.dumps({"output_expression_names": names}).encode() if role == "mapperMetadata" else role.encode()
+            file.write_bytes(payload)
+            if role != "mapperMetadata":
+                models[role] = str(file)
+            files[role] = {"path": filename, "sha256": sha256(payload).hexdigest()}
+        selection = dict.fromkeys(("installation", "terms", "source", "authorization"), files["headBasis"])
+        return {"schemaVersion": "bubo-gnm-worker-request/v2", "operation": "poses", "models": models,
+                "clock": {"rate": 1000, "length": "100"},
+                "producer": {"schemaVersion": "bubo-gnm-producer/v1", "attempt": "fixture", "sourceRevision": worker.SOURCE_REVISION,
+                             "modelId": "fixture", "selection": {**selection, "backend": "gnm-head"},
+                             "files": files, "openxrNames": names},
+                "bindings": [{"providerName": "eyes_closed_l", "semanticId": "blink-left", "neutral": 0}],
+                "pose": {"label": "WINK_LEFT", "seed": str(2**64 - 1),
+                         "cue": [{"tick": "0", "value": 0}, {"tick": "100", "value": 0}]}}
+
+    def test_compatible_mapper_and_order_substitutions_fail_before_publication(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary)
+            for role in ("mapper", "mapperMetadata"):
+                with self.subTest(role=role), mock.patch.object(worker.native, "sample_pose") as native_pose:
+                    packet = self.pose_packet(folder)
+                    file = folder / packet["producer"]["files"][role]["path"]
+                    file.write_bytes(file.read_bytes() + b" ")
+                    with self.assertRaisesRegex(ValueError, "authorized OpenXR producer"):
+                        worker.run(packet, checkpoint_parent=folder)
+                    native_pose.assert_not_called()
+            packet = self.pose_packet(folder)
+            order = packet["producer"]["openxrNames"]
+            other_names = [order[1], order[0], *order[2:]]
+            with mock.patch.object(worker.native, "sample_pose", return_value=({"kind": "authored"}, {"openxrNames": other_names})):
+                with self.assertRaisesRegex(ValueError, "different OpenXR channel layout"):
+                    worker.run(packet, checkpoint_parent=folder)
 
     def test_capture_timeline_preserves_pts_and_explicit_missing_regions(self):
         with fixture_directory() as temporary:

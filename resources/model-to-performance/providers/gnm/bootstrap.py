@@ -11,7 +11,7 @@ def deny_egress(event, _args):
 
 
 def main(args):
-    if len(args) != 7 or not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode:
+    if len(args) != 8 or not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode:
         raise ValueError("The GNM launcher requires isolated, cache-only Python startup flags.")
     version, home, packages, worker, *arguments = args
     if version != ".".join(str(value) for value in sys.version_info[:3]):

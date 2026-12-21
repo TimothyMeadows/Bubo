@@ -57,19 +57,19 @@ def verified_checkpoint(path, metadata, checkpoint, snapshot):
     return str(snapshot)
 
 
-def verify_checkpoint_file(source, output, size, expected):
+def verify_checkpoint_file(source, output, size, expected, label="its pinned official preset"):
     if source.stat().st_size != size:
-        raise ValueError("The local GNM checkpoint differs from its pinned official preset.")
+        raise ValueError(f"The local GNM file differs from {label}.")
     count, digest = 0, sha256()
     with source.open("rb") as incoming, output.open("xb") as outgoing:
         while chunk := incoming.read(1024 * 1024):
             count += len(chunk)
             if count > size:
-                raise ValueError("The local GNM checkpoint exceeded its pinned length.")
+                raise ValueError("The local GNM file exceeded its pinned length.")
             digest.update(chunk)
             outgoing.write(chunk)
     if count != size or digest.hexdigest() != expected:
-        raise ValueError("The local GNM checkpoint differs from its pinned official preset.")
+        raise ValueError(f"The local GNM file differs from {label}.")
 
 
 def fitter_device(jax, accelerator):
@@ -81,7 +81,7 @@ def fitter_device(jax, accelerator):
     return devices[0]
 
 
-def load_basis_and_mapper(head_basis, mapper_file):
+def load_basis_and_mapper(head_basis, mapper_file, expected_names):
     from gnm import gnm_specs
     from gnm.shape import gnm_numpy
     from gnm.shape.conversion.openxr.pca_to_openxr import expression_mapper
@@ -97,12 +97,12 @@ def load_basis_and_mapper(head_basis, mapper_file):
             or tuple(gnm_head.expression_names) != tuple(metadata.input_expression_names)):
         raise ValueError("Installed GNM Head and OpenXR mapper must use the same full v4.0 expression basis.")
     names = tuple(metadata.output_expression_names)
-    if len(names) != OPENXR_DIMENSION or len(set(names)) != OPENXR_DIMENSION:
-        raise ValueError("The OpenXR mapper did not declare all 68 unique output names.")
+    if len(names) != OPENXR_DIMENSION or len(set(names)) != OPENXR_DIMENSION or names != tuple(expected_names):
+        raise ValueError("The loaded OpenXR mapper does not match the exact admitted output names and order.")
     return gnm_head, mapper, names
 
 
-def sample_pose(head_basis, mapper_file, decoder_file, *, label, seed, bindings, cue, rate, length):
+def sample_pose(head_basis, mapper_file, decoder_file, *, openxr_names, label, seed, bindings, cue, rate, length):
     """Run the semantic decoder once with an explicit seed and build an authored source."""
     import numpy as np
     from gnm.shape import semantic_sampler
@@ -110,7 +110,7 @@ def sample_pose(head_basis, mapper_file, decoder_file, *, label, seed, bindings,
     validate_clock(rate, length)
     if label not in EXPRESSION_LABELS or type(seed) is not int or not 0 <= seed < 2**64:
         raise ValueError("Select a supported GNM semantic pose and an unsigned 64-bit seed.")
-    _, mapper, names = load_basis_and_mapper(head_basis, mapper_file)
+    _, mapper, names = load_basis_and_mapper(head_basis, mapper_file, openxr_names)
     bind_names(names, bindings)
     sampler = semantic_sampler.ExpressionSampler.from_custom_file(local_file(decoder_file, ".npz"))
     labels = tuple(name.upper() for name in sampler.expression_names)
@@ -125,7 +125,7 @@ def sample_pose(head_basis, mapper_file, decoder_file, *, label, seed, bindings,
         raise ValueError("GNM mapper returned an unexpected output layout.")
     track = authored_pose_track(names, bindings, tuple(float(weight) for weight in weights[0]), cue,
                                 rate=rate, length=length)
-    return track, {"sourceRevision": SOURCE_REVISION, "label": label, "seed": str(seed),
+    return track, {"sourceRevision": SOURCE_REVISION, "label": label, "seed": str(seed), "openxrNames": names,
                    "basis": "full-head-v4.0", "dimensions": EXPRESSION_DIMENSION,
                    "coefficients": coefficients[0].tolist(), "eyesObserved": False}
 
@@ -193,7 +193,7 @@ def fit_shot(images, boxes, selected, head, landmark_model, gmr_model):
     return expression[0, :, 0], rotations[0, :, 0], (valid & (precision > 0))[0, :, 0].sum(axis=-1)
 
 
-def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_checkpoint, *,
+def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_checkpoint, *, openxr_names,
                 bindings, rate, length, timebase, origin, offset, mirrored, accelerator,
                 glr_preset, minimum_landmarks, capture_eyes, checkpoint_workspace, maximum_gap_ms=80):
     """Fit staged RGB frames and selected ROIs. Decoder, scope and model digests are host inputs."""
@@ -231,7 +231,7 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
     glr = verified_checkpoint(glr_checkpoint, GLR_METADATA, GLR_PRESETS[glr_preset], workspace / "glr")
     gmr_path = verified_checkpoint(gmr_checkpoint, GMR_METADATA, GMR_CHECKPOINT, workspace / "gmr")
     device = fitter_device(jax, accelerator)
-    head, mapper, names = load_basis_and_mapper(head_basis, mapper_file)
+    head, mapper, names = load_basis_and_mapper(head_basis, mapper_file, openxr_names)
     bind_names(names, bindings)
     gnm_loader.register_fitter_vertex_groups(head)
     landmark_model = landmarks.LandmarkModel.from_custom_dir(glr, accelerator=accelerator)
@@ -275,7 +275,7 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
 
     track, masks = capture_track(observations, names, bindings, rate=rate, length=length, timebase=timebase,
                                  origin=origin, offset=offset, gap_ms=maximum_gap_ms)
-    return track, {"sourceRevision": SOURCE_REVISION, "preset": glr_preset, "accelerator": accelerator,
+    return track, {"sourceRevision": SOURCE_REVISION, "preset": glr_preset, "accelerator": accelerator, "openxrNames": names,
                    "fitterPlatform": device.platform, "glrModelRevision": GLR_REVISION,
                    "glrCheckpointSha256": GLR_PRESETS[glr_preset][1], "gmrModelRevision": GMR_REVISION,
                    "gmrCheckpointSha256": GMR_CHECKPOINT[1],

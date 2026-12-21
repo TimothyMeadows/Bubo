@@ -41,8 +41,9 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
         };
         var packet = new Dictionary<string, object>
         {
-            ["schemaVersion"] = "bubo-gnm-worker-request/v1", ["operation"] = input.Operation,
-            ["models"] = models, ["clock"] = input.Source.Clock, ["bindings"] = input.Source.Bindings
+            ["schemaVersion"] = "bubo-gnm-worker-request/v2", ["operation"] = input.Operation,
+            ["models"] = models, ["clock"] = input.Source.Clock, ["bindings"] = input.Source.Bindings,
+            ["producer"] = input.Producer
         };
         if (capture is null)
         {
@@ -67,10 +68,12 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
         }
         var track = input.Attempt + "/worker-track.json";
         var evidence = input.Attempt + "/worker-evidence.json";
+        var requestIdentity = new FileIdentity(request, workspace.HashProjectFile(request));
         var executable = workspace.Resolve(install.Python.Path);
         var args = new[] { "-I", "-B", "-S", bundle["bootstrap.py"].Path, install.PythonVersion, Path.GetDirectoryName(executable)!,
             workspace.Resolve(install.SitePackages),
-            bundle["worker.py"].Path, workspace.Resolve(request), workspace.ResolveWrite(track), workspace.ResolveWrite(evidence) };
+            bundle["worker.py"].Path, workspace.Resolve(request), workspace.ResolveWrite(track), workspace.ResolveWrite(evidence),
+            requestIdentity.Sha256 };
         var environment = new Dictionary<string, string>
         {
             ["PATH"] = Path.GetDirectoryName(executable) + Path.PathSeparator + Environment.SystemDirectory,
@@ -85,7 +88,7 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
             ["HTTP_PROXY"] = "", ["HTTPS_PROXY"] = "", ["ALL_PROXY"] = ""
         };
         var inputs = installation.Concat(input.References).Select(file => new GpuInputIdentity(file.Path, file.Sha256))
-            .Concat(bundle.Values).Append(new GpuInputIdentity(request, workspace.HashProjectFile(request))).ToArray();
+            .Concat(bundle.Values).Append(new GpuInputIdentity(request, requestIdentity.Sha256)).ToArray();
         var spec = new GpuProcessSpec(executable, args, attempt, workspace.ResolveWrite(input.Attempt + "/worker.log"),
             host.TimeoutSeconds, host.MaxLogBytes, host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));
         await runner.RunGpu(spec, cancellation, async token =>
@@ -98,7 +101,7 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
         foreach (var (name, expected) in bundle)
             if (resources.Hash(Bundle + name) != expected.Sha256)
                 throw new InvalidOperationException("The audited GNM worker bundle changed during execution.");
-        return new GnmWorkerResult(Output(track, 64 * 1024 * 1024), Output(evidence, 2 * 1024 * 1024));
+        return new GnmWorkerResult(Output(track, 64 * 1024 * 1024), Output(evidence, 2 * 1024 * 1024), requestIdentity);
     }
 
     internal FileIdentity[] VerifyInstallation(GnmInstallation install, string operation, CancellationToken cancellation)

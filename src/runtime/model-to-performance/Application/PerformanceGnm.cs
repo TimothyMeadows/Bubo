@@ -97,7 +97,12 @@ public sealed partial class PerformanceService
         var attempt = context.StateRoot + "/gnm/attempts/" + id;
         var original = capture?.Original ?? selection.Source;
         var claims = context.MediaStateRoot + "/" + GnmRootPrefix + backend + "/" + original.Sha256;
-        var input = new GnmNativeInput(attempt, request.Operation, selection, installation, source, inputs.ToArray());
+        var producer = ReadGnmProducer(attempt, selection, installation, source);
+        var expectedProducer = JsonNode.Parse(PerformanceJson.Encode(producer));
+        var expectedNames = JsonNode.Parse(PerformanceJson.Encode(producer.OpenxrNames));
+        var expectedBindings = JsonNode.Parse(PerformanceJson.Encode(source.Bindings));
+        var input = new GnmNativeInput(attempt, request.Operation, selection, installation,
+            source with { Bindings = [.. source.Bindings] }, inputs.ToArray(), producer);
         var result = await gnm.Generate(input, token =>
         {
             Fresh(token);
@@ -120,16 +125,28 @@ public sealed partial class PerformanceService
             return Task.CompletedTask;
         }, authority.Token);
         Fresh();
-        if (result.Track.Path != attempt + "/worker-track.json" || result.Evidence.Path != attempt + "/worker-evidence.json")
+        if (result.Track.Path != attempt + "/worker-track.json" || result.Evidence.Path != attempt + "/worker-evidence.json"
+            || result.WorkerRequest.Path != attempt + "/worker-request.json")
             throw new InvalidOperationException("GNM worker output escaped its allocated private attempt.");
-        var track = PerformanceJson.Load<Track>(workspace, result.Track).Value;
-        ValidateGnmTrack(track, source, poses);
         var observations = PerformanceJson.Load<JsonObject>(workspace, result.Evidence, 2_097_152).Value;
+        var workerRequest = PerformanceJson.Load<JsonObject>(workspace, result.WorkerRequest, 2_097_152).Value;
+        if (workerRequest["schemaVersion"]?.GetValue<string>() != "bubo-gnm-worker-request/v2"
+            || workerRequest["operation"]?.GetValue<string>() != request.Operation
+            || !JsonNode.DeepEquals(workerRequest["producer"], expectedProducer)
+            || !JsonNode.DeepEquals(workerRequest["bindings"], expectedBindings)
+            || !JsonNode.DeepEquals(workerRequest["clock"], JsonNode.Parse(PerformanceJson.Encode(source.Clock)))
+            || !JsonNode.DeepEquals(observations["producer"], expectedProducer)
+            || observations["workerRequestSha256"]?.GetValue<string>() != result.WorkerRequest.Sha256
+            || observations["workerTrackSha256"]?.GetValue<string>() != result.Track.Sha256
+            || !JsonNode.DeepEquals(observations["openxrNames"], expectedNames))
+            throw new InvalidOperationException("GNM output is missing its exact authorized OpenXR producer, request or track identity.");
         if (observations["sourceRevision"]?.GetValue<string>() != GnmSourceRevision
             || poses && (observations["label"]?.GetValue<string>() != source.Pose!.Label || observations["seed"]?.GetValue<string>() != source.Pose!.Seed)
             || !poses && (observations["preset"]?.GetValue<string>() != capture!.Preset
                 || observations["accelerator"]?.GetValue<string>() != capture.Accelerator || observations["capturesAudio"]?.GetValue<bool>() != false))
             throw new InvalidOperationException("GNM observation evidence differs from the selected local source or model.");
+        var track = PerformanceJson.Load<Track>(workspace, result.Track).Value;
+        ValidateGnmTrack(track, source, poses);
         Fresh();
         var canonical = PerformanceJson.Write(workspace, attempt + "/track.json", track);
         CurrentAuthority();
@@ -138,12 +155,58 @@ public sealed partial class PerformanceService
             schemaVersion = "bubo-performance-gnm/v1", backend, operation = request.Operation, original, selection.Source,
             selection.Installation, selection.Authorization, selection.Terms, installation.ModelId, installation.SourceRevision,
             runtimeBuildSha256 = buildSha256, source.Clock, track = canonical, observations = result.Evidence,
+            producer = expectedProducer, workerRequest = result.WorkerRequest, workerTrack = result.Track,
             qualification = "needs-native-and-runtime-qualification"
         });
         CurrentAuthority();
         var receipt = new FileIdentity(attempt + "/receipt.json", provisional.Sha256);
         File.Move(workspace.Resolve(provisional.Path), workspace.ResolveWrite(receipt.Path));
         return new { operation = request.Operation, stage = "inferred-track", track = canonical, evidence = receipt, qualified = false };
+    }
+
+    GnmProducer ReadGnmProducer(string attempt, GnmRequest selection, GnmInstallation install, GnmSource source)
+    {
+        var models = install.Models;
+        if (models?.HeadBasis is null || models.Mapper is null || install.Files is null || install.Files.Length is < 1 or > 32_768)
+            throw new InvalidOperationException("GNM OpenXR requires the exact authorized model inventory.");
+        var files = new Dictionary<string, FileIdentity>(StringComparer.Ordinal);
+        void Add(string role, string path, FileIdentity? required = null)
+        {
+            var matches = install.Files.Where(file => file?.Path == path).Take(2).ToArray();
+            if (matches.Length != 1 || required is not null && required != matches[0])
+                throw new InvalidOperationException("GNM OpenXR producer differs from its exact authorized installation inventory.");
+            PerformanceJson.ValidateIdentity(matches[0]);
+            files.Add(role, matches[0]);
+        }
+        Add("headBasis", models.HeadBasis.Path, models.HeadBasis);
+        Add("mapper", models.Mapper.Path, models.Mapper);
+        Add("mapperMetadata", models.Mapper.Path[..(models.Mapper.Path.LastIndexOf('/') + 1)] + "metadata.json");
+        if (source.Capture is { } capture)
+        {
+            Add("glrMetadata", models.Glr + "/metadata.json");
+            Add("glrWeights", models.Glr + "/model.tflite");
+            Add("gmrMetadata", models.Gmr + "/metadata.json");
+            Add("gmrWeights", models.Gmr + "/model.tflite");
+            files.Add("rgb", capture.Rgb);
+            files.Add("timeline", capture.Timeline);
+        }
+        else
+        {
+            if (models.Decoder is null) throw new InvalidOperationException("GNM poses require the exact authorized decoder.");
+            Add("decoder", models.Decoder.Path, models.Decoder);
+        }
+        var metadata = PerformanceJson.Load<JsonObject>(workspace, files["mapperMetadata"], 1_048_576).Value;
+        if (metadata["gnm_shape_version"]?.GetValue<string>() != "V4_0"
+            || metadata["gnm_shape_variant"]?.GetValue<string>() != "HEAD"
+            || metadata["input_dimension"]?.GetValue<int>() != 383 || metadata["output_dimension"]?.GetValue<int>() != GnmChannels
+            || metadata["input_expression_names"] is not JsonArray { Count: 383 }
+            || metadata["output_expression_names"] is not JsonArray { Count: GnmChannels } outputs)
+            throw new InvalidOperationException("GNM OpenXR producer must declare the full Head v4.0 layout.");
+        var names = outputs.Select(node => node?.GetValue<string>() ?? "").ToArray();
+        if (names.Any(name => !GnmProviderName(name)) || names.Distinct(StringComparer.Ordinal).Count() != GnmChannels
+            || source.Bindings.Any(binding => !names.Contains(binding.ProviderName, StringComparer.Ordinal)))
+            throw new InvalidOperationException("GNM source bindings must name exact controls from the authorized OpenXR mapper.");
+        return new GnmProducer("bubo-gnm-producer/v1", attempt, install.SourceRevision, install.ModelId, selection, files, names);
     }
 
     void GnmInputFile(FileIdentity reference, long maximum, params string[] extensions)

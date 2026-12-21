@@ -27,9 +27,12 @@ public sealed record GnmSource(string SchemaVersion, Clock Clock, GnmBinding[] B
     GnmPose? Pose = null, GnmCapture? Capture = null);
 
 public sealed record GnmNativeInput(string Attempt, string Operation, GnmRequest Request,
-    GnmInstallation Installation, GnmSource Source, FileIdentity[] References);
+    GnmInstallation Installation, GnmSource Source, FileIdentity[] References, GnmProducer Producer);
 
-public sealed record GnmWorkerResult(FileIdentity Track, FileIdentity Evidence);
+public sealed record GnmProducer(string SchemaVersion, string Attempt, string SourceRevision, string ModelId,
+    GnmRequest Selection, IReadOnlyDictionary<string, FileIdentity> Files, string[] OpenxrNames);
+
+public sealed record GnmWorkerResult(FileIdentity Track, FileIdentity Evidence, FileIdentity WorkerRequest);
 
 public interface IPerformanceGnm
 {
