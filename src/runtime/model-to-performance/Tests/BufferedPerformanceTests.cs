@@ -195,7 +195,7 @@ internal static class BufferedPerformanceTests
         var pipeInputs = Prepare(request with { Ticket = pipeTicket, Admission = pipeApproval });
         PipeChecks(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, samples, clock, check).GetAwaiter().GetResult();
         ReplyWriteFailure(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, clock, check).GetAwaiter().GetResult();
-        CloseAndNullFields(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, clock, check).GetAwaiter().GetResult();
+        CloseAndMalformedCommands(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, clock, check).GetAwaiter().GetResult();
 
         var terminalApproval = Save("inputs/terminal-admission.json", Admit(wav, face) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2) });
         foreach (var terminal in new[] {"malformed", "interrupted", "disconnected", "timeout", "profile"})
@@ -386,6 +386,8 @@ internal static class BufferedPerformanceTests
             "pipe enqueue acknowledges the exact absolute position as a decimal tick");
         var bad = await Send(new { schemaVersion = schema, operation = "flush", ticket });
         check(bad.GetProperty("status").GetString() == "rejected", "pipe reports a recoverable incomplete flush without losing the pending audio");
+        var excessive = await Send(new { schemaVersion = schema, operation = "read-audio", ticket, frames = 5 });
+        check(excessive.GetProperty("status").GetString() == "rejected", "a valid wire command can retry with the negotiated smaller audio block");
         var audio = await Send(new { schemaVersion = schema, operation = "read-audio", ticket, frames = 4 });
         check(audio.GetProperty("data").GetProperty("samples").EnumerateArray().Select(value => value.GetSingle()).SequenceEqual(source[..4]),
             "pipe transports the exact admitted audio samples");
@@ -434,7 +436,7 @@ internal static class BufferedPerformanceTests
             "an interrupted second PCM reply retains the first delivered samples and excludes the unsent frames");
     }
 
-    static async Task CloseAndNullFields(Workspace workspace, FileIdentity request, BufferedPerformanceTicket ticket,
+    static async Task CloseAndMalformedCommands(Workspace workspace, FileIdentity request, BufferedPerformanceTicket ticket,
         TestTime time, Action<bool, string> check)
     {
         const string schema = "bubo-buffered-live-command/v1";
@@ -444,25 +446,35 @@ internal static class BufferedPerformanceTests
         async Task Send(Stream pipe, object command) =>
             await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(command, json) + "\n"), cancellation);
 
-        foreach (var operation in new[] {"open", "cancel"})
+        (string Name, bool Opening, object Request, string Reason)[] invalidCommands = [
+            ("null open field", true, new {schemaVersion = schema, operation = "open", request, frames = (object?)null}, "no explicitly null fields"),
+            ("null cancel field", false, new {schemaVersion = schema, operation = "cancel", ticket, sequence = (object?)null}, "no explicitly null fields"),
+            ("missing ticket", false, new {schemaVersion = schema, operation = "close"}, "command identity"),
+            ("wrong schema", false, new {schemaVersion = "bubo-buffered-live-command/v0", operation = "close", ticket}, "command schema"),
+            ("unknown operation", false, new {schemaVersion = schema, operation = "unknown", ticket}, "unknown operation"),
+            ("missing audio fields", false, new {schemaVersion = schema, operation = "push-audio", ticket, frames = 4}, "missing, out-of-range or inapplicable"),
+            ("inapplicable fields on a stale ticket", false, new {schemaVersion = schema, operation = "close",
+                ticket = ticket with { Generation = 1 }, frames = 4}, "missing, out-of-range or inapplicable")
+        ];
+        foreach (var invalid in invalidCommands)
         {
             var endpoint = BufferedPerformancePipe.CreateEndpoint();
             var serving = BufferedPerformancePipe.ServeOnce(workspace, endpoint, time, cancellation, request);
             await using var pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut,
                 PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             await pipe.ConnectAsync(cancellation);
-            if (operation == "open") await Send(pipe, new {schemaVersion = schema, operation, request, frames = (object?)null});
-            else
+            using var reader = new StreamReader(pipe, leaveOpen: true);
+            if (!invalid.Opening)
             {
-                using var reader = new StreamReader(pipe, leaveOpen: true);
                 await Send(pipe, new {schemaVersion = schema, operation = "open", request});
                 if (await reader.ReadLineAsync(cancellation) is null) throw new InvalidOperationException("The strict-wire fixture could not open.");
-                await Send(pipe, new {schemaVersion = schema, operation, ticket, sequence = (object?)null});
             }
+            await Send(pipe, invalid.Request);
+            var endedWithoutReply = await reader.ReadLineAsync(cancellation) is null;
             var rejected = false;
             try { _ = await serving.WaitAsync(cancellation); }
-            catch (JsonException error) { rejected = error.Message.Contains("no explicitly null fields", StringComparison.Ordinal); }
-            check(rejected, "the actual pipe rejects explicit null fields for " + operation);
+            catch (JsonException error) { rejected = error.Message.Contains(invalid.Reason, StringComparison.Ordinal); }
+            check(rejected && endedWithoutReply, "the actual pipe closes without a recoverable reply for " + invalid.Name);
         }
 
         var closingEndpoint = BufferedPerformancePipe.CreateEndpoint();

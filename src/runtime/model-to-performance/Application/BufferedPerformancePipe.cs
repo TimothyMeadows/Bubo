@@ -57,12 +57,10 @@ public static class BufferedPerformancePipe
         var input = new CommandReader();
         var packet = await input.Read(pipe, overall);
         if (packet is null) return new BufferedPipeOutcome("disconnected", null, null);
-        var open = DecodeCommand(packet);
-        if (open.SchemaVersion != RequestSchema || open.Operation != "open" || open.Request is null
-            || open.Ticket is not null || open.Sequence is not null || open.Position is not null || open.Frames is not null
-            || expectedOpen is not null && open.Request != expectedOpen)
-            throw new InvalidOperationException("The first local command must be an exact buffered open request.");
-        using var transport = BufferedPerformanceTransport.Open(workspace, open.Request, time, overall);
+        var open = DecodeCommand(packet, opening: true).Request!;
+        if (expectedOpen is not null && open != expectedOpen)
+            throw new InvalidOperationException("The first local command must select the exact protected buffered open request.");
+        using var transport = BufferedPerformanceTransport.Open(workspace, open, time, overall);
         return await RunSession(pipe, input, transport, overall, retainProgress);
     }
 
@@ -104,12 +102,38 @@ public static class BufferedPerformancePipe
         finally { retainProgress?.Invoke(Progress()); }
     }
 
-    static Command DecodeCommand(byte[] packet) => PerformanceJson.Decode<Command>(packet, fields =>
+    static Command DecodeCommand(byte[] packet, bool opening = false)
     {
-        if (fields.ValueKind != JsonValueKind.Object
-            || fields.EnumerateObject().Any(field => field.Value.ValueKind == JsonValueKind.Null))
-            throw new JsonException("Buffered pipe commands require an object with no explicitly null fields.");
-    });
+        var command = PerformanceJson.Decode<Command>(packet, fields =>
+        {
+            if (fields.ValueKind != JsonValueKind.Object
+                || fields.EnumerateObject().Any(field => field.Value.ValueKind == JsonValueKind.Null))
+                throw new JsonException("Buffered pipe commands require an object with no explicitly null fields.");
+        });
+        if (command.SchemaVersion != RequestSchema)
+            throw new JsonException("Invalid buffered pipe command schema.");
+        if (opening)
+        {
+            if (command is not { Operation: "open", Request: not null, Ticket: null, Sequence: null, Position: null, Frames: null })
+                throw new JsonException("The first buffered pipe command must contain only the exact open request.");
+            PerformanceJson.ValidateIdentity(command.Request);
+            return command;
+        }
+
+        if (command.Request is not null || command.Ticket is not { } ticket
+            || ticket.Session == Guid.Empty || ticket.Generation is < 1 or > MaximumPortableGeneration)
+            throw new JsonException("Invalid buffered session command identity.");
+        var correctFields = command.Operation switch
+        {
+            "push-audio" => command is { Sequence: >= 0, Position: { Value: >= 0 }, Frames: > 0 and <= MaximumWireFrames },
+            "read-audio" => command is { Sequence: null, Position: null, Frames: > 0 and <= MaximumWireFrames },
+            "present" => command is { Sequence: null, Position: { Value: >= 0 }, Frames: null },
+            "flush" or "cancel" or "close" => command is { Sequence: null, Position: null, Frames: null },
+            _ => false
+        };
+        if (!correctFields) throw new JsonException("Buffered pipe command has an unknown operation or missing, out-of-range or inapplicable fields.");
+        return command;
+    }
 
     internal static void ValidateEndpoint(string endpoint)
     {
@@ -126,18 +150,17 @@ public static class BufferedPerformancePipe
     static Reply Execute(BufferedPerformanceTransport transport, Command command, int maximumBlock, out int audioFrames)
     {
         audioFrames = 0;
-        if (command.SchemaVersion != RequestSchema || command.Request is not null || command.Ticket is not { } ticket
-            || ticket.Session == Guid.Empty || ticket.Generation is < 1 or > MaximumPortableGeneration)
-            throw new InvalidOperationException("Invalid buffered session command identity.");
+        var ticket = command.Ticket!;
         if (ticket != transport.Info.Ticket)
             return new Reply(ResponseSchema, command.Operation, "stale", new { ticket });
+        if (command.Frames > maximumBlock)
+            throw new InvalidOperationException("The command exceeds this session's negotiated audio block.");
         object result;
         string status = "accepted";
         switch (command.Operation)
         {
-            case "push-audio" when command is { Sequence: { } sequence, Position: { } start, Frames: { } frames }
-                && frames is > 0 && frames <= maximumBlock:
-                var ack = transport.PushAudio(ticket, sequence, start, frames);
+            case "push-audio":
+                var ack = transport.PushAudio(ticket, command.Sequence!.Value, command.Position!.Value, command.Frames!.Value);
                 result = ack;
                 status = ack.Status switch
                 {
@@ -146,29 +169,28 @@ public static class BufferedPerformancePipe
                     _ => "stale"
                 };
                 break;
-            case "read-audio" when command is { Sequence: null, Position: null, Frames: { } requested }
-                && requested is > 0 && requested <= maximumBlock:
-                var samples = new float[requested];
+            case "read-audio":
+                var samples = new float[command.Frames!.Value];
                 audioFrames = transport.ReadForPlayback(ticket, samples);
                 result = new { ticket, frames = audioFrames, samples = samples[..audioFrames] };
                 break;
-            case "present" when command is { Sequence: null, Position: { } position, Frames: null }:
+            case "present":
                 var face = new float[transport.Info.Channels.Count];
-                var presentation = transport.Present(ticket, position, face);
+                var presentation = transport.Present(ticket, command.Position!.Value, face);
                 result = new { ticket, pose = presentation.ToString(), values = face };
                 if (presentation == LivePoseResult.Stale) status = "stale";
                 break;
-            case "flush" when command is { Sequence: null, Position: null, Frames: null }:
+            case "flush":
                 var end = transport.Flush(ticket);
                 result = new { ticket, end };
                 if (end.Value == 0) status = "stale";
                 break;
-            case "cancel" or "close" when command is { Sequence: null, Position: null, Frames: null }:
+            case "cancel" or "close":
                 if (!(command.Operation == "cancel" ? transport.Cancel(ticket) : transport.Close(ticket))) status = "stale";
                 result = new { ticket };
                 break;
             default:
-                throw new InvalidOperationException("Unknown operation or inapplicable command fields.");
+                throw new NotSupportedException("A validated buffered operation has no handler.");
         }
         return new Reply(ResponseSchema, command.Operation, status, result);
     }
