@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("native_curves", BASE / "engines/export-native-curves.py")
 native_curves = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native_curves)
-from performance_glb import write_glb
+from performance_glb import body_signature, read_glb, write_glb
 
 
 def fixture_directory():
@@ -131,6 +132,117 @@ class NativeCurves(unittest.TestCase):
                 stream.write(b"extra")
             with self.assertRaisesRegex(ValueError, "digest"):
                 native_curves.decode(directory, digest)
+
+
+class CinematicAssembly(unittest.TestCase):
+    def setUp(self):
+        self.temporary = fixture_directory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.source = self.root / "package"
+        self.source.mkdir()
+        self.output = self.root / "take"
+        self.markers = self.root / "markers.json"
+
+    def make_package(self, body_end, overlap=False, stale_signature=False):
+        build(self.source, clock_rate=24_000, clock_length=24_000)
+        glb = self.source / "performance.glb"
+        document, binary = read_glb(glb)
+        document["nodes"].append({"name": "HandWithProp"})
+        document["scenes"][0]["nodes"].append(2)
+        data = bytes(binary) + struct.pack("<12f", 0, body_end / 2, body_end, 0, 0, 0, 0, .4, 0, 0, 0, 0)
+        document["bufferViews"].extend([{"buffer": 0, "byteOffset": len(binary), "byteLength": 12},
+                                        {"buffer": 0, "byteOffset": len(binary) + 12, "byteLength": 36}])
+        document["accessors"].extend([{"bufferView": 3, "componentType": 5126, "count": 3, "type": "SCALAR"},
+                                      {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC3"}])
+        sampler = {"input": 3, "output": 4}
+        target = {"node": 2, "path": "translation"}
+        if overlap:
+            sampler, target = {"input": 0, "output": 2}, {"node": 1, "path": "rotation"}
+        document["animations"].append({"name": "Body", "samplers": [sampler],
+                                       "channels": [{"sampler": 0, "target": target}], "extras": {"preserved": True}})
+        glb.unlink()
+        write_glb(glb, document, data)
+        signature = body_signature(document, data, "Body")
+        binding = self.source / "bindings.json"
+        bindings = json.loads(binding.read_bytes())
+        bindings["scene"]["nodes"].append("HandWithProp")
+        bindings.update(bodyClip="Body", bodyClipSha256="0" * 64 if stale_signature else signature)
+        put(binding, bindings)
+        self.package_digest = seal(self.source)
+        put(self.markers, {"schemaVersion": "bubo-performance-cinematic-markers/v1", "bodyClip": "Body",
+                           "bodyClipSha256": signature, "rate": 24_000,
+                           "markers": [{"id": "hold-prop", "name": "Hold Prop", "tick": "12000"}]})
+
+    def invoke(self, policy, *flags):
+        return subprocess.run([sys.executable, str(BASE / "engines/export-native-curves.py"),
+                               "--package", str(self.source), "--package-sha256", self.package_digest,
+                               "--cinematic-policy", policy, "--body-markers", str(self.markers),
+                               "--body-markers-sha256", sha256(self.markers.read_bytes()).hexdigest(),
+                               "--output", str(self.output), *flags], capture_output=True, text=True, timeout=20)
+
+    def test_copy_retains_both_actions_and_declared_markers(self):
+        self.make_package(2)
+        package = self.source / "package.json"
+        audio = {"assetId": "approved-forge-line", "playableStart": "600", "playableEnd": "24600"}
+        put(package, {**json.loads(package.read_bytes()), "audio": audio})
+        self.package_digest = sha256(package.read_bytes()).hexdigest()
+        original = {path.name: path.read_bytes() for path in self.source.iterdir()}
+        result = self.invoke("hold-shorter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.output / "cinematic.json").read_bytes())
+        self.assertEqual(receipt["clock"], {"rate": 24_000, "length": "48000"})
+        self.assertEqual(receipt["timing"]["faceEndTick"], "24000")
+        self.assertEqual(receipt["audio"], audio)
+        self.assertEqual(receipt["markers"], [{"id": "hold-prop", "name": "Hold Prop", "tick": "12000"}])
+        self.assertEqual(original, {path.name: path.read_bytes() for path in self.source.iterdir()})
+        source, binary = read_glb(self.source / "performance.glb")
+        derived, copied_binary = read_glb(self.output / "cinematic.glb")
+        combined = derived["animations"].pop()
+        self.assertEqual((derived, copied_binary), (source, binary))
+        self.assertEqual(combined["name"], "PerformanceCinematic")
+        self.assertEqual([track["target"]["path"] for track in combined["channels"]], ["translation", "weights", "rotation"])
+        self.assertEqual([(sampler["input"], sampler["output"]) for sampler in combined["samplers"]], [(3, 4), (0, 1), (0, 2)])
+        check = self.invoke("hold-shorter", "--verify-cinematic-sha256", result.stdout.strip())
+        self.assertEqual(check.returncode, 0, check.stderr)
+        extra = self.output / "unexpected.bin"
+        extra.write_bytes(b"unexpected")
+        self.assertIn("output inventory", self.invoke("hold-shorter", "--verify-cinematic-sha256", result.stdout.strip()).stderr)
+        extra.unlink()
+        with (self.output / "cinematic.glb").open("ab") as stream:
+            stream.write(b"changed")
+        self.assertIn("digest", self.invoke("hold-shorter", "--verify-cinematic-sha256", result.stdout.strip()).stderr)
+
+    def test_same_duration_and_explicit_unequal_policy(self):
+        self.make_package(1)
+        result = self.invoke("same-duration")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.output / "cinematic.json").read_bytes())["clock"]["length"], "24000")
+        self.assertNotEqual(self.invoke("same-duration").returncode, 0)
+
+    def test_different_duration_rejected_before_outputs(self):
+        self.make_package(2)
+        self.assertIn("aligned body and face endpoints", self.invoke("same-duration").stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_conflicting_target_rejected_even_with_valid_body_signature(self):
+        self.make_package(1, overlap=True)
+        self.assertIn("overlapping", self.invoke("same-duration").stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_changed_body_signature_rejected_even_with_valid_portable_inventory(self):
+        self.make_package(1, stale_signature=True)
+        self.assertIn("Body action bytes", self.invoke("same-duration").stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_marker_ancestry_and_position(self):
+        self.make_package(1)
+        original = json.loads(self.markers.read_bytes())
+        put(self.markers, {**original, "bodyClipSha256": "1" * 64})
+        self.assertIn("same action and master clock", self.invoke("same-duration").stderr)
+        put(self.markers, {**original, "markers": [{**original["markers"][0], "tick": "24001"}]})
+        self.assertIn("out-of-range body marker", self.invoke("same-duration").stderr)
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == "__main__":

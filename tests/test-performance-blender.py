@@ -272,6 +272,8 @@ def native_fixture(blender):
         reported_frame_rate = reported_frame_rate["numerator"] / reported_frame_rate["denominator"]
     assert abs(reported_frame_rate - 30000 / 1001) < 1e-5
 
+    cinematic_fixture(work, baked, source_id, run, write, ref, report)
+
     conflicting = copy.deepcopy(authored["channels"][-1])
     conflicting["id"] = "hand.motion"
     conflicting["target"]["name"] = "HandR"
@@ -295,6 +297,36 @@ def native_fixture(blender):
     stage("bake", body_morph, attempt="conflicting-morph", error="already owns a facial morph node",
           curves=ref(write("morph-conflict.json", fixture_curves(morph_rig))), bodyClip="ForgeIdle")
     print("PASS: actual Blender 4.5 independent directed pose round trip with two face primitives and prior body clip.", flush=True)
+
+
+def cinematic_fixture(work, baked, source_id, run, write, ref, bindings):
+    project = work / "cinematic-source"
+    project.mkdir()
+    for filename in ("performance.glb", "bindings.json"):
+        shutil.copyfile(baked / filename, project / filename)
+    package = {key: bindings[key] for key in ("clock", "rigFingerprint", "clip", "channels")}
+    package["schemaVersion"] = "hephaera-performance-package/v1"
+    for key, name in [("glb", "performance.glb"), ("bindings", "bindings.json")]:
+        artifact = project / name
+        package[key] = {"path": name, "sha256": ref(artifact)["sha256"], "bytes": artifact.stat().st_size}
+    package_ref = ref(write("cinematic-source/package.json", package))
+    editable = baked / "performance.blend"
+    editable_ref = ref(editable)
+    marker_output = work / "body-markers.json"
+    checker = ROOT / "tests/performance-cinematic-blender.py"
+    run(checker, "markers", editable, project / "bindings.json", marker_output, label="cinematic-markers")
+
+    output = work / "cinematic"
+    arguments = [sys.executable, str(RESOURCES / "engines/export-native-curves.py"), "--package", str(project),
+                 "--package-sha256", package_ref["sha256"], "--body-markers", str(marker_output),
+                 "--body-markers-sha256", ref(marker_output)["sha256"], "--output", str(output),
+                 "--cinematic-policy", "hold-shorter"]
+    receipt = subprocess.run(arguments, capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+    subprocess.run([*arguments, "--verify-cinematic-sha256", receipt], check=True, timeout=60)
+    run(checker, "verify", output / "cinematic.glb", project / "bindings.json", output / "cinematic.json",
+        label="cinematic-reimport")
+    assert ref(work / source_id["path"]) == source_id and ref(editable) == editable_ref
+    print("PASS: actual Blender 4.5 combined independent face/body trajectories and preserved the original marker.", flush=True)
 
 
 if __name__ == "__main__":
