@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hephaera.local/schemas/motion/recipe-v2",
+  "title": "Preserve-only mixed transform and exact morph animation recipe",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": 2
+    },
+    "profile": {
+      "enum": [
+        "skinned",
+        "articulated",
+        "rigid"
+      ]
+    },
+    "fps": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/fps"
+    },
+    "requiredClips": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/requiredClips"
+    },
+    "rig": {
+      "allOf": [
+        {
+          "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/rig"
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "preserve"
+            }
+          }
+        }
+      ]
+    },
+    "parts": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/parts"
+    },
+    "anchors": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/anchors"
+    },
+    "clips": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "role",
+          "loop",
+          "rootMotion",
+          "startFrame",
+          "endFrame",
+          "channels",
+          "markers"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/id"
+          },
+          "role": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/role"
+          },
+          "loop": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/loop"
+          },
+          "rootMotion": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/rootMotion"
+          },
+          "startFrame": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/startFrame"
+          },
+          "endFrame": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/endFrame"
+          },
+          "channels": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/channels/items"
+                },
+                {
+                  "$ref": "#/$defs/morphChannel"
+                }
+              ]
+            }
+          },
+          "markers": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/markers"
+          },
+          "loopTolerance": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/loopTolerance"
+          },
+          "contacts": {
+            "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/clips/items/properties/contacts"
+          }
+        }
+      }
+    },
+    "states": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/states"
+    },
+    "transitions": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/transitions"
+    },
+    "parameters": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/parameters"
+    },
+    "effects": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/effects"
+    },
+    "budgets": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/budgets"
+    },
+    "review": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/review"
+    },
+    "provenance": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/provenance"
+    },
+    "coordinateSystem": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/coordinateSystem"
+    },
+    "preparation": {
+      "$ref": "https://hephaera.local/schemas/motion/recipe-v1#/properties/preparation"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "profile",
+    "fps",
+    "requiredClips",
+    "rig",
+    "parts",
+    "anchors",
+    "clips",
+    "states",
+    "transitions",
+    "parameters",
+    "effects",
+    "budgets",
+    "review"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "morphChannel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "property",
+        "keyframes",
+        "neutral",
+        "minimum",
+        "maximum",
+        "interpolation"
+      ],
+      "properties": {
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "node",
+            "key",
+            "shapeKey"
+          ],
+          "properties": {
+            "node": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "shapeKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "property": {
+          "const": "shapeKeyWeight"
+        },
+        "interpolation": {
+          "const": "LINEAR"
+        },
+        "minimum": {
+          "type": "number",
+          "minimum": -10,
+          "maximum": 10
+        },
+        "maximum": {
+          "type": "number",
+          "minimum": -10,
+          "maximum": 10
+        },
+        "neutral": {
+          "type": "number",
+          "minimum": -10,
+          "maximum": 10
+        },
+        "keyframes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 10000,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000
+              },
+              {
+                "type": "number",
+                "minimum": -10,
+                "maximum": 10
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

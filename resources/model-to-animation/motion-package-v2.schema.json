@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hephaera.local/schemas/motion/package-v2",
+  "title": "Motion package with per-primitive morph ownership",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "profile",
+    "model",
+    "source",
+    "coordinateSystem",
+    "rig",
+    "clips",
+    "anchors",
+    "parameters",
+    "states",
+    "transitions",
+    "effects",
+    "provenance",
+    "budgets",
+    "verification"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "hephaera-motion-package/v2"
+    },
+    "profile": {
+      "enum": [
+        "skinned",
+        "articulated",
+        "rigid"
+      ]
+    },
+    "model": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/model"
+    },
+    "source": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/source"
+    },
+    "sourceInput": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/sourceInput"
+    },
+    "coordinateSystem": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/coordinateSystem"
+    },
+    "rig": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/rig"
+    },
+    "clips": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "allOf": [
+          {
+            "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/clips/items"
+          },
+          {
+            "required": [
+              "morphBindings"
+            ],
+            "properties": {
+              "morphBindings": {
+                "type": "array",
+                "maxItems": 100000,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "node",
+                    "mesh",
+                    "primitive",
+                    "targetIndex",
+                    "sourceNode",
+                    "key",
+                    "shapeKey",
+                    "name",
+                    "id",
+                    "neutral",
+                    "minimum",
+                    "maximum"
+                  ],
+                  "properties": {
+                    "node": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "mesh": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "primitive": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "targetIndex": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "sourceNode": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "key": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "shapeKey": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "neutral": {
+                      "type": "number",
+                      "minimum": -10,
+                      "maximum": 10
+                    },
+                    "minimum": {
+                      "type": "number",
+                      "minimum": -10,
+                      "maximum": 10
+                    },
+                    "maximum": {
+                      "type": "number",
+                      "minimum": -10,
+                      "maximum": 10
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "anchors": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/anchors"
+    },
+    "parameters": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/parameters"
+    },
+    "states": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/states"
+    },
+    "transitions": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/transitions"
+    },
+    "effects": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/effects"
+    },
+    "provenance": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/provenance"
+    },
+    "budgets": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/budgets"
+    },
+    "verification": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/verification"
+    },
+    "engine": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/engine"
+    },
+    "ancestry": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/ancestry"
+    },
+    "asset": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/asset"
+    },
+    "version": {
+      "$ref": "https://hephaera.local/schemas/motion/package-v1#/properties/version"
+    }
+  }
+}

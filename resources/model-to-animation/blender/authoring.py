@@ -3,6 +3,9 @@ import json
 import math
 
 from core import all_curves, armatures, digest, finite, identity, inventory, meshes, no_excluded_providers, objects, owned_curves, read_glb, relative, rig_identity, safe_id, save_blend, save_json, text, vector
+from morph import key_scalar
+from morph_motion import (PROPERTY, REST, SLOTS, add_slot, mixed, morph_channels, rest_values, set_slot,
+                          slot_owners, target_on, verify_portable)
 
 
 def node(name):
@@ -31,6 +34,12 @@ def reset_pose():
         if obj.type == "ARMATURE":
             for bone in obj.pose.bones:
                 bone.matrix_basis = Matrix.Identity(4)
+        if obj.type == "MESH" and (owner := obj.data.shape_keys) and REST in owner:
+            if owner.animation_data:
+                owner.animation_data.action = None
+                owner.animation_data.use_nla = False
+            for name, value in rest_values(owner).items():
+                owner.key_blocks[name].value = value
     bpy.context.view_layer.update()
 
 
@@ -39,6 +48,8 @@ def clear_motion():
     reset_pose()
     for obj in objects():
         obj.animation_data_clear()
+        if obj.type == "MESH" and (owner := obj.data.shape_keys) and REST in owner:
+            owner.animation_data_clear()
     for action in list(bpy.data.actions):
         bpy.data.actions.remove(action)
 
@@ -304,10 +315,15 @@ def author(recipe,only_clip=None):
         reset_pose()
         previous=find_action(only_clip)
         for obj in objects():
-            if obj.animation_data:
-                for track in list(obj.animation_data.nla_tracks):
+            owners = [obj]
+            if mixed(recipe) and obj.type == "MESH" and obj.data.shape_keys:
+                owners.append(obj.data.shape_keys)
+            for owner in owners:
+                if not owner.animation_data:
+                    continue
+                for track in list(owner.animation_data.nla_tracks):
                     if any(strip.action==previous for strip in track.strips):
-                        obj.animation_data.nla_tracks.remove(track)
+                        owner.animation_data.nla_tracks.remove(track)
         bpy.data.actions.remove(previous)
     for clip in (item for item in recipe["clips"] if only_clip is None or item["id"]==only_clip):
         reset_pose()
@@ -317,15 +333,26 @@ def author(recipe,only_clip=None):
         if not clip["channels"]:
             raise ValueError("Authoring requires real motion channels")
         for channel in clip["channels"]:
-            owner, target = target_for(channel)
             prop = channel.get("property")
+            if prop == PROPERTY and mixed(recipe):
+                obj = node(channel["target"]["node"])
+                owner, key, _ = target_on(obj, channel)
+                add_slot(owner, obj, action, "KEY")
+                for frame, weight in channel["keyframes"]:
+                    key.value = weight
+                    key_scalar(owner, key, frame, weight)
+                continue
+            owner, target = target_for(channel)
             if prop not in ("location", "rotation_quaternion", "scale"):
                 raise ValueError("Only declared transform channels may be authored")
             identity_key = (owner.name, getattr(target, "name", ""), prop)
             if identity_key in seen:
                 raise ValueError("A clip channel has multiple competing owners")
             seen.add(identity_key)
-            assign_action(owner, action)
+            if mixed(recipe):
+                add_slot(owner, owner, action, "OBJECT")
+            else:
+                assign_action(owner, action)
             owners.add(owner)
             keys = channel.get("keyframes")
             if not isinstance(keys, list) or len(keys) < 2:
@@ -369,9 +396,24 @@ def find_action(identifier):
 def activate(clip):
     reset_pose()
     action = find_action(clip["id"])
-    for name in json.loads(action["hephaera_owners"]):
-        assign_action(node(name), action)
+    if SLOTS in action:
+        for owner, handle in slot_owners(action, node):
+            set_slot(owner, action, handle)
+    else:
+        for name in json.loads(action["hephaera_owners"]):
+            assign_action(node(name), action)
     return action
+
+
+def sampled_morph(action, channel):
+    source = channel["target"]
+    slots = [item for item in json.loads(action[SLOTS]) if item["key"] is not None and
+             item.get("sourceNode", item["node"]) == source["node"]]
+    if len(slots) != 1:
+        raise ValueError("Motion clip lost its unique declared morph owner")
+    obj = node(slots[0]["node"])
+    owner, key, path = target_on(obj, channel, imported="sourceNode" in slots[0])
+    return obj, owner, key, path
 
 
 def root_transform(recipe):
@@ -406,6 +448,9 @@ def analyze_clips(recipe):
         sampled_hash=__import__('hashlib').sha256()
         sampled_hash.update(json.dumps({"role":clip["role"],"fps":recipe["fps"],"durationFrames":clip["endFrame"]-clip["startFrame"],"loop":clip["loop"],"rootMotion":clip["rootMotion"],"markers":clip["markers"]},sort_keys=True,separators=(",",":")).encode())
         owner_names=json.loads(action["hephaera_owners"])
+        shape_tracks = [(channel["target"], sampled_morph(action, channel)[2]) for channel in morph_channels(clip)] if mixed(recipe) else []
+        if mixed(recipe):
+            sampled_hash.update(b"hephaera-motion-mixed/v2")
         for frame in range(clip["startFrame"], clip["endFrame"] + 1):
             bpy.context.scene.frame_set(frame)
             bpy.context.view_layer.update()
@@ -418,7 +463,11 @@ def analyze_clips(recipe):
             for name in sorted(owner_names):
                 owner=node(name)
                 pose[name]={"node":matrix_values(owner.matrix_basis),"bones":{bone.name:matrix_values(bone.matrix_basis) for bone in sorted(owner.pose.bones,key=lambda item:item.name)} if owner.type=="ARMATURE" else {}}
-            sampled_hash.update(json.dumps({"sample":frame-clip["startFrame"],"pose":pose},sort_keys=True,separators=(",",":")).encode())
+            sample = {"sample":frame-clip["startFrame"],"pose":pose}
+            if shape_tracks:
+                sample["morphs"] = [{"target": binding, "weight": finite(key.value, "Evaluated morph weight", -10, 10)}
+                                    for binding, key in shape_tracks]
+            sampled_hash.update(json.dumps(sample,sort_keys=True,separators=(",",":")).encode())
             max_root = max(max_root, (current.translation - first.translation).length)
             angle = first.to_quaternion().rotation_difference(current.to_quaternion()).angle
             if clip["rootMotion"] == "in-place" and (max_root > 1e-4 or min(angle, 2*math.pi-angle) > 1e-4):
@@ -478,6 +527,9 @@ def analyze_clips(recipe):
                 if penetration>finite(contact.get("maxPenetration",.001),"Contact penetration limit",0,100)+1e-6:raise ValueError("Contact penetrates declared ground")
             contacts.append({"target":contact["target"],"start":begin,"end":end,"maxTravel":drift,"penetration":penetration,"referenceVelocity":list(velocity)})
         bindings = [{"node": owner, "paths": sorted({curve.data_path for curve in curves})} for owner in json.loads(action["hephaera_owners"])]
+        if mixed(recipe):
+            bindings = [{"node": owner, "paths": sorted({curve.data_path for name, curve in owned_curves(action) if name == owner})}
+                        for owner in sorted({item["node"] for item in json.loads(action[SLOTS])})]
         results.append({"id": clip["id"], "role": clip["role"], "action": action.name, "startFrame": clip["startFrame"], "endFrame": clip["endFrame"], "fps": recipe["fps"], "duration": (clip["endFrame"] - clip["startFrame"]) / recipe["fps"], "loop": clip["loop"], "rootMotion": clip["rootMotion"], "sourceRootDisplacement": list(displacement), "rootDisplacement": [displacement.x,displacement.z,-displacement.y], "maxRootTranslation": max_root, "loopSeam": seam, "bindings": bindings, "markers": clip["markers"], "samples": clip["endFrame"] - clip["startFrame"] + 1,"jointMaxAngles":joint_angles,"contacts":contacts,"motionSha256":sampled_hash.hexdigest()})
     reset_pose()
     return results
@@ -573,6 +625,7 @@ def bake(recipe):
     for clip in recipe["clips"]:
         action = activate(clip)
         owners = [node(name) for name in json.loads(action["hephaera_owners"])]
+        shapes = [sampled_morph(action, channel) for channel in morph_channels(clip)] if mixed(recipe) else []
         samples = []
         for frame in range(clip["startFrame"], clip["endFrame"] + 1):
             bpy.context.scene.frame_set(frame)
@@ -584,17 +637,22 @@ def bake(recipe):
                     for bone in owner.pose.bones:
                         value["bones"][bone.name] = bone.matrix_basis.copy()
                 current.append(value)
-            samples.append((frame, current))
-        staged.append((clip, owners, samples))
+            samples.append((frame, current, [key.value for _, _, key, _ in shapes]))
+        staged.append((clip, owners, shapes, samples))
     clear_motion()
-    for clip, owners, samples in staged:
+    for clip, owners, shapes, samples in staged:
         action = new_action(clip["id"])
         for owner in owners:
-            assign_action(owner, action)
+            if mixed(recipe):
+                add_slot(owner, owner, action, "OBJECT")
+            else:
+                assign_action(owner, action)
             owner.rotation_mode = "QUATERNION"
+        for obj, owner, _, _ in shapes:
+            add_slot(owner, obj, action, "KEY")
         previous_objects = {}
         previous_bones = {}
-        for frame, values in samples:
+        for frame, values, weights in samples:
             for value in values:
                 owner = node(value["node"])
                 owner.matrix_basis = value["matrix"]
@@ -618,6 +676,9 @@ def bake(recipe):
                     previous_bones[(owner.name, name)] = rotation.copy()
                     for prop in ("location", "rotation_quaternion", "scale"):
                         bone.keyframe_insert(prop, frame=frame)
+            for (_, owner, key, _), weight in zip(shapes, weights, strict=True):
+                key.value = weight
+                key_scalar(owner, key, frame, weight)
         finalize_action(action, owners)
     for obj in objects():
         for constraint in list(obj.constraints):
@@ -629,6 +690,27 @@ def bake(recipe):
     return analyze_clips(recipe)
 
 
+def rebase_portable_actions(recipe):
+    for clip in recipe["clips"]:
+        start = clip["startFrame"]
+        if start == 0:
+            continue
+        duration = clip["endFrame"] - start
+        action = find_action(clip["id"])
+        for curve in all_curves(action):
+            for point in curve.keyframe_points:
+                point.co.x -= start
+                point.handle_left.x -= start
+                point.handle_right.x -= start
+            curve.update()
+        for owner, _ in slot_owners(action, node):
+            strip = next(strip for track in owner.animation_data.nla_tracks for strip in track.strips if strip.action == action)
+            strip.action_frame_start = 0
+            strip.action_frame_end = duration
+            strip.frame_start = 0
+            strip.frame_end = duration
+
+
 def export_package(job, root, source, output, recipe):
     import bpy
     clips = analyze_clips(recipe)
@@ -638,35 +720,47 @@ def export_package(job, root, source, output, recipe):
         from mechanical import capture_export_frames
         mechanical_frames = capture_export_frames(job["mechanicalHandoff"])
     for obj in objects():
-        if obj.animation_data:
-            obj.animation_data.action = None
-            obj.animation_data.use_nla = True
-            for track in list(obj.animation_data.nla_tracks):
-                obj.animation_data.nla_tracks.remove(track)
+        owners = [obj]
+        if mixed(recipe) and obj.type == "MESH" and obj.data.shape_keys:
+            owners.append(obj.data.shape_keys)
+        for owner in owners:
+            if owner.animation_data:
+                owner.animation_data.action = None
+                owner.animation_data.use_nla = True
+                for track in list(owner.animation_data.nla_tracks):
+                    owner.animation_data.nla_tracks.remove(track)
     for clip in recipe["clips"]:
         action = find_action(clip["id"])
-        for name in json.loads(action["hephaera_owners"]):
-            owner = node(name)
+        binding_owners = (slot_owners(action, node) if mixed(recipe) else
+                          ((node(name), next(slot.handle for slot in action.slots if slot.identifier == "OB" + name))
+                           for name in json.loads(action["hephaera_owners"])))
+        for owner, handle in binding_owners:
             owner.animation_data_create()
             track = owner.animation_data.nla_tracks.new()
             track.name = clip["id"]
             strip = track.strips.new(clip["id"], clip["startFrame"], action)
-            strip.action_slot = next(slot for slot in action.slots if slot.identifier == "OB" + owner.name)
+            strip.action_slot = next(slot for slot in action.slots if slot.handle == handle)
     bpy.context.scene["hephaera_clips"] = json.dumps(clips)
     blend = save_blend(root, output)
+    if mixed(recipe):
+        rebase_portable_actions(recipe)
     glb = output / "asset.glb"
     if glb.exists():
         raise ValueError("Immutable runtime export already exists")
     bpy.ops.object.select_all(action="SELECT")
     raw_glb = output / "asset.raw.glb" if mechanical_frames is not None else glb
+    options = {"export_attributes":True,"export_optimize_animation_size":False} if mechanical_frames is not None else {}
+    if mixed(recipe):
+        options.update(export_morph=True, export_optimize_animation_size=False, export_anim_single_armature=False)
     bpy.ops.export_scene.gltf(filepath=str(raw_glb), export_format="GLB", use_selection=True, export_animations=True,
-                             export_animation_mode="ACTIONS", export_frame_range=False, export_force_sampling=True,
+                             export_animation_mode="ACTIONS", export_frame_range=False, export_force_sampling=not mixed(recipe),
                              export_def_bones=False, export_skins=True, export_apply=False, export_yup=True,
-                             **({"export_attributes":True,"export_optimize_animation_size":False} if mechanical_frames is not None else {}))
+                             **options)
     if mechanical_frames is not None:
         from mechanical import normalize_export_frames
         normalize_export_frames(raw_glb,glb,mechanical_frames,recipe)
     document = read_glb(glb, recipe["budgets"]["maxRuntimeBytes"])
+    morph_bindings = verify_portable(glb, recipe) if mixed(recipe) else None
     animations = document.get("animations", [])
     names = [value.get("name") for value in animations]
     if len(names) != len(set(names)) or not {clip["id"] for clip in clips} <= set(names):
@@ -689,6 +783,8 @@ def export_package(job, root, source, output, recipe):
             if not requested <= pairs:
                 raise ValueError("Mechanical export lost a requested component/bone property binding")
         clip["bindings"] = [{"node": name, "property": prop} for name, prop in sorted(pairs)]
+        if morph_bindings is not None:
+            clip["morphBindings"] = morph_bindings[clip["id"]]
     if recipe["profile"] == "skinned" and not any(skin.get("joints") for skin in document.get("skins", [])):
         raise ValueError("Actual GLB export lost the required skin")
     if recipe["profile"] == "mechanical-assembly":
@@ -703,7 +799,7 @@ def export_package(job, root, source, output, recipe):
     if recipe["profile"]=="skinned":
         runtime_rig["rootBone"]=recipe["rig"]["rootBone"]
         runtime_rig["node"]=armatures()[0].name
-    package = {"schemaVersion": "hephaera-motion-package/v1", "asset": job["asset"], "version": job["version"], "profile": recipe["profile"],
+    package = {"schemaVersion": "hephaera-motion-package/v2" if mixed(recipe) else "hephaera-motion-package/v1", "asset": job["asset"], "version": job["version"], "profile": recipe["profile"],
                "model": {"path": relative(root, glb), "sha256": digest(glb)}, "source": {"path": blend, "sha256": digest(root / blend)},
                "sourceInput": {"path": relative(root, source), "sha256": digest(source)},
                "coordinateSystem": {"units": "metres", "sourceUp": "+Z", "sourceForward": "-Y", "runtimeUp": "+Y", "runtimeForward": "+Z", "exportTransform": [[1,0,0],[0,0,1],[0,-1,0]]},

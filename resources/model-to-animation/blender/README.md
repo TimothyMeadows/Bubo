@@ -65,3 +65,25 @@ Compact ordinal frame folders keep clip and transition namespaces disjoint, incl
 The native fixture helper under `tests/fixtures/model-animation/create_assets.py` creates original controlled humanoid, articulated-car and rigid-ship geometry plus fitted recipes. `tests/test-model-animation-blender.py` executes actual Blender production/retarget/revision/reimport/render paths and adverse cases. These engineering fixtures are not production art or authenticated human review.
 
 Baking preserves quaternion hemisphere continuity independently for each object and pose bone within each clip. Matrix decomposition may return antipodal quaternion representations of the same keyed pose; matching each new sample to the preceding quaternion prevents LINEAR component curves from taking an unintended subframe rotation. This changes no sampled transforms, root policy, recipe, frame count or review tolerance.
+
+## Mixed morph and transform recipes
+
+Use [motion recipe v2](../recipe-v2.schema.json) with a preserved rigid, articulated or skinned rig. The recipe selects an existing mesh object, its Blender `Key` datablock, a relative shape target and its calibrated weight range. A channel can appear in a face-only clip or alongside object and bone transforms.
+
+```json
+{
+  "target": {"node": "Face", "key": "FaceKeys", "shapeKey": "WinkLeft"},
+  "property": "shapeKeyWeight",
+  "neutral": 0.125,
+  "minimum": 0,
+  "maximum": 1,
+  "interpolation": "LINEAR",
+  "keyframes": [[0, 0.125], [6, 0.8], [12, 0.125]]
+}
+```
+
+Use exact Blender datablock names from the prepared source. A GLB import can assign a Blender `Key` name. Revisions preserve other clips. The author and baker keep Key and Object action slots distinct, and the exporter preserves the editable authored frame range while starting each portable clip at zero. [Motion package v2](../motion-package-v2.schema.json) binds the exact GLB mesh, primitives and shape index. The weight check covers every delivered key and excludes animation of unowned targets. A fresh Blender import measures keyed weights and intermediate samples on the resolved mesh and uses those weights in complete playback and transition previews.
+
+The v2 profile uses relative keys that refer to the mesh basis, linear scalar curves and integer authored frames. It requires an unshared `Key` datablock, a self-contained GLB within the 128 MiB shared reader budget and authored channels. FK retarget and mechanical assembly remain on their existing profiles. The legacy action composer accepts transform-only v1 packages. Version 1 transform fingerprints retain their existing format.
+
+Run `python tests/test-motion-morph.py` for CPU contract checks. Pass `--blender ABSOLUTE_BLENDER_4_5` for native authoring, revision, bake, GLB and fresh import. Add `--cli PATH_TO_BUBO_DLL` to repeat production through the protected CLI with fixture-only rig approval.
