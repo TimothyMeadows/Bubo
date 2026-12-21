@@ -28,6 +28,19 @@ public sealed class PerformanceLiveSession
     public PerformanceLiveSession(Guid session, long generation, LivePerformanceLimits limits,
         ReadOnlySpan<float> neutral, TimeProvider? clock = null)
     {
+        ValidateProfile(session, generation, limits, neutral);
+        Session = session;
+        Generation = generation;
+        this.limits = limits;
+        this.clock = clock ?? TimeProvider.System;
+        openedAt = this.clock.GetTimestamp();
+        this.neutral = neutral.ToArray();
+        audio = new float[checked(limits.Capacity * limits.AudioChannels)];
+        future = new Queue<Face>(limits.FacialCapacity);
+    }
+
+    public static void ValidateProfile(Guid session, long generation, LivePerformanceLimits limits, ReadOnlySpan<float> neutral)
+    {
         ArgumentNullException.ThrowIfNull(limits);
         if (session == Guid.Empty || generation < 1 || limits.Rate is < 8_000 or > 192_000
             || limits.AudioChannels is < 1 or > 2 || limits.Capacity < 2 || limits.Capacity > limits.Rate * 30
@@ -48,14 +61,6 @@ public sealed class PerformanceLiveSession
         if (limits.Capacity < Math.Min(latestStartupBlockEnd, limits.MaximumFrames))
             throw new ArgumentException("The audio buffer cannot admit the entire block that reaches the selected startup look-ahead.");
         CheckNormalized(neutral);
-        Session = session;
-        Generation = generation;
-        this.limits = limits;
-        this.clock = clock ?? TimeProvider.System;
-        openedAt = this.clock.GetTimestamp();
-        this.neutral = neutral.ToArray();
-        audio = new float[checked(limits.Capacity * limits.AudioChannels)];
-        future = new Queue<Face>(limits.FacialCapacity);
     }
 
     public Guid Session { get; }

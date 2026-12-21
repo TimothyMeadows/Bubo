@@ -1,0 +1,159 @@
+using System.Buffers;
+using System.IO.Pipes;
+using System.Text.Json;
+using Bubo.Performance.Domain;
+using Hephaera.AssetProduction;
+
+namespace Bubo.Performance.Application;
+
+/// <summary>One opt-in prepared line over a current-user-only, local, bounded named pipe.</summary>
+public static class BufferedPerformancePipe
+{
+    const string Prefix = "bubo-buffered-performance-";
+    const string RequestSchema = "bubo-buffered-live-command/v1";
+    const string ResponseSchema = "bubo-buffered-live-response/v1";
+    const int MaximumCommandBytes = 8192;
+    const int MaximumReplyBytes = 98_304;
+    const int MaximumWireFrames = 4096;
+    const long MaximumPortableGeneration = 9_007_199_254_740_991;
+    static readonly byte[] Newline = [(byte)'\n'];
+
+    sealed record Command(string SchemaVersion, string Operation, FileIdentity? Request = null,
+        BufferedPerformanceTicket? Ticket = null, long? Sequence = null, Tick? Position = null, int? Frames = null);
+
+    sealed record Reply(string SchemaVersion, string Operation, string Status, object? Data = null, string? Error = null);
+
+    public static string CreateEndpoint() => Prefix + Guid.NewGuid().ToString("N");
+
+    public static async Task ServeOnce(Workspace workspace, string endpoint, TimeProvider? time = null,
+        CancellationToken cancellation = default)
+    {
+        if (endpoint is null || !endpoint.StartsWith(Prefix, StringComparison.Ordinal)
+            || !Guid.TryParseExact(endpoint[Prefix.Length..], "N", out var id) || id == Guid.Empty)
+            throw new ArgumentException("Use a fresh local buffered performance endpoint.", nameof(endpoint));
+        var context = workspace.HostContext ?? throw new InvalidOperationException("The local port requires protected host admission.");
+        if (context.InspectionOnly || context.MediaOnly)
+            throw new InvalidOperationException("The local port requires full art host context.");
+        using var overall = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        overall.CancelAfter(TimeSpan.FromSeconds(Math.Min(context.TimeoutSeconds, TimeSpan.FromMinutes(15).TotalSeconds)));
+        await using var pipe = new NamedPipeServerStream(endpoint, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 4096, 4096);
+        await pipe.WaitForConnectionAsync(overall.Token);
+        var input = new CommandReader();
+        var packet = await input.Read(pipe, overall.Token);
+        if (packet is null) return;
+        var open = PerformanceJson.Decode<Command>(packet);
+        if (open.SchemaVersion != RequestSchema || open.Operation != "open" || open.Request is null
+            || open.Ticket is not null || open.Sequence is not null || open.Position is not null || open.Frames is not null)
+            throw new InvalidOperationException("The first local command must be an exact buffered open request.");
+        using var transport = BufferedPerformanceTransport.Open(workspace, open.Request, time, overall.Token);
+        if (transport.Info.Ticket.Generation > MaximumPortableGeneration)
+            throw new InvalidOperationException("The buffered pipe actor generation exceeds its portable integer range.");
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
+        session.CancelAfter(transport.Info.Lifetime);
+        var token = session.Token;
+        var maximumBlock = Math.Min(MaximumWireFrames, transport.Info.MaximumBlock);
+        await Send(pipe, new Reply(ResponseSchema, "open", "accepted", new { transport.Info, maximumWireFrames = maximumBlock }), token);
+
+        while ((packet = await input.Read(pipe, token)) is not null)
+        {
+            var command = PerformanceJson.Decode<Command>(packet);
+            Reply result;
+            try { result = Execute(transport, command, maximumBlock); }
+            catch (Exception error) when (error is InvalidOperationException or ArgumentException)
+            {
+                result = new Reply(ResponseSchema, command.Operation, "rejected", Error: "invalid-command-or-state");
+            }
+            await Send(pipe, result, token);
+            if (result.Status == "accepted" && result.Operation is ("cancel" or "close")) return;
+        }
+    }
+
+    static Reply Execute(BufferedPerformanceTransport transport, Command command, int maximumBlock)
+    {
+        if (command.SchemaVersion != RequestSchema || command.Request is not null || command.Ticket is not { } ticket
+            || ticket.Session == Guid.Empty || ticket.Generation is < 1 or > MaximumPortableGeneration)
+            throw new InvalidOperationException("Invalid buffered session command identity.");
+        if (ticket != transport.Info.Ticket)
+            return new Reply(ResponseSchema, command.Operation, "stale", new { ticket });
+        object result;
+        string status = "accepted";
+        switch (command.Operation)
+        {
+            case "push-audio" when command is { Sequence: { } sequence, Position: { } start, Frames: { } frames }
+                && frames is > 0 && frames <= maximumBlock:
+                var ack = transport.PushAudio(ticket, sequence, start, frames);
+                result = ack;
+                status = ack.Status switch
+                {
+                    LiveInputResult.Accepted => "accepted",
+                    LiveInputResult.Backpressure => "backpressure",
+                    _ => "stale"
+                };
+                break;
+            case "read-audio" when command is { Sequence: null, Position: null, Frames: { } requested }
+                && requested is > 0 && requested <= maximumBlock:
+                var samples = new float[requested];
+                var count = transport.ReadForPlayback(ticket, samples);
+                result = new { ticket, frames = count, samples = samples[..count] };
+                break;
+            case "present" when command is { Sequence: null, Position: { } position, Frames: null }:
+                var face = new float[transport.Info.Channels.Count];
+                var presentation = transport.Present(ticket, position, face);
+                result = new { ticket, pose = presentation.ToString(), values = face };
+                if (presentation == LivePoseResult.Stale) status = "stale";
+                break;
+            case "flush" when command is { Sequence: null, Position: null, Frames: null }:
+                var end = transport.Flush(ticket);
+                result = new { ticket, end };
+                if (end.Value == 0) status = "stale";
+                break;
+            case "cancel" or "close" when command is { Sequence: null, Position: null, Frames: null }:
+                if (!(command.Operation == "cancel" ? transport.Cancel(ticket) : transport.Close(ticket))) status = "stale";
+                result = new { ticket };
+                break;
+            default:
+                throw new InvalidOperationException("Unknown operation or inapplicable command fields.");
+        }
+        return new Reply(ResponseSchema, command.Operation, status, result);
+    }
+
+    static async Task Send(Stream pipe, Reply reply, CancellationToken token)
+    {
+        var bytes = PerformanceJson.Encode(reply, indented: false);
+        if (bytes.Length > MaximumReplyBytes)
+            throw new InvalidOperationException("The prepared local response exceeded its bound.");
+        await pipe.WriteAsync(bytes, token);
+        await pipe.WriteAsync(Newline, token);
+        await pipe.FlushAsync(token);
+    }
+
+    sealed class CommandReader
+    {
+        readonly byte[] buffer = new byte[4096];
+        int next, available;
+
+        internal async Task<byte[]?> Read(Stream pipe, CancellationToken token)
+        {
+            var line = new ArrayBufferWriter<byte>();
+            while (true)
+            {
+                if (next == available)
+                {
+                    next = 0;
+                    available = await pipe.ReadAsync(buffer, token);
+                    if (available == 0)
+                        return line.WrittenCount == 0 ? null : throw new JsonException("The buffered command was truncated.");
+                }
+                var newline = Array.IndexOf(buffer, (byte)'\n', next, available - next);
+                var end = newline < 0 ? available : newline;
+                var bytes = end - next;
+                if (line.WrittenCount + bytes > MaximumCommandBytes)
+                    throw new JsonException("The buffered command exceeded its byte bound.");
+                line.Write(buffer.AsSpan(next, bytes));
+                next = newline < 0 ? end : end + 1;
+                if (newline >= 0) return line.WrittenMemory.ToArray();
+            }
+        }
+    }
+}
