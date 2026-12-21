@@ -1,0 +1,53 @@
+using System.Text.RegularExpressions;
+using Bubo.Performance.Domain;
+
+namespace Bubo.Performance.Application;
+
+public sealed record PerformanceRequest(string SchemaVersion, string RequestId, string Operation,
+    FileIdentity? Recipe = null, string? Output = null, FileIdentity? Manifest = null,
+    FileIdentity? ParentManifest = null, FileIdentity? Source = null, string? Blender = null,
+    string? BodyClip = null, FileIdentity? Authorization = null, FileIdentity? RigReview = null,
+    AudioInterval? Audio = null, SpeechRequest? Speech = null, FileIdentity? BakeReceipt = null);
+
+public sealed record AudioInterval(string AssetId, Tick PlayableStart, Tick PlayableEnd);
+
+internal sealed record Manifest(string SchemaVersion, string Task, string Directory, string Mode,
+    string HostPolicySha256, string RuntimeBuildSha256, FileIdentity Recipe, FileIdentity? ParentManifest = null);
+
+internal sealed record CompositionReceipt(string SchemaVersion, FileIdentity Manifest, FileIdentity Curves,
+    string RigFingerprint, int Channels);
+
+public sealed record PerformanceExecution<T>(string RequestId, string RequestSha256, T Data);
+
+internal static partial class PerformanceRequests
+{
+    internal static readonly string[] Operations = ["doctor", "setup", "init", "inspect", "status",
+        "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech"];
+
+    [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}\\z", RegexOptions.CultureInvariant)]
+    internal static partial Regex Id();
+
+    internal static void Validate(PerformanceRequest request, string operation)
+    {
+        if (request.SchemaVersion != "bubo-performance-request/v1" || request.Operation != operation
+            || request.RequestId is null || !Id().IsMatch(request.RequestId) || !Operations.Contains(operation))
+            throw new InvalidOperationException("Performance request schema, operation or request identity differs.");
+        var init = operation == "init";
+        var stage = !init && operation is not ("doctor" or "setup" or "speech");
+        var native = operation is "prepare-rig" or "bake";
+        var bake = operation == "bake";
+        if (stage != (request.Manifest is not null) || init != (request.Recipe is not null)
+            || init != (request.Output is not null) || !init && request.ParentManifest is not null
+            || native != (request.Source is not null) || native != (request.Blender is not null)
+            || native != (request.Authorization is not null) || bake != (request.RigReview is not null)
+            || !bake && (request.BodyClip is not null || request.Audio is not null)
+            || request.BakeReceipt is not null && operation is not ("bake" or "export" or "verify-package" or "validate" or "status")
+            || request.BakeReceipt is null && operation is ("export" or "verify-package")
+            || (operation == "speech") != (request.Speech is not null))
+            throw new InvalidOperationException("Performance request has missing or operation-inapplicable fields.");
+        if (request.Blender is { } blender && !Path.IsPathFullyQualified(blender))
+            throw new InvalidOperationException("Performance Blender selection must be an exact absolute executable.");
+        if (request.BodyClip is { } clip && (clip.Length is < 1 or > 128 || clip.Any(char.IsControl) || clip == "PerformanceFace"))
+            throw new InvalidOperationException("Invalid exact body clip name.");
+    }
+}

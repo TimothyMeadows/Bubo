@@ -228,12 +228,15 @@ public sealed class HostExecutionContext
             VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference");
     }
 
-    public void RequireReference(string path, string? kind = null)
+    public void RequireReference(string path, string? kind = null) => _ = HashReference(path, kind);
+
+    /// <summary>Verify an exact registered reference and return the admitted byte identity.</summary>
+    public string HashReference(string path, string? kind = null)
     {
         var relative = ProjectRelative(Root, path);
         if (!references.TryGetValue(relative, out var reference) || (kind is not null && reference.Kind != kind))
             throw Invalid("A matching registered host reference is required");
-        VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference");
+        return VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference");
     }
 
     public void EnsureReadAllowed(string path) => _ = ResolveReadPath(path);

@@ -7,7 +7,7 @@ $buboPreviousTemp=$env:TEMP; $buboPreviousTmp=$env:TMP
 $env:TEMP=$buboFixtureRoot; $env:TMP=$buboFixtureRoot
 Push-Location $buboRepositoryRoot
 try {
-    foreach ($buboTestProject in @('src/Bubo.Host.Tests/Bubo.Host.Tests.csproj','src/runtime/proof-to-model/Tests/RuntimeTests.csproj','src/runtime/model-to-animation/Tests/RuntimeTests.csproj','src/runtime/model-to-action/Tests/RuntimeTests.csproj','src/media/Tests/Media.Tests.csproj','src/runtime/floor-plan-to-model/Tests/FloorPlan.Tests.csproj','src/runtime/schematic-to-model/Tests/Schematic.Tests.csproj')) {
+    foreach ($buboTestProject in @('src/Bubo.Host.Tests/Bubo.Host.Tests.csproj','src/runtime/proof-to-model/Tests/RuntimeTests.csproj','src/runtime/model-to-animation/Tests/RuntimeTests.csproj','src/runtime/model-to-action/Tests/RuntimeTests.csproj','src/runtime/model-to-performance/Tests/Performance.Tests.csproj','src/media/Tests/Media.Tests.csproj','src/runtime/floor-plan-to-model/Tests/FloorPlan.Tests.csproj','src/runtime/schematic-to-model/Tests/Schematic.Tests.csproj')) {
         dotnet run --project $buboTestProject --configuration $Configuration --no-build
         if ($LASTEXITCODE -ne 0) { throw "Tests failed: $buboTestProject" }
     }
@@ -25,6 +25,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Resource audit failed.' }
     python -X utf8 tests/test-cli-contract.py --cli "src/Bubo.Cli/bin/$Configuration/net10.0/bubo.dll"
     if ($LASTEXITCODE -ne 0) { throw 'Public CLI contract checks failed.' }
+    python -X utf8 tests/test-performance-cli.py --cli "src/Bubo.Cli/bin/$Configuration/net10.0/bubo.dll"
+    if ($LASTEXITCODE -ne 0) { throw 'Protected facial performance contract checks failed.' }
+    python -X utf8 tests/test-performance-blender.py --cpu-only
+    if ($LASTEXITCODE -ne 0) { throw 'Facial GLB contract checks failed.' }
+    python -I -B tests/test-performance-gnm.py
+    if ($LASTEXITCODE -ne 0) { throw 'GNM facial-track fixture checks failed.' }
+    python -B -X utf8 tests/test-performance-native-curves.py
+    if ($LASTEXITCODE -ne 0) { throw 'Native-engine curve handoff checks failed.' }
+    if (Get-Command node -ErrorAction SilentlyContinue) {
+        node tests/test-performance-web-adapters.mjs
+        if ($LASTEXITCODE -ne 0) { throw 'Facial playback adapter checks failed.' }
+    }
     python -X utf8 tests/test-floor-plan-authoring.py
     if ($LASTEXITCODE -ne 0) { throw 'Floor-plan fixed authoring admission checks failed.' }
     python -X utf8 tests/test-floor-plan-export-geometry.py

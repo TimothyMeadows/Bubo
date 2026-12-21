@@ -1,0 +1,3 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><AssemblyName>Bubo.Performance.Domain</AssemblyName></PropertyGroup>
+</Project>

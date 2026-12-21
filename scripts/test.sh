@@ -5,7 +5,7 @@ cd "$root"
 configuration="${1:-Release}"
 mkdir -p .bubo/test-temp
 export TMPDIR="$root/.bubo/test-temp"
-for project in src/Bubo.Host.Tests/Bubo.Host.Tests.csproj src/runtime/proof-to-model/Tests/RuntimeTests.csproj src/runtime/model-to-animation/Tests/RuntimeTests.csproj src/runtime/model-to-action/Tests/RuntimeTests.csproj src/media/Tests/Media.Tests.csproj src/runtime/floor-plan-to-model/Tests/FloorPlan.Tests.csproj src/runtime/schematic-to-model/Tests/Schematic.Tests.csproj; do
+for project in src/Bubo.Host.Tests/Bubo.Host.Tests.csproj src/runtime/proof-to-model/Tests/RuntimeTests.csproj src/runtime/model-to-animation/Tests/RuntimeTests.csproj src/runtime/model-to-action/Tests/RuntimeTests.csproj src/runtime/model-to-performance/Tests/Performance.Tests.csproj src/media/Tests/Media.Tests.csproj src/runtime/floor-plan-to-model/Tests/FloorPlan.Tests.csproj src/runtime/schematic-to-model/Tests/Schematic.Tests.csproj; do
   dotnet run --project "$project" -c "$configuration" --no-build
 done
 dotnet run --project src/runtime/vfx-assets/Tests/Vfx.Tests.csproj -c "$configuration" --no-build -- --cli "src/Bubo.Cli/bin/$configuration/net10.0/bubo.dll"
@@ -15,6 +15,13 @@ python3 -I -B tests/test-splat-worker.py
 python3 -I -B tests/test-splat-provision.py
 python3 scripts/audit-resources.py
 python3 tests/test-cli-contract.py --cli "src/Bubo.Cli/bin/$configuration/net10.0/bubo.dll"
+python3 tests/test-performance-cli.py --cli "src/Bubo.Cli/bin/$configuration/net10.0/bubo.dll"
+python3 tests/test-performance-blender.py --cpu-only
+python3 -I -B tests/test-performance-gnm.py
+python3 -B tests/test-performance-native-curves.py
+if command -v node >/dev/null 2>&1; then
+  node tests/test-performance-web-adapters.mjs
+fi
 python3 tests/test-floor-plan-authoring.py
 python3 tests/test-floor-plan-export-geometry.py
 python3 tests/test-floor-plan-export-blender.py

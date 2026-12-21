@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""CPU fixtures for GNM's named source boundary. No inference weights or footage."""
+
+from fractions import Fraction
+from hashlib import sha256
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "resources/model-to-performance/providers/gnm"))
+from native import CaptureFrame, fitter_device, source_rois, verified_checkpoint
+from track import Binding, Observation, authored_pose_track, capture_track, master_ticks
+import worker
+
+
+NAMES = ("eyes_closed_r", "eyes_look_right_l", "eyes_closed_l", "jaw_drop")
+BINDINGS = (Binding("eyes_closed_l", "blink-left"), Binding("eyes_closed_r", "blink-right"),
+            Binding("eyes_look_right_l", "gaze-right-left-eye"), Binding("jaw_drop", "jaw", 0.1))
+
+
+def fitted(pts, shot="line", left=0.8, eyes=False):
+    return Observation(pts, shot, (0.1, 0.2 if eyes else 0.0, left, 0.4), eyes)
+
+
+def loss(pts, shot="line"):
+    return Observation(pts, shot, None)
+
+
+def capture(frames, length=200, names=NAMES, bindings=BINDINGS, **options):
+    return capture_track(frames, names, bindings, rate=1000, length=length,
+                         timebase=Fraction(1, 1000), origin=0, **options)
+
+
+def channel(track, name):
+    matches = [entry for entry in track["channels"] if entry["id"] == name]
+    if len(matches) != 1:
+        raise AssertionError(name)
+    return {int(key["tick"]): key["value"] for key in matches[0]["keys"]}
+
+def fixture_directory():
+    directory = ROOT / ".bubo/test-temp"
+    directory.mkdir(parents=True, exist_ok=True)
+    return TemporaryDirectory(prefix="gnm-fixture-", dir=directory)
+
+
+class GnmTrackFixtures(unittest.TestCase):
+    def test_preset_requires_matching_checkpoint_and_explicit_fitter_device(self):
+        with fixture_directory() as directory:
+            temporary = Path(directory)
+            root = temporary / "models"
+            root.mkdir()
+            metadata, binary = b"fixture model metadata", b"fixture model bytes"
+            (root / "metadata.json").write_bytes(metadata)
+            (root / "model.tflite").write_bytes(binary)
+            def identity(value):
+                return len(value), sha256(value).hexdigest()
+            snapshot = temporary / "verified"
+            self.assertEqual(verified_checkpoint(root, identity(metadata), identity(binary), snapshot), str(snapshot))
+            (root / "model.tflite").write_bytes(binary[::-1])
+            self.assertEqual((snapshot / "model.tflite").read_bytes(), binary)
+            with self.assertRaisesRegex(ValueError, "pinned official preset"):
+                verified_checkpoint(root, identity(metadata), identity(binary), temporary / "bad-snapshot")
+        device = SimpleNamespace(platform="cpu")
+        fake_jax = SimpleNamespace(devices=lambda backend: [device] if backend == "cpu" else [])
+        self.assertIs(fitter_device(fake_jax, "cpu"), device)
+        with self.assertRaisesRegex(ValueError, "requested GNM fitting device"):
+            fitter_device(fake_jax, "gpu")
+
+    def test_canonical_ids_and_coarse_terminal_gap(self):
+        track, evidence = capture_track([fitted(0)], NAMES, (
+            Binding("eyes_closed_l", "blink.left"), Binding("jaw_drop", "jaw_open"),
+        ), rate=10, length=1, timebase=Fraction(1, 10), origin=0)
+        self.assertEqual([row["tick"] for row in evidence], ["0", "1"])
+        self.assertEqual(track["channels"][0]["id"], "blink.left")
+        self.assertEqual(track["channels"][0]["keys"][-1], {"tick": "1", "value": None})
+        with self.assertRaisesRegex(ValueError, "mapping"):
+            capture([fitted(0)], bindings=(Binding("eyes_closed_l", "blink--left"),))
+
+    def test_convert_absolute_positions_with_signed_half_ties(self):
+        rate = Fraction(1001, 30_000)
+        self.assertEqual([master_ticks(index, 0, rate, 24_000) for index in range(5)],
+                         [0, 801, 1602, 2402, 3203])
+        self.assertEqual(master_ticks(-1, 0, Fraction(1, 2), 1), -1)
+        self.assertEqual(master_ticks(1, 0, Fraction(1, 2), 1), 1)
+        self.assertEqual(master_ticks(10_100, 10_000, Fraction(1, 1000), 24_000, -600), 1800)
+        self.assertEqual(master_ticks(600_000, 0, Fraction(1, 1000), 24_000), 14_400_000)
+        with self.assertRaisesRegex(ValueError, "signed 64-bit"):
+            master_ticks(2**63, 0, rate, 24_000)
+
+    def test_capture_recovers_ordered_pts_and_preserves_anatomical_left(self):
+        original = [fitted(71), fitted(0, eyes=True), fitted(27, left=0.92)]
+        track, evidence = capture(original, length=100)
+        reordered = [Observation(frame.pts, frame.shot, tuple(reversed(frame.weights)), frame.observed_eyes)
+                     for frame in original]
+        result, _ = capture(reordered, 100, tuple(reversed(NAMES)))
+        self.assertEqual(track, result)
+        self.assertEqual(track["clock"], {"rate": 1000, "length": "100"})
+        self.assertEqual(track["schemaVersion"], "bubo-face-track/v1")
+        self.assertEqual(track["kind"], "capture")
+        self.assertEqual(channel(track, "blink-left")[27], 0.92)
+        self.assertEqual(channel(track, "blink-right")[27], 0.1)
+        self.assertEqual(channel(track, "gaze-right-left-eye")[0], 0.2)
+        self.assertIsNone(channel(track, "gaze-right-left-eye")[27])
+        self.assertEqual([record["tick"] for record in evidence], ["0", "27", "71", "100"])
+        self.assertEqual(json.loads(json.dumps(track, allow_nan=False)), track)
+
+    def test_short_gap_uses_a_reliable_same_shot_bracket_and_eyes_can_be_missing(self):
+        track, evidence = capture([fitted(0, left=0.2, eyes=True), loss(25), loss(43), fitted(60, left=0.8)],
+                                  length=90)
+        self.assertAlmostEqual(channel(track, "blink-left")[25], 0.45)
+        self.assertAlmostEqual(channel(track, "blink-left")[43], 0.63)
+        self.assertIsNone(channel(track, "gaze-right-left-eye")[25])
+        self.assertEqual([row["state"] for row in evidence], ["fitted", "interpolated", "interpolated",
+                                                              "fitted", "terminal"])
+
+    def test_loss_cut_and_discontinuity_stay_missing(self):
+        track, evidence = capture([fitted(0), loss(42), fitted(83), fitted(111, "cut"), fitted(220, "cut")],
+                                  length=400)
+        keys = channel(track, "blink-left")
+        for tick in (42, 84, 112, 221, 400):
+            self.assertIsNone(keys[tick])
+        self.assertIn("lost", {row["state"] for row in evidence})
+        self.assertIn("cut", {row["state"] for row in evidence})
+        self.assertIn("timestamp-gap", {row["state"] for row in evidence})
+        self.assertIn("trailing-gap", {row["state"] for row in evidence})
+
+    def test_disable_gap_filling_without_removing_normal_observations(self):
+        track, _ = capture([fitted(0), loss(20), fitted(34), fitted(71)], length=90, gap_ms=0)
+        values = channel(track, "blink-left")
+        self.assertIsNone(values[20])
+        self.assertNotIn(35, values)
+        self.assertEqual(values[34], values[71])
+
+    def test_capture_rejects_duplicate_pts_collapsed_ticks_and_cross_shot_reentry(self):
+        for frames in ([fitted(0), fitted(0)], [fitted(0), fitted(20, "cut"), fitted(60)]):
+            with self.subTest(frames=frames), self.assertRaises(ValueError):
+                capture(frames)
+        with self.assertRaisesRegex(ValueError, "collapse"):
+            capture_track([fitted(0), fitted(1)], NAMES, BINDINGS, rate=1, length=2,
+                          timebase=Fraction(1, 10_000), origin=0)
+
+    def test_capture_rejects_malformed_controls_and_missing_only_input(self):
+        with self.assertRaisesRegex(ValueError, "no reliable"):
+            capture([loss(0)])
+        with self.assertRaisesRegex(ValueError, "outside their declared range"):
+            capture([Observation(0, "line", (0.1, float("nan"), 0.8, 0.4))])
+        with self.assertRaisesRegex(ValueError, "unique"):
+            capture([fitted(0)], names=("eyes_closed_l",) * len(NAMES))
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            capture([fitted(0)], bindings=(BINDINGS[0], BINDINGS[0]))
+
+    def test_authored_pose_is_reusable_with_explicit_neutral_and_mask(self):
+        cue = [(0, 0), (25, 0.5), (50, 1), (75, 0.5), (100, 0)]
+        first = authored_pose_track(NAMES, BINDINGS, (0.0, 0.0, 0.85, 0.4), cue, rate=1000, length=100)
+        second = authored_pose_track(NAMES, (Binding("eyes_closed_l", "different-rig-lid"),),
+                                     (0.0, 0.0, 0.85, 0.4), cue, rate=1000, length=100)
+        self.assertEqual(channel(first, "blink-left"), channel(second, "different-rig-lid"))
+        self.assertAlmostEqual(channel(first, "jaw")[25], 0.25)
+        self.assertEqual(channel(first, "jaw")[100], 0.1)
+        self.assertTrue(all(value is None for value in channel(first, "gaze-right-left-eye").values()))
+        with self.assertRaisesRegex(ValueError, "ordered"):
+            authored_pose_track(NAMES, BINDINGS, (0.0, 0.0, 0.85, 0.4), [(10, 1), (10, 0)], rate=1000, length=100)
+
+    def test_prepared_roi_unmirrors_pixels_without_swapping_semantic_names(self):
+        frames = [CaptureFrame(0, "line", (11, 4, 31, 22)), CaptureFrame(37, "line", None)]
+        boxes, observed = source_rois(frames, 100, 50, True)
+        self.assertEqual(boxes[0], (69, 4, 89, 22))
+        self.assertEqual(observed, [True, False])
+        with self.assertRaisesRegex(ValueError, "one prepared"):
+            source_rois([CaptureFrame(0, "line", (0, 0, 20, 30, 10, 20, 30, 50))], 100, 50, False)
+
+
+class GnmWorkerFixtures(unittest.TestCase):
+    def test_pose_worker_has_a_private_exact_output_and_explicit_seed(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary)
+            models = {}
+            for name in ("headBasis", "mapper", "decoder"):
+                file = folder / name
+                file.write_bytes(b"fixture only")
+                models[name] = str(file)
+            request = folder / "request.json"
+            track_file, evidence_file = folder / "track.json", folder / "evidence.json"
+            packet = {"schemaVersion": "bubo-gnm-worker-request/v1", "operation": "poses", "models": models,
+                      "clock": {"rate": 1000, "length": "100"},
+                      "bindings": [{"providerName": "eyes_closed_l", "semanticId": "blink-left", "neutral": 0}],
+                      "pose": {"label": "WINK_LEFT", "seed": str(2**64 - 1),
+                               "cue": [{"tick": "0", "value": 0}, {"tick": "100", "value": 0}]}}
+            request.write_text(json.dumps(packet), encoding="utf-8")
+            with mock.patch.object(worker.native, "sample_pose", return_value=({"kind": "authored"}, {"fixture": True})) as native_pose:
+                worker.main([request, track_file, evidence_file])
+                self.assertEqual(native_pose.call_args.kwargs["seed"], 2**64 - 1)
+                self.assertEqual(native_pose.call_args.kwargs["length"], 100)
+                self.assertEqual(json.loads(track_file.read_text(encoding="utf-8")), {"kind": "authored"})
+                self.assertEqual(json.loads(evidence_file.read_text(encoding="utf-8")), {"fixture": True})
+                with self.assertRaisesRegex(ValueError, "fresh files"):
+                    worker.main([request, track_file, evidence_file])
+            packet["pose"]["seed"] = "-1"
+            with self.assertRaisesRegex(ValueError, "64-bit seed"):
+                worker.run(packet)
+
+    def test_capture_timeline_preserves_pts_and_explicit_missing_regions(self):
+        with fixture_directory() as temporary:
+            file = Path(temporary) / "timeline.json"
+            value = {"schemaVersion": "bubo-gnm-prepared-timeline/v1", "timebase": {"numerator": 1, "denominator": 1000},
+                     "origin": "1500", "offset": "-2", "mirrored": True, "frames": [
+                         {"pts": "1537", "shot": "selected", "roi": [1, 2, 20, 30]},
+                         {"pts": "1555", "shot": "selected", "roi": None}]}
+            file.write_text(json.dumps(value), encoding="utf-8")
+            frames, timebase, origin, offset, mirrored = worker.capture_timeline(file)
+            self.assertEqual((timebase, origin, offset, mirrored), (Fraction(1, 1000), 1500, -2, True))
+            self.assertEqual(frames[0], CaptureFrame(1537, "selected", (1, 2, 20, 30)))
+            self.assertIsNone(frames[1].roi)
+            file.write_text('{"frames":[],"frames":[]}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                worker.capture_timeline(file)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,4 +1,10 @@
 <Solution>
+  <Folder Name="/src/runtime/model-to-performance/">
+    <Project Path="src/runtime/model-to-performance/Domain/Performance.Domain.csproj" />
+    <Project Path="src/runtime/model-to-performance/Application/Performance.Application.csproj" />
+    <Project Path="src/runtime/model-to-performance/Infrastructure/Performance.Infrastructure.csproj" />
+    <Project Path="src/runtime/model-to-performance/Tests/Performance.Tests.csproj" />
+  </Folder>
   <Folder Name="/src/runtime/image-to-splat/">
     <Project Path="src/runtime/image-to-splat/Domain/Splat.Domain.csproj" />
     <Project Path="src/runtime/image-to-splat/Application/Splat.Application.csproj" />
