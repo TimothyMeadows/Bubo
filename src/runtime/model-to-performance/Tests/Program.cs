@@ -62,6 +62,26 @@ var authored = Track("authored", new TrackChannel("lid-left", 0, [new(At(5000), 
 var directed = Mixer.Compose(Recipe("directed", 1), rig, [new(authored, null)]);
 CurveChannel Channel(Curves value, string name) => value.Channels.Single(channel => channel.Id == name);
 double Value(Curves value, string name, long tick) => Channel(value, name).Keys.Single(key => key.Tick == At(tick)).Value;
+CalibrationPeak[] peaks = [new("lid-left", .65), new("jaw", .45)];
+CalibrationPair[] pairs = [new("close-and-jaw", ["lid-left", "jaw"])];
+var calibration = Calibration.Compile(rig, peaks, pairs);
+var neutralPose = calibration.Poses[0];
+var eyelidPose = calibration.Poses[1];
+var pairedPose = calibration.Poses[3];
+Check(neutralPose.Id == "neutral" && eyelidPose.Id == "peak/lid-left" && pairedPose.Id == "pair/close-and-jaw"
+    && calibration.Curves.Clock.Length == pairedPose.EndTick, "calibration emits ordered neutral, isolated and paired poses with an exact endpoint");
+Check(Value(calibration.Curves, "lid-left", neutralPose.HoldStartTick.Value) == .1
+    && Value(calibration.Curves, "lid-left", eyelidPose.HoldStartTick.Value) == .65
+    && Value(calibration.Curves, "jaw", eyelidPose.HoldStartTick.Value) == 0
+    && Value(calibration.Curves, "jaw", pairedPose.HoldEndTick.Value) == .45
+    && Value(calibration.Curves, "lid-left", pairedPose.HoldEndTick.Value) == .65
+    && Value(calibration.Curves, "lid-left", pairedPose.EndTick.Value) == .1,
+    "isolated calibration leaves other channels neutral and the declared pair returns both to neutral");
+Reject(() => Calibration.Compile(rig, [new("lid-left", .1)], []), "calibration rejects a nominal peak at neutral");
+Reject(() => Calibration.Compile(rig, [new("jaw", 1)], []), "calibration rejects a peak outside the inspected range");
+Reject(() => Calibration.Compile(rig, [new("wrong-channel", .5)], []), "calibration rejects an unmapped control");
+Reject(() => Calibration.Compile(rig, peaks, [new("unexpected", ["lid-left", "lip-seal"])]), "calibration pairs need both isolated peaks");
+Reject(() => Calibration.Compile(rig, peaks, [pairs[0], new("duplicate-reversed", ["jaw", "lid-left"])]), "calibration rejects a duplicate reversed pair");
 Check(Math.Abs(Value(directed, "lid-left", 5001) - .8) < 1e-12, "an asymmetric subframe wink retains its authored peak");
 Check(Value(directed, "lid-left", 0) == .1 && Value(directed, "lid-left", 96_000) == .1, "directed unowned endpoints return to calibrated neutral");
 Check(Channel(directed, "jaw").Keys.All(key => key.Value == 0), "unowned jaw does not change");

@@ -10,7 +10,11 @@ public sealed record PerformanceRequest(string SchemaVersion, string RequestId, 
     string? BodyClip = null, FileIdentity? Authorization = null, FileIdentity? RigReview = null,
     AudioInterval? Audio = null, SpeechRequest? Speech = null, FileIdentity? BakeReceipt = null,
     GnmRequest? Gnm = null, BufferedStreamRequest? Stream = null, FileIdentity? ContactProbes = null,
+    PerformanceRegistrationRequest? Registration = null, FileIdentity? Calibration = null,
     PerformanceDirectoryMove? DirectoryMove = null);
+
+public sealed record PerformanceRegistrationRequest(string Backend, FileIdentity Installation, FileIdentity Terms,
+    FileIdentity[]? Notices = null);
 
 public sealed record BufferedStreamRequest(bool OptIn, FileIdentity Open, string Endpoint);
 
@@ -26,8 +30,8 @@ public sealed record PerformanceExecution<T>(string RequestId, string RequestSha
 
 internal static partial class PerformanceRequests
 {
-    internal static readonly string[] Operations = ["doctor", "setup", "init", "inspect", "status",
-        "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech", "poses", "capture", "stream", "contact-qa", "move-directory"];
+    internal static readonly string[] Operations = ["doctor", "setup", "provision", "init", "inspect", "status",
+        "prepare-rig", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "poses", "capture", "stream", "contact-qa", "move-directory"];
 
     [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}\\z", RegexOptions.CultureInvariant)]
     internal static partial Regex Id();
@@ -48,7 +52,7 @@ internal static partial class PerformanceRequests
             throw new InvalidOperationException("Performance request schema, operation or request identity differs.");
         var init = operation == "init";
         var gnm = operation is "poses" or "capture";
-        var stage = !init && !gnm && operation is not ("doctor" or "setup" or "speech" or "stream" or "move-directory");
+        var stage = !init && !gnm && operation is not ("doctor" or "setup" or "provision" or "speech" or "stream" or "move-directory");
         var native = operation is "prepare-rig" or "bake";
         var bake = operation == "bake";
         if (stage != (request.Manifest is not null) || init != (request.Recipe is not null)
@@ -61,7 +65,10 @@ internal static partial class PerformanceRequests
             || (operation == "speech") != (request.Speech is not null) || gnm != (request.Gnm is not null)
             || (operation == "stream") != (request.Stream is not null)
             || (operation == "move-directory") != (request.DirectoryMove is not null)
-            || (operation == "contact-qa") != (request.ContactProbes is not null))
+            || request.Registration is not null && operation is not ("setup" or "provision")
+            || request.Registration is null && operation == "provision"
+            || (operation == "contact-qa") != (request.ContactProbes is not null)
+            || (operation == "calibrate") != (request.Calibration is not null))
             throw new InvalidOperationException("Performance request has missing or operation-inapplicable fields.");
         if (request.Blender is { } blender && !Path.IsPathFullyQualified(blender))
             throw new InvalidOperationException("Performance Blender selection must be an exact absolute executable.");

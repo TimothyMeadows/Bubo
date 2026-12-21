@@ -17,6 +17,9 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
 
 public interface IPerformanceSpeech
 {
+    void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
+        throw new InvalidOperationException("Offline Audio2Face installation registration is unavailable.");
+
     Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation);
 }

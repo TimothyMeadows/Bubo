@@ -21,7 +21,7 @@ internal static class GnmDispatchFixtures
         Directory.CreateDirectory(root);
         try
         {
-            TestClosedInstallation(root, check);
+            await TestClosedInstallation(root, check);
             var firstSource = Write(root, "inputs/source.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose));
             var first = new Worker(root);
             var output = await Dispatch(root, "fixture-a", firstSource, first);
@@ -214,7 +214,7 @@ internal static class GnmDispatchFixtures
             File.ReadAllBytes(GuardianFiles(task, "result.json").Single()), Workspace.Json)!;
     }
 
-    static void TestClosedInstallation(string root, Action<bool, string> check)
+    static async Task TestClosedInstallation(string root, Action<bool, string> check)
     {
         const string toolRoot = "local-tools/gnm-closure";
         const string runtime = toolRoot + "/runtime";
@@ -241,6 +241,7 @@ internal static class GnmDispatchFixtures
         var worker = new GnmPerformanceWorker(new Workspace(root, host), host, new AuditedResources(root, Build));
         check(worker.VerifyInstallation(install, "poses", default).Length == files.Length,
             "GNM exact closed installation inventory verifies without executing a fixture tool");
+        await RegistrationChecks(root, install, policy, check);
         var extra = Write(root, site + "/unregistered.pth", new { fixture = true });
         RejectClosure("unexpected entry", "GNM rejects unexpected installation files before process admission");
         File.Delete(Path.Combine(root, extra.Path));
@@ -274,6 +275,77 @@ internal static class GnmDispatchFixtures
             }
             throw new InvalidOperationException("Expected GNM closure rejection: " + expected);
         }
+    }
+
+    static async Task RegistrationChecks(string root, GnmInstallation installation, FileIdentity policy, Action<bool, string> check)
+    {
+        const string task = "registration-fixture";
+        const string state = ".hephaera/.cache/tasks/" + task + "/performance-inference";
+        var selected = Write(root, "inputs/registration-installation.json", installation);
+        var terms = new GnmTerms("bubo-gnm-terms/v1", task, "local-gnm-inference", "gnm-head", installation.ModelId,
+            selected, MediaState, DateTimeOffset.UtcNow.AddDays(1), true, 1);
+        var granted = Write(root, "inputs/registration-terms.json", terms);
+        var selection = new PerformanceRegistrationRequest("gnm-head", selected, granted);
+
+        async Task<PerformanceExecution<object>> Dispatch(string operation, bool execute = false, bool allowed = false,
+            PerformanceRegistrationRequest? inputs = null, CancellationToken cancellation = default)
+        {
+            var request = Write(root, "inputs/registration-request.json", new PerformanceRequest("bubo-performance-request/v1",
+                "fixture-registration", operation, Registration: inputs ?? selection));
+            var contextFile = Write(root, "registration-host.json", new
+            {
+                schemaVersion = "bubo-host-context/v1", projectRoot = root, task,
+                roots = new { state, staging = "staging/registration", mediaState = MediaState,
+                    tools = new[] { installation.ToolRoot }, inputs = new[] { "inputs" }, outputs = Array.Empty<string>() },
+                policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy,
+                    engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = Build, registrySha256 = Build },
+                    libraries = Array.Empty<string>() },
+                references = new[] { Reference(policy, "policy"), Reference(selected, "input"), Reference((inputs ?? selection).Terms, "rights"),
+                    Reference(request, "input") },
+                tools = new[] { new { path = Path.Combine(root, installation.Python.Path), installation.Python.Sha256, kind = "python" } },
+                budgets = new { timeoutSeconds = 30, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = allowed }
+            });
+            var host = Bubo.Host.HostExecutionContext.Load(root, contextFile.Path);
+            var workspace = new Workspace(root, host);
+            var worker = new GnmPerformanceWorker(workspace, host, new AuditedResources(root, Build));
+            return await new PerformanceService(workspace, host, Build, null!, null!, worker)
+                .Execute(operation, request.Path, cancellation, execute);
+        }
+
+        var result = await Dispatch("setup");
+        var provisionPlan = await Dispatch("provision");
+        check(JsonSerializer.SerializeToElement(result.Data, Workspace.Json).GetProperty("stage").GetString() == "registration-plan"
+            && JsonSerializer.SerializeToElement(provisionPlan.Data, Workspace.Json).GetProperty("stage").GetString() == "registration-plan"
+            && !Directory.Exists(Path.Combine(root, state)), "existing local registration planning is read-only and runs no model or executable");
+        await Reject(() => Dispatch("provision", execute: true), "protected provisioning authority");
+        await Reject(() => Dispatch("setup", execute: true, allowed: true), "valid only on the performance provision operation");
+        var expired = Write(root, "inputs/registration-expired.json", terms with { ExpiresAt = DateTimeOffset.UnixEpoch });
+        await Reject(() => Dispatch("provision", execute: true, allowed: true, inputs: selection with { Terms = expired }), "Current GNM model terms");
+        var unaccepted = Write(root, "inputs/registration-unaccepted.json", terms with { Authorized = false });
+        await Reject(() => Dispatch("provision", execute: true, allowed: true, inputs: selection with { Terms = unaccepted }), "Current GNM model terms");
+        var unexpected = Write(root, installation.ToolRoot + "/extra.pth", new { fixture = "not in the registered tool closure" });
+        await Reject(() => Dispatch("provision", execute: true, allowed: true), "unexpected entry");
+        File.Delete(Path.Combine(root, unexpected.Path));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await RejectCancellation(() => Dispatch("provision", execute: true, allowed: true, cancellation: cancelled.Token));
+        check(!Directory.Exists(Path.Combine(root, state)), "unapproved, expired, tampered or canceled provisioning cannot record eligibility");
+
+        var recorded = await Dispatch("provision", execute: true, allowed: true);
+        var receiptValue = JsonSerializer.SerializeToElement(recorded.Data, Workspace.Json).GetProperty("receipt");
+        var receipt = receiptValue.Deserialize<FileIdentity>(Workspace.Json)!;
+        var evidence = PerformanceJson.Load<JsonElement>(new Workspace(root), receipt).Value;
+        var inventory = evidence.GetProperty("inventory");
+        check(receipt.Path.StartsWith(state + "/provider-registrations/gnm-head/", StringComparison.Ordinal)
+            && Workspace.Hash(Path.Combine(root, receipt.Path)) == receipt.Sha256
+            && inventory.GetProperty("installation").Deserialize<FileIdentity>(Workspace.Json) == selected
+            && inventory.GetProperty("terms").Deserialize<FileIdentity>(Workspace.Json) == granted
+            && inventory.GetProperty("closedBytesVerified").GetBoolean()
+            && !inventory.GetProperty("smokeTested").GetBoolean() && !inventory.GetProperty("qualified").GetBoolean(),
+            "explicit offline provisioning records byte verification and exact terms without claiming smoke or native qualification");
+        await Reject(() => Dispatch("provision", execute: true, allowed: true), "already been recorded");
+        check(Workspace.Hash(Path.Combine(root, receipt.Path)) == receipt.Sha256,
+            "local provider registration cannot overwrite the original immutable receipt");
     }
 
     static int Claims(string root, string backend, FileIdentity source)

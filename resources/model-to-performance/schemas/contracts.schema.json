@@ -9,6 +9,7 @@
     { "$ref": "#/$defs/recipe" },
     { "$ref": "#/$defs/manifest" },
     { "$ref": "#/$defs/curves" },
+    { "$ref": "#/$defs/calibrationPlan" },
     { "$ref": "#/$defs/authorization" },
     { "$ref": "#/$defs/package" }
   ],
@@ -249,6 +250,19 @@
         }
       }
     },
+    "registration": {
+      "type": "object", "additionalProperties": false,
+      "required": ["backend", "installation", "terms"],
+      "properties": {
+        "backend": { "enum": ["audio2face-3d-regression", "gnm-head", "gnm-prediction"] },
+        "installation": { "$ref": "#/$defs/identity" },
+        "terms": { "$ref": "#/$defs/identity" },
+        "notices": { "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": { "$ref": "#/$defs/identity" } }
+      },
+      "if": { "properties": { "backend": { "const": "audio2face-3d-regression" } } },
+      "then": { "required": ["notices"] },
+      "else": { "not": { "required": ["notices"] } }
+    },
     "request": {
       "type": "object",
       "additionalProperties": false,
@@ -256,7 +270,7 @@
       "properties": {
         "schemaVersion": { "const": "bubo-performance-request/v1" },
         "requestId": { "$ref": "#/$defs/id" },
-        "operation": { "enum": ["doctor", "setup", "init", "inspect", "status", "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "poses", "capture", "move-directory"] },
+        "operation": { "enum": ["doctor", "setup", "provision", "init", "inspect", "status", "prepare-rig", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "poses", "capture", "move-directory"] },
         "recipe": { "$ref": "#/$defs/identity" },
         "output": { "$ref": "#/$defs/path" },
         "manifest": { "$ref": "#/$defs/identity" },
@@ -272,7 +286,9 @@
         "stream": { "$ref": "#/$defs/stream" },
         "contactProbes": { "$ref": "#/$defs/identity" },
         "directoryMove": { "$ref": "#/$defs/directoryMove" },
-        "gnm": { "$ref": "#/$defs/gnm" }
+        "calibration": { "$ref": "#/$defs/identity" },
+        "gnm": { "$ref": "#/$defs/gnm" },
+        "registration": { "$ref": "#/$defs/registration" }
       },
       "allOf": [
         {
@@ -281,7 +297,7 @@
           "else": { "not": { "anyOf": [{ "required": ["recipe"] }, { "required": ["output"] }, { "required": ["parentManifest"] }] } }
         },
         {
-          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "init", "speech", "stream", "poses", "capture", "move-directory"] } } },
+          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "provision", "init", "speech", "stream", "poses", "capture", "move-directory"] } } },
           "then": { "not": { "required": ["manifest"] } },
           "else": { "required": ["manifest"] }
         },
@@ -324,6 +340,11 @@
           "else": { "not": { "required": ["directoryMove"] } }
         },
         {
+          "if": { "properties": { "operation": { "const": "calibrate" } } },
+          "then": { "required": ["calibration"] },
+          "else": { "not": { "required": ["calibration"] } }
+        },
+        {
           "if": { "properties": { "operation": { "enum": ["poses", "capture"] } } },
           "then": { "required": ["gnm"] },
           "else": { "not": { "required": ["gnm"] } }
@@ -335,8 +356,38 @@
         {
           "if": { "properties": { "operation": { "const": "capture" } } },
           "then": { "properties": { "gnm": { "properties": { "backend": { "const": "gnm-prediction" } } } } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "provision" } } },
+          "then": { "required": ["registration"] },
+          "else": {
+            "if": { "properties": { "operation": { "not": { "const": "setup" } } } },
+            "then": { "not": { "required": ["registration"] } }
+          }
         }
       ]
+    },
+    "calibrationPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "rigReceipt", "inspection", "peaks", "pairs"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-calibration-plan/v1" },
+        "rigReceipt": { "$ref": "#/$defs/identity" },
+        "inspection": { "$ref": "#/$defs/identity" },
+        "peaks": { "type": "array", "minItems": 1, "maxItems": 16, "items": {
+          "type": "object", "additionalProperties": false, "required": ["channel", "value"],
+          "properties": { "channel": { "$ref": "#/$defs/semanticId" }, "value": { "type": "number" } }
+        } },
+        "pairs": { "type": "array", "maxItems": 16, "items": {
+          "type": "object", "additionalProperties": false, "required": ["id", "channels"],
+          "properties": {
+            "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+            "channels": { "type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true,
+              "items": { "$ref": "#/$defs/semanticId" } }
+          }
+        } }
+      }
     },
     "manifest": {
       "type": "object",

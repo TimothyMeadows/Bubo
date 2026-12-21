@@ -46,7 +46,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["request"] = "bubo-performance-request/v1", ["recipe"] = "bubo-performance-recipe/v1",
             ["manifest"] = ManifestSchema, ["rig"] = "bubo-face-rig/v1", ["track"] = "bubo-face-track/v1",
             ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
-            ["contactProbes"] = "bubo-performance-contact-probes/v1"
+            ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["directoryMove"] = new JsonObject
@@ -54,6 +54,11 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["operation"] = "move-directory", ["mode"] = "atomic-no-replace", ["scope"] = "performance-publication",
             ["platformSupported"] = OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
                 && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64
+        },
+        ["providerRegistration"] = new JsonObject
+        {
+            ["operation"] = "provision", ["mode"] = "verify-existing-local", ["canDownload"] = false,
+            ["canInstall"] = false, ["permitsInference"] = false
         },
         ["bufferedPlayback"] = new JsonObject
         {
@@ -84,8 +89,13 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         ["requires"] = "Exact local Python 3.12 and model closure, current source authority and terms, shared state and owned native memory limits."
     };
 
-    public async Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation)
+    public Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation) =>
+        Execute(operation, requestPath, cancellation, execute: false);
+
+    public async Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation, bool execute)
     {
+        if (execute && operation != "provision")
+            throw new InvalidOperationException("Execute is valid only on the performance provision operation.");
         if (context.InspectionOnly || context.MediaOnly || !Mixer.IsDigest(buildSha256))
             throw new InvalidOperationException("Performance requires full art host context and an exact runtime build.");
         var engine = context.Engine;
@@ -101,13 +111,15 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         PerformanceRequests.Validate(request.Value, operation);
         var data = operation switch
         {
+            "setup" or "provision" when request.Value.Registration is not null =>
+                RegisterInstallation(request.Value, request.Identity, execute, cancellation),
             "doctor" or "setup" => Diagnostics(operation),
             "speech" => await GenerateSpeech(request.Value, cancellation),
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
             "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
             "move-directory" => MoveDirectory(request.Value.DirectoryMove!, cancellation),
             "init" => Initialize(request.Value, cancellation),
-            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" or "contact-qa" =>
+            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "calibrate" or "bake" or "export" or "verify-package" or "contact-qa" =>
                 await ExecuteStage(request.Value, cancellation),
             _ => throw new InvalidOperationException("Unsupported performance operation.")
         };
@@ -160,6 +172,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         var manifest = ReadManifest(manifestRef, requireCurrentBuild: true);
         var inputs = ReadInputs(manifest.Recipe);
         if (inputs.Recipe.Mode != manifest.Mode) throw new InvalidOperationException("Performance manifest mode differs from the exact recipe.");
+        if (request.Operation == "calibrate")
+            return await Calibrate(request, manifest, inputs, cancellation);
         var directory = manifest.Directory + "/" + CompositionDirectory;
         var compositionExists = Directory.Exists(workspace.Resolve(directory));
         var rigExists = File.Exists(workspace.Resolve(RigReceiptPath(manifest)));

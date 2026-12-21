@@ -81,10 +81,15 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         return Audio2FaceTrack.Decode(stream, input.Clock, install.SamplingRate, pcm.Length, input.Mapping, cancellation);
     }
 
-    FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true)
+    public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
+        _ = AdmitInstallation(installation, cancellation, requireMatchingPlatform: false);
+
+    FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true,
+        bool requireMatchingPlatform = true)
     {
         var platform = OperatingSystem.IsWindows() ? "win-x64" : OperatingSystem.IsLinux() ? "linux-x64" : "";
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || platform == "" || install.Target != platform)
+        if (install.Target is not ("win-x64" or "linux-x64") || requireMatchingPlatform
+            && (RuntimeInformation.ProcessArchitecture != Architecture.X64 || install.Target != platform))
             throw new PlatformNotSupportedException("Audio2Face regression supports an explicitly installed matching Windows or Linux x64 worker.");
         var toolRoot = workspace.Relative(install.ToolRoot);
         if (toolRoot != install.ToolRoot || !host.ToolRoots.Any(root => toolRoot.Equals(root, Comparison)
@@ -111,7 +116,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         if (!closure.TryGetValue(install.Worker.Path, out var worker) || worker != install.Worker
             || !closure.TryGetValue(install.Model.Path, out var model) || model != install.Model
             || !install.Model.Path.EndsWith("/model.json", StringComparison.Ordinal)
-            || Path.GetFileName(worker.Path) != (OperatingSystem.IsWindows() ? "bubo-audio2face.exe" : "bubo-audio2face")
+            || Path.GetFileName(worker.Path) != (install.Target == "win-x64" ? "bubo-audio2face.exe" : "bubo-audio2face")
             || host.HashToolFile(workspace.Resolve(worker.Path)) != worker.Sha256)
             throw new InvalidOperationException("The registered worker executable or model configuration is missing from the exact installation.");
 
@@ -122,7 +127,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             if (!directories.Contains(relative) && !closure.ContainsKey(relative))
                 throw new InvalidOperationException("Unexpected file or directory in the Audio2Face installation: " + relative);
         }
-        var sdkName = OperatingSystem.IsWindows() ? "audio2x.dll" : "libaudio2x.so";
+        var sdkName = install.Target == "win-x64" ? "audio2x.dll" : "libaudio2x.so";
         var workerFolder = Path.GetDirectoryName(worker.Path)!.Replace('\\', '/');
         if (!closure.ContainsKey(workerFolder + "/" + sdkName))
             throw new InvalidOperationException("The pinned SDK library must be inventoried next to the worker executable.");
