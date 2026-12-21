@@ -17,8 +17,10 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "resources/model-to-performance/providers/gnm"))
+sys.path.insert(0, str(ROOT / "tests/fixtures"))
+from gnm_window_fitter import POSE_SHAPES, RecordingGnm, frame_pose
 from native import (CaptureFrame, FitBoundary, MAX_WINDOW_FRAMES, OVERLAP_FRAMES, WindowFit,
-                    fit_overlapping_windows, fitter_device, overlap_seed_indices, source_rois,
+                    create_window_fitter, fit_overlapping_windows, fitter_device, overlap_seed_indices, source_rois,
                     verified_checkpoint)
 from track import Binding, Observation, authored_pose_track, capture_track, master_ticks
 import worker
@@ -131,6 +133,58 @@ class GnmTrackFixtures(unittest.TestCase):
         self.assertEqual(calls[2], ("next", 0, None, None))
         with self.assertRaisesRegex(ValueError, "one shot"):
             fit_overlapping_windows(frames, NAMES, provider(frames))
+
+    def test_native_window_adapter_supplies_reliable_pose_and_frozen_calibration(self):
+        first_frames = list(range(MAX_WINDOW_FRAMES))
+        final_start = MAX_WINDOW_FRAMES - OVERLAP_FRAMES
+        final_frames = list(range(final_start, MAX_WINDOW_FRAMES + 2))
+        previous_missing, next_missing = final_start + 1, final_start + 3
+        recording = RecordingGnm()
+
+        def run(fit, frames, missing, calibration=None, boundary=None):
+            return fit(frames, [(0, 0, 2, 2)] * len(frames), [frame != missing for frame in frames],
+                       calibration, boundary, 500)
+
+        with mock.patch.dict(sys.modules, recording.modules()):
+            fit = create_window_fitter(recording.head, object(), object())
+            _, _, _, calibration, boundary, seeded = run(fit, first_frames, previous_missing)
+            self.assertEqual(seeded, 0)
+            identity, camera = calibration
+            self.assertFalse(identity.optimize)
+            self.assertFalse(camera.focal_length.optimize)
+            self.assertEqual(identity.value.values, (0.25, 0.75))
+            self.assertEqual(camera.focal_length.value.values, (216.0, 217.0))
+            self.assertEqual(len(boundary.reliable), OVERLAP_FRAMES)
+            self.assertFalse(boundary.reliable[1])
+
+            expression, rotations, counts, returned_calibration, _, seeded = run(
+                fit, final_frames, next_missing, calibration, boundary)
+            self.assertEqual(seeded, OVERLAP_FRAMES - 2)
+            self.assertEqual(expression.shape, (len(final_frames), 383))
+            self.assertEqual(rotations.shape, (len(final_frames), 3, 3))
+            self.assertEqual(counts.shape, (len(final_frames),))
+            self.assertEqual(returned_calibration, calibration)
+            self.assertIs(recording.gmr_cameras[1], camera)
+            self.assertIs(recording.pnp_identities[1], identity)
+            stages, frames, initial = recording.calls[1]
+            self.assertEqual(recording.calls[0][0], ("calibration", "temporal_fitting"))
+            self.assertEqual(stages, ("temporal_fitting",))
+            self.assertEqual(frames, tuple(final_frames))
+            self.assertIs(initial.gnm.identity, identity)
+            self.assertIs(initial.camera, camera)
+
+            for index, frame in enumerate(final_frames):
+                expected_bases = (10, 30, 50) if frame < MAX_WINDOW_FRAMES and frame not in (
+                    previous_missing, next_missing) else (-500, -600, -900)
+                for name, base in zip(POSE_SHAPES, expected_bases, strict=True):
+                    self.assertEqual(frame_pose(initial, name, index)[0], base + frame, (name, frame))
+                    self.assertEqual(frame_pose(initial, name, index)[-1],
+                                     base + frame + (len(frame_pose(initial, name, index)) - 1) / 10)
+
+            for drift in ("identity", "focal"):
+                with self.subTest(drift=drift), self.assertRaisesRegex(ValueError, "changed the frozen shot"):
+                    recording.drift = drift
+                    run(fit, final_frames, next_missing, calibration, boundary)
 
     def test_preset_requires_matching_checkpoint_and_explicit_fitter_device(self):
         with fixture_directory() as directory:
