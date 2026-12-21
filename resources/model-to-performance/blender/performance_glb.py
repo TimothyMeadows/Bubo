@@ -88,14 +88,19 @@ def track(document, binary, clip, channel):
     require(interpolation in {"LINEAR", "STEP", "CUBICSPLINE"}, "Unsupported animation interpolation")
     path = channel["target"]["path"]
     require(path in {"weights", "rotation", "translation", "scale"}, "Unsupported animation target path")
-    times = [row[0] for row in accessor(document, binary, sampler["input"], "SCALAR")]
-    require(times[0] >= 0 and all(a < b for a, b in zip(times, times[1:])), "Invalid animation times")
+    times = track_times(document, binary, sampler["input"])
     output_type = {"weights": "SCALAR", "rotation": "VEC4", "translation": "VEC3", "scale": "VEC3"}[path]
     values = accessor(document, binary, sampler["output"], output_type)
     if path != "weights":
         require(len(values) == len(times) * (3 if interpolation == "CUBICSPLINE" else 1),
                 "Invalid transform animation output count")
     return times, values, interpolation
+
+
+def track_times(document, binary, accessor_index):
+    times = [row[0] for row in accessor(document, binary, accessor_index, "SCALAR")]
+    require(times[0] >= 0 and all(a < b for a, b in zip(times, times[1:])), "Invalid animation times")
+    return times
 
 
 def body_signature(document, binary, name):
@@ -181,11 +186,17 @@ def encoded_times(keys, rate):
     return expected
 
 
-def matching_time(actual, expected, rate):
-    encoded = float32(expected)
-    bits = struct.unpack("<I", struct.pack("<f", encoded))[0]
-    next_value = struct.unpack("<f", struct.pack("<I", bits + 1))[0]
-    return abs(actual - encoded) <= max(1 / rate, next_value - encoded)
+def matching_time(actual, expected, _rate):
+    # The frame coordinate, reciprocal FPS base and final GLB accessor are each
+    # stored in binary32. Two adjacent representable values cover their rounding.
+    # The master-clock tick size has no bearing on the writer's floating error.
+    if not math.isfinite(actual) or not math.isfinite(expected) or min(actual, expected) < 0:
+        return False
+    if actual == expected:
+        return True
+    actual_bits = struct.unpack("<I", struct.pack("<f", actual))[0]
+    expected_bits = struct.unpack("<I", struct.pack("<f", expected))[0]
+    return abs(actual_bits - expected_bits) <= 2
 
 
 def delivered_samples(times, keys, rate):
@@ -195,16 +206,18 @@ def delivered_samples(times, keys, rate):
     require(all(a < b for a, b in zip(indices, indices[1:])) and
             all(matching_time(times[index], time, rate) for index, time in zip(indices, expected)),
             "GLB lost a declared key time or collapsed distinct keys")
-    anchors = [times[index] for index in indices]
     expected_values = [key["value"] for key in keys]
-    for time in times:
-        right = bisect_left(anchors, time)
-        if right == 0:
+    events = dict(zip(indices, expected_values, strict=True))
+    for index, time in enumerate(times):
+        right = bisect_left(expected, time)
+        if index in events:
+            yield events[index]
+        elif right == 0:
             yield expected_values[0]
-        elif right == len(anchors):
+        elif right == len(expected):
             yield expected_values[-1]
         else:
-            fraction = (time - anchors[right - 1]) / (anchors[right] - anchors[right - 1])
+            fraction = (time - expected[right - 1]) / (expected[right] - expected[right - 1])
             yield expected_values[right - 1] * (1 - fraction) + expected_values[right] * fraction
 
 
@@ -309,6 +322,11 @@ def verify(document, binary, curves, bindings):
                 max_rotation_error = max(max_rotation_error, math.degrees(error))
             require(max_rotation_error <= 0.25, "GLB lost or changed the signed orientation of a facial bone")
     if bindings.get("bodyClip"):
+        body = animation(document, bindings["bodyClip"])
+        body_weights = {channel["target"]["node"] for channel in body["channels"]
+                        if channel["target"]["path"] == "weights"}
+        require(not any(node in body_weights and kind == "weights" for node, kind in expected),
+                "The selected body action already owns a facial morph node")
         require(body_signature(document, binary, bindings["bodyClip"]) == bindings["bodyClipSha256"],
                 "Previously reviewed body animation changed")
     return {"faceChannels": len(channels), "maxWeightError": max_weight_error,

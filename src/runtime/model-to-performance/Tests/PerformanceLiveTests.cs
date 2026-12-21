@@ -15,6 +15,11 @@ internal static class PerformanceLiveTests
         try { _ = new PerformanceLiveSession(id, 1, limits with { FacialCapacity = 2, LookAhead = 3 }, [.1f], time); }
         catch (ArgumentException error) { rejectedCapacity = error.Message.Contains("look-ahead", StringComparison.Ordinal); }
         check(rejectedCapacity, "live rejects a face queue too small to reach startup look-ahead");
+        var rejectedAudioCapacity = false;
+        try { _ = new PerformanceLiveSession(id, 1, limits with { Capacity = 3, MaximumBlock = 3,
+            MinimumFaceInterval = 2, LookAhead = 3 }, [.1f], time); }
+        catch (ArgumentException error) { rejectedAudioCapacity = error.Message.Contains("audio buffer", StringComparison.Ordinal); }
+        check(rejectedAudioCapacity, "live requires enough audio capacity to reach the startup face watermark");
         var buffer = new float[4];
         var pose = new float[1];
         check(live.PushAudio(id, 1, 0, 0, [.1f, .2f, .3f, .4f]) == LiveInputResult.Accepted

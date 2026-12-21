@@ -28,7 +28,7 @@ def rigid_part(name, location, size, material, rig, bone):
     return obj
 
 
-def create(path, material_library=None, inactive_body=False):
+def create(path, material_library=None, inactive_body=False, body_morph=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.fps = 30
@@ -137,6 +137,21 @@ def create(path, material_library=None, inactive_body=False):
     body = rig.animation_data.action
     body.name = "ForgeIdle"
     body.pose_markers.new("HoldHammer").frame = 60
+    if body_morph:
+        keys = face.data.shape_keys
+        state = keys.animation_data_create()
+        state.action = body
+        slot = body.slots.new(id_type="KEY", name=keys.name)
+        state.action_slot = slot
+        left = keys.key_blocks["BlinkLeft"]
+        for frame, weight in [(0, .075), (60, .4), (120, .075)]:
+            left.value = weight
+            keys.keyframe_insert(left.path_from_id("value"), frame=frame)
+        stash = state.nla_tracks.new()
+        stash.name = body.name
+        stash.strips.new(body.name, 0, body).action_slot = slot
+        stash.mute = True
+        state.action = None
     if inactive_body:
         owner = rig.animation_data
         original_slot = owner.action_slot
@@ -168,5 +183,6 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--material-library", type=Path)
     parser.add_argument("--inactive-body", action="store_true")
+    parser.add_argument("--body-morph", action="store_true")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    create(args.output, args.material_library, args.inactive_body)
+    create(args.output, args.material_library, args.inactive_body, args.body_morph)

@@ -52,18 +52,21 @@ public static partial class Mixer
         {
             cancellation.ThrowIfCancellationRequested();
             var ticks = new SortedSet<long>(frames);
+            var guards = new HashSet<long>();
             var active = SourcesFor(recipe.Mode, channel.Region)
                 .Where(indexed.ContainsKey).Select(kind => indexed[kind])
                 .Where(source => source.Channels.ContainsKey(channel.Id))
                 .Select(source => (Source: source, Track: source.Channels[channel.Id],
-                    EventTicks: IncludeSourceKeys(ticks, recipe.Clock, source, source.Channels[channel.Id]))).ToArray();
-            outputKeys = checked(outputKeys + ticks.Count);
-            if (outputKeys > MaximumKeys)
+                    EventTicks: IncludeSourceKeys(ticks, guards, recipe.Clock, source, source.Channels[channel.Id]))).ToArray();
+            if (outputKeys + ticks.Count > MaximumKeys)
                 throw new InvalidOperationException("The protected source events exceed the output key budget.");
             var keys = new List<CurveKey>(ticks.Count);
+            guards.ExceptWith(ticks);
+            ticks.UnionWith(guards);
+            var evaluated = 0;
             foreach (var tick in ticks)
             {
-                if ((keys.Count & 255) == 0) cancellation.ThrowIfCancellationRequested();
+                if ((evaluated++ & 255) == 0) cancellation.ThrowIfCancellationRequested();
                 // One owner supplies a delta above its own neutral. Explicit authored zero wins;
                 // a missing sample leaves the next permitted source eligible.
                 var delta = 0.0;
@@ -77,8 +80,14 @@ public static partial class Mixer
                     break;
                 }
                 var value = Math.Clamp(channel.Neutral + delta * channel.Gain, channel.Minimum, channel.Maximum);
-                keys.Add(new CurveKey(new Tick(tick), value));
+                var key = new CurveKey(new Tick(tick), value);
+                while (keys.Count > 1 && guards.Contains(keys[^1].Tick.Value) && IsLinearBetween(keys[^2], keys[^1], key))
+                    keys.RemoveAt(keys.Count - 1);
+                keys.Add(key);
             }
+            outputKeys = checked(outputKeys + keys.Count);
+            if (outputKeys > MaximumKeys)
+                throw new InvalidOperationException("The protected source events and ownership transitions exceed the output key budget.");
             output.Add(new CurveChannel(channel.Id, channel.Target, channel.Neutral, [.. keys]));
         }
         return new Curves("bubo-performance-curves/v1", rig.RigFingerprint, recipe.Clock, [.. output]);
@@ -174,7 +183,8 @@ public static partial class Mixer
         (_, _) => ["authored", "capture"]
     };
 
-    static Dictionary<long, long> IncludeSourceKeys(SortedSet<long> ticks, Clock destination, SourceData source, TrackChannel channel)
+    static Dictionary<long, long> IncludeSourceKeys(SortedSet<long> ticks, HashSet<long> guards, Clock destination,
+        SourceData source, TrackChannel channel)
     {
         var segment = 0;
         var events = new Dictionary<long, long>();
@@ -201,12 +211,18 @@ public static partial class Mixer
             ticks.Add(result);
             if (key.Value is not null)
             {
-                if (result > 0 && (index == 0 || channel.Keys[index - 1].Value is null)) ticks.Add(result - 1);
+                if (result > 0 && (index == 0 || channel.Keys[index - 1].Value is null)) guards.Add(result - 1);
                 if (result < destination.Length.Value && (index + 1 == channel.Keys.Length || channel.Keys[index + 1].Value is null))
-                    ticks.Add(result + 1);
+                    guards.Add(result + 1);
             }
         }
         return events;
+    }
+
+    static bool IsLinearBetween(CurveKey left, CurveKey middle, CurveKey right)
+    {
+        var ratio = (double)(middle.Tick.Value - left.Tick.Value) / (right.Tick.Value - left.Tick.Value);
+        return middle.Value == left.Value + (right.Value - left.Value) * ratio;
     }
 
     static double? Sample(TrackKey[] keys, SourcePosition position)

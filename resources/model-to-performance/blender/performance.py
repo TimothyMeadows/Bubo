@@ -339,6 +339,8 @@ def write_face_actions(curves, fps, body_targets):
         kind = target["kind"]
         if kind == "shapeKeyWeight":
             owner, key, _ = morph.shape_target(obj, target["name"])
+            require("weights" not in body_targets.get(obj.name, ()),
+                    "The selected body action already owns a facial morph node")
             require(abs(key.value - channel["neutral"]) <= 0.00001, "Shape neutral differs from the rig")
             id_type = "KEY"
             binding = {"object": obj.name, "name": key.name, "min": key.slider_min, "max": key.slider_max}
@@ -437,7 +439,7 @@ def imported_curves(owner, action, path):
                    for curve in bag.fcurves if curve.data_path == path), key=lambda curve: curve.array_index)
 
 
-def import_actor(source, expected, output, document):
+def import_actor(snapshot, document):
     import bpy
     from io_scene_gltf2.blender.imp.blender_gltf import BlenderGlTF
     from io_scene_gltf2.io.imp.gltf2_io_gltf import glTFImporter
@@ -452,13 +454,10 @@ def import_actor(source, expected, output, document):
             "import_shading", "import_unused_materials", "import_webp_texture", "loglevel", "merge_vertices")
     settings = {key: properties[key].default for key in keys}
     settings.update(bone_heuristic="BLENDER", import_user_extensions=[])
-    with TemporaryDirectory(prefix="reimport-actor-", dir=output) as temp:
-        snapshot = Path(temp) / "actor.glb"
-        copy_admitted(source, snapshot, expected, glb.MAX_GLB)
-        importer = glTFImporter(str(snapshot), settings)
-        importer.read()
-        importer.checks()
-        BlenderGlTF.create(importer)
+    importer = glTFImporter(str(snapshot), settings)
+    importer.read()
+    importer.checks()
+    BlenderGlTF.create(importer)
     return importer
 
 
@@ -488,13 +487,17 @@ def check_reimport(curves, document, binary, bindings, importer):
     checked = 0
     clip = glb.animation(document, CLIP)
     channels = {(item["target"]["node"], item["target"]["path"]): item for item in clip["channels"]}
+    sample_times = {}
     rate = curves["clock"]["rate"]
     for channel in curves["channels"]:
         target = channel["target"]
         binding = next(item for item in bindings["channels"] if item["id"] == channel["id"])
         rotation = target["kind"] == "boneRotation"
         native = channels[binding["node"], "rotation" if rotation else "weights"]
-        times, _, _ = glb.track(document, binary, clip, native)
+        accessor = glb.indexed(clip["samplers"], native["sampler"], "face sampler")["input"]
+        if accessor not in sample_times:
+            sample_times[accessor] = glb.track_times(document, binary, accessor)
+        times = sample_times[accessor]
         frames = [offset + glb.float32(time * fps) for time in times]
         expected = glb.delivered_samples(times, channel["keys"], rate)
         if target["kind"] == "shapeKeyWeight":
@@ -566,10 +569,13 @@ def main():
         input_refs.append(job["authored"])
         require(packet.get("schemaVersion") == "bubo-performance-blender-bindings/v1",
                 "Performance binding packet has the wrong schema")
-        gltf, binary = glb.read_glb(source)
-        metrics = glb.verify(gltf, binary, curves, packet)
-        importer = import_actor(source, job["input"]["sha256"], output, gltf)
-        metrics["reimport"] = check_reimport(curves, gltf, binary, packet, importer)
+        with TemporaryDirectory(prefix="reimport-actor-", dir=output) as temp:
+            snapshot = Path(temp) / "actor.glb"
+            copy_admitted(source, snapshot, job["input"]["sha256"], glb.MAX_GLB)
+            gltf, binary = glb.read_glb(snapshot)
+            metrics = glb.verify(gltf, binary, curves, packet)
+            importer = import_actor(snapshot, gltf)
+            metrics["reimport"] = check_reimport(curves, gltf, binary, packet, importer)
         report = {"schemaVersion": "bubo-performance-blender-verification/v1", "freshImport": True,
                   "glb": job["input"], "bindings": job["authored"], "curves": job["curves"], "metrics": metrics,
                   "blenderVersion": bpy.app.version_string}
@@ -589,7 +595,7 @@ def main():
             require(curves["rigFingerprint"] == identity["rigFingerprint"], "Facial curves were calibrated for a different rig")
             scene_inventory = admitted_scene()
             prior = {}
-            body_targets = set()
+            body_targets = {}
             clips = [CLIP]
             if "bodyClip" in job:
                 require(isinstance(job["bodyClip"], str) and job["bodyClip"] not in ("", CLIP), "Invalid prior body clip name")
@@ -598,8 +604,9 @@ def main():
                 base, payload = glb.read_glb(baseline)
                 glb.verify_scene_clips(base, scene_inventory, [job["bodyClip"]])
                 prior = {"bodyClip": job["bodyClip"], "bodyClipSha256": glb.body_signature(base, payload, job["bodyClip"])}
-                body_targets = {base["nodes"][entry["target"]["node"]]["name"]
-                                for entry in glb.animation(base, job["bodyClip"])["channels"]}
+                for entry in glb.animation(base, job["bodyClip"])["channels"]:
+                    target = entry["target"]
+                    body_targets.setdefault(base["nodes"][target["node"]]["name"], set()).add(target["path"])
                 clips.append(job["bodyClip"])
                 del base, payload
                 load_actor(source, job["input"]["sha256"], output)

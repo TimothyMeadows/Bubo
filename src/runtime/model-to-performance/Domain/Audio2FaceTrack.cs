@@ -13,6 +13,8 @@ public static class Audio2FaceTrack
     const int FrameLimit = 24_004;
     const int ValueLimit = 1_000_000;
     const int RegressionFramesPerSecond = 60;
+    const int PrerollSeconds = 30;
+    const int MaximumPrerollCallbacks = PrerollSeconds * RegressionFramesPerSecond + 1;
     public const int MaximumOutputBytes = 8 * 1024 * 1024;
     static readonly UTF8Encoding Utf8 = new(false, true);
 
@@ -85,12 +87,14 @@ public static class Audio2FaceTrack
         long first = 0, previous = long.MinValue, previousNext = long.MinValue, previousMaster = long.MinValue;
         var measuredMotion = false;
         var emittedKeys = 0;
+        long prerollFrames = 0, playableFrames = 0;
+        var maximumPlayableFrames = MaximumPlayableFrames(master);
         for (var frame = 0; frame < count; frame++)
         {
             if ((frame & 127) == 0) cancellation.ThrowIfCancellationRequested();
             var start = reader.ReadInt64();
             var next = reader.ReadInt64();
-            if (start < -30L * rate || next > samples + interval * 2 || start >= next
+            if (start < -(long)PrerollSeconds * rate || next > samples + interval * 2 || start >= next
                 || next - start > interval + 1 || start <= previous || frame > 0 && start != previousNext)
                 throw new InvalidOperationException("Audio2Face callback timing contains a duplicate, gap or invalid signed interval.");
             if (frame == 0) first = start;
@@ -100,6 +104,9 @@ public static class Audio2FaceTrack
             if (position <= previousMaster)
                 throw new InvalidOperationException("Audio2Face callbacks collapse on the destination clock.");
             previousMaster = position;
+            if (position < 0 && ++prerollFrames > MaximumPrerollCallbacks
+                || position >= 0 && position <= master.Length.Value && ++playableFrames > maximumPlayableFrames)
+                throw new InvalidOperationException("Audio2Face callback count exceeds its admitted preroll or playable frame budget.");
             for (var channel = 0; channel < width; channel++)
             {
                 var value = reader.ReadSingle();
@@ -126,10 +133,13 @@ public static class Audio2FaceTrack
     {
         var bindings = Index(map);
         Timeline.ValidateClock(clock);
-        var playableFrames = clock.Length.Value * RegressionFramesPerSecond / clock.Rate;
-        if (playableFrames * bindings.Count > Mixer.MaximumKeys)
+        if ((MaximumPlayableFrames(clock) + MaximumPrerollCallbacks) * bindings.Count > Mixer.MaximumKeys)
             throw new InvalidOperationException("The Audio2Face mapping and playable duration exceed the composition source key budget.");
     }
+
+    // Include a partial interval and a possible key at the exact playable endpoint.
+    static long MaximumPlayableFrames(Clock clock) =>
+        (clock.Length.Value * RegressionFramesPerSecond + clock.Rate - 1) / clock.Rate + 1;
 
     static Dictionary<(string, string), Audio2FaceBinding> Index(Audio2FaceMap map)
     {

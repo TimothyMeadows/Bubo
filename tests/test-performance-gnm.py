@@ -12,7 +12,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resources/model-to-performance/providers/gnm"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "resources/model-to-performance/providers/gnm"))
 from native import CaptureFrame, fitter_device, source_rois, verified_checkpoint
 from track import Binding, Observation, authored_pose_track, capture_track, master_ticks
 import worker
@@ -42,20 +43,29 @@ def channel(track, name):
         raise AssertionError(name)
     return {int(key["tick"]): key["value"] for key in matches[0]["keys"]}
 
+def fixture_directory():
+    directory = ROOT / ".bubo/test-temp"
+    directory.mkdir(parents=True, exist_ok=True)
+    return TemporaryDirectory(prefix="gnm-fixture-", dir=directory)
+
 
 class GnmTrackFixtures(unittest.TestCase):
     def test_preset_requires_matching_checkpoint_and_explicit_fitter_device(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with fixture_directory() as directory:
+            temporary = Path(directory)
+            root = temporary / "models"
+            root.mkdir()
             metadata, binary = b"fixture model metadata", b"fixture model bytes"
             (root / "metadata.json").write_bytes(metadata)
             (root / "model.tflite").write_bytes(binary)
             def identity(value):
                 return len(value), sha256(value).hexdigest()
-            self.assertEqual(verified_checkpoint(root, identity(metadata), identity(binary)), str(root))
+            snapshot = temporary / "verified"
+            self.assertEqual(verified_checkpoint(root, identity(metadata), identity(binary), snapshot), str(snapshot))
+            (root / "model.tflite").write_bytes(binary[::-1])
+            self.assertEqual((snapshot / "model.tflite").read_bytes(), binary)
             with self.assertRaisesRegex(ValueError, "pinned official preset"):
-                verified_checkpoint(root, identity(metadata), identity(binary[::-1]))
+                verified_checkpoint(root, identity(metadata), identity(binary), temporary / "bad-snapshot")
         device = SimpleNamespace(platform="cpu")
         fake_jax = SimpleNamespace(devices=lambda backend: [device] if backend == "cpu" else [])
         self.assertIs(fitter_device(fake_jax, "cpu"), device)
@@ -168,7 +178,7 @@ class GnmTrackFixtures(unittest.TestCase):
 
 class GnmWorkerFixtures(unittest.TestCase):
     def test_pose_worker_has_a_private_exact_output_and_explicit_seed(self):
-        with TemporaryDirectory() as temporary:
+        with fixture_directory() as temporary:
             folder = Path(temporary)
             models = {}
             for name in ("headBasis", "mapper", "decoder"):
@@ -196,7 +206,7 @@ class GnmWorkerFixtures(unittest.TestCase):
                 worker.run(packet)
 
     def test_capture_timeline_preserves_pts_and_explicit_missing_regions(self):
-        with TemporaryDirectory() as temporary:
+        with fixture_directory() as temporary:
             file = Path(temporary) / "timeline.json"
             value = {"schemaVersion": "bubo-gnm-prepared-timeline/v1", "timebase": {"numerator": 1, "denominator": 1000},
                      "origin": "1500", "offset": "-2", "mirrored": True, "frames": [

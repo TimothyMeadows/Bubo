@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from tempfile import TemporaryDirectory
 
 if __package__ in (None, ""):
     # Python isolated mode omits the audited script's directory from sys.path.
@@ -114,7 +115,7 @@ def capture_buffer(file):
     return frames
 
 
-def run(packet):
+def run(packet, *, checkpoint_parent=None):
     operation = packet.get("operation") if isinstance(packet, dict) else None
     if operation not in ("poses", "capture"):
         raise ValueError("Select one supported GNM operation.")
@@ -144,11 +145,15 @@ def run(packet):
     frames, timebase, origin, offset, mirrored = capture_timeline(capture["timeline"])
     basis, mapper = (canonical_file(models[key]) for key in ("headBasis", "mapper"))
     glr, gmr = (canonical_file(models[key], directory=True) for key in ("glr", "gmr"))
-    return native.fit_capture(capture_buffer(capture["rgb"]), frames, basis, mapper, glr, gmr,
-                              bindings=bindings, rate=rate, length=length, timebase=timebase, origin=origin, offset=offset,
-                              mirrored=mirrored, accelerator=capture["accelerator"], glr_preset=capture["preset"],
-                              minimum_landmarks=capture["minimumLandmarks"], capture_eyes=capture["captureEyes"],
-                              maximum_gap_ms=capture["maximumGapMs"])
+    if checkpoint_parent is None:
+        raise ValueError("GNM capture requires a reserved attempt directory for verified model snapshots.")
+    checkpoint_parent = canonical_file(checkpoint_parent, directory=True)
+    with TemporaryDirectory(prefix="gnm-checkpoints-", dir=checkpoint_parent) as checkpoints:
+        return native.fit_capture(capture_buffer(capture["rgb"]), frames, basis, mapper, glr, gmr,
+                                  bindings=bindings, rate=rate, length=length, timebase=timebase, origin=origin, offset=offset,
+                                  mirrored=mirrored, accelerator=capture["accelerator"], glr_preset=capture["preset"],
+                                  minimum_landmarks=capture["minimumLandmarks"], capture_eyes=capture["captureEyes"],
+                                  maximum_gap_ms=capture["maximumGapMs"], checkpoint_workspace=checkpoints)
 
 
 def publish(file, result):
@@ -169,7 +174,7 @@ def main(args):
         raise ValueError("GNM outputs must share one reserved attempt directory.")
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1",
                       HF_HUB_DISABLE_TELEMETRY="1", JAX_ENABLE_COMPILATION_CACHE="0")
-    track, evidence = run(strict_json(args[0]))
+    track, evidence = run(strict_json(args[0]), checkpoint_parent=track_file.parent)
     publish(track_file, track)
     publish(evidence_file, evidence)
 

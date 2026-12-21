@@ -87,6 +87,7 @@ def decode(package_dir, digest):
         if binding["kind"] == "shapeKeyWeight":
             morph_bindings.setdefault(binding["node"], []).append(binding)
     selected, samples, result = set(), {}, []
+    duration = int(end) / rate
     key_budget = 1200000  # Preserve repeated split-primitive bindings as distinct receiver targets.
     for binding in bindings["channels"]:
         kind = binding["kind"]
@@ -100,15 +101,18 @@ def decode(package_dir, digest):
         require(identity not in selected and target in channels, "Ambiguous or missing owned channel")
         selected.add(identity)
         if target not in samples:
-            samples[target] = track(gltf, binary, face, channels[target])
+            times, values, interpolation = track(gltf, binary, face, channels[target])
+            require(len(times) >= 2 and interpolation == "LINEAR" and matching_time(times[0], 0, rate)
+                    and matching_time(times[-1], duration, rate) and (len(times) == 2 or times[-2] < duration),
+                    "Invalid endpoint or interpolation in the sealed face keys")
+            times[0], times[-1] = 0.0, duration
+            samples[target] = (times, values)
             if morph:
-                times, values, _ = samples[target]
                 morph_widths[node_index], _ = verify_weight_ownership(
                     gltf, morph_bindings[node_index], values, len(times))
-        times, values, interpolation = samples[target]
+        times, values = samples[target]
         key_budget -= len(times)
-        require(key_budget >= 0 and interpolation == "LINEAR" and matching_time(times[0], 0, rate)
-                and matching_time(times[-1], int(end) / rate, rate), "Invalid or excessive face keys")
+        require(key_budget >= 0, "Excessive face keys in the sealed clip")
         common = {"id": binding["id"], "kind": kind, "node": node_index, "nodeName": node["name"],
                   "name": binding["name"], "times": times}
         if morph:

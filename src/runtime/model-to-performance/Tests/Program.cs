@@ -87,6 +87,15 @@ var isolatedPeak = authored with { Clock = sparseClock, Channels = [new("lid-lef
 var sparse = Mixer.Compose(sparseRecipe, rig, [new(isolatedPeak, null)]);
 Check(Math.Abs(Value(sparse, "lid-left", 500) - .8) < 1e-12 && Value(sparse, "lid-left", 499) == .1
     && Value(sparse, "lid-left", 501) == .1, "linear delivery cannot extend an isolated authored value into unowned time");
+var lateClock = new Clock(48_000, At(600 * 48_000));
+var lateRecipe = Recipe("directed", 1) with { Clock = lateClock, FrameRate = new(1, 1) };
+var flatFrom = 550L * 48_000;
+var lateReturn = authored with { Clock = lateClock, Channels = [new("lid-left", 0,
+    [new(At(0), 0), new(At(flatFrom - 12_000), .65), new(At(flatFrom), 0)])] };
+var late = Channel(Mixer.Compose(lateRecipe, rig, [new(lateReturn, null)]), "lid-left");
+Check(late.Keys.Any(key => key.Tick == At(flatFrom) && key.Value == .1)
+    && late.Keys.All(key => key.Tick != At(flatFrom + 1)),
+    "the authored return stays exact while a redundant neutral ownership guard is omitted");
 var overrideTrack = Track("authored", new TrackChannel("smile-left", 0, [new(At(48_000), 0), new(At(49_000), null)]));
 var revised = Mixer.Compose(Recipe("hybrid", 3), rig, [new(speech, null), new(capture, map), new(overrideTrack, null)]);
 Check(Value(revised, "smile-left", 48_000) == 0 && Value(revised, "smile-left", 49_000) > 0, "authored zero differs from a missing masked expression");
@@ -132,9 +141,14 @@ var speechMap = new Audio2FaceMap("bubo-audio2face-map/v1", [
 Reject(() => Audio2FaceTrack.ValidateMap(speechMap with { Bindings = [speechMap.Bindings[0], speechMap.Bindings[0]] }, clock),
     "duplicate provider bindings fail the pre-launch mapping check");
 var largeSpeechMap = new Audio2FaceMap("bubo-audio2face-map/v1",
-    Enumerable.Range(1, 101).Select(index => new Audio2FaceBinding("skin", "pose" + index, "pose-" + index, 0)).ToArray());
+    Enumerable.Range(1, 100).Select(index => new Audio2FaceBinding("skin", "pose" + index, "pose-" + index, 0)).ToArray());
 Reject(() => Audio2FaceTrack.ValidateMap(largeSpeechMap, new Clock(24_000, At(2_400_000))),
-    "oversized predicted speech tracks fail before an inference attempt");
+    "retained Audio2Face preroll fits the composition budget before any attempt");
+var maximumSpeechMap = new Audio2FaceMap("bubo-audio2face-map/v1",
+    Enumerable.Range(1, 256).Select(index => new Audio2FaceBinding("skin", "pose" + index, "pose-" + index, 0)).ToArray());
+Audio2FaceTrack.ValidateMap(maximumSpeechMap, new Clock(24_000, At(216_400)));
+Reject(() => Audio2FaceTrack.ValidateMap(maximumSpeechMap, new Clock(24_000, At(216_401))),
+    "a partial Audio2Face frame interval counts against speech admission");
 using var callbackBytes = CreateCallbacks();
 var projected = Audio2FaceTrack.Decode(callbackBytes, new Clock(24_000, At(2400)), 16_000, 1600, speechMap);
 Check(projected.Track.Kind == "speech" && projected.FirstCallback == -267 && projected.FinalCallbackEnd == 1600

@@ -161,6 +161,9 @@ class PortableVerification(unittest.TestCase):
         collapsed = [{"tick": str(tick), "value": 0} for tick in (512100000000, 512100000001)]
         with self.assertRaisesRegex(ValueError, "collapse at float32 precision"):
             encoded_times(collapsed, 1_000_000_000)
+        coarse = [{"tick": str(tick), "value": peak} for tick, peak in enumerate((0, 1, 0))]
+        with self.assertRaisesRegex(ValueError, "lost a declared key time"):
+            compare_keyframes([0, 1.5, 2], [0, 1, 0], coarse, 1, .001)
 
     def test_audited_helper_cannot_be_shadowed(self):
         evidence = ROOT / ".bubo/performance-blender-evidence"
@@ -176,7 +179,7 @@ class PortableVerification(unittest.TestCase):
             shutil.copyfile(RESOURCES.parent / "model-to-animation/blender/morph.py", helper)
             (scripts / "morph.py").write_text('raise AssertionError("unlisted helper ran")\n', encoding="utf-8")
             subprocess.run([sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])", str(scripts / "performance.py")],
-                           check=True, cwd=scripts, capture_output=True)
+                           check=True, cwd=scripts, capture_output=True, timeout=20)
 
 
 def executable(explicit):
@@ -266,6 +269,12 @@ def native_fixture(blender):
     compressed.write_bytes(gzip.compress(source.read_bytes()))
     stage("inspect", compressed, attempt="compressed-source", error="uncompressed little-endian 64-bit")
     assert b"Read blend:" not in (work / "compressed-source.log").read_bytes()
+    body_morph = work / "body-morph.blend"
+    run(RESOURCES / "fixtures/rigs/create_actor.py", "--output", body_morph, "--body-morph", label="body-morph-fixture")
+    stage("inspect", body_morph, attempt="inspect-body-morph")
+    morph_rig = json.loads((work / "inspect-body-morph/inspection.json").read_bytes())["rigFingerprint"]
+    stage("bake", body_morph, attempt="conflicting-morph", error="already owns a facial morph node",
+          curves=ref(write("morph-conflict.json", fixture_curves(morph_rig))), bodyClip="ForgeIdle")
     print("PASS: actual Blender 4.5 independent directed pose round trip with two face primitives and prior body clip.", flush=True)
 
 

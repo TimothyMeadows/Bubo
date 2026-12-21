@@ -1,9 +1,10 @@
 """Local-only GNM v4 adapters. The caller owns installation, rights and process limits."""
 
 from dataclasses import dataclass
-from hashlib import file_digest
+from hashlib import sha256
 from itertools import groupby
 from pathlib import Path
+from shutil import disk_usage
 
 from track import (
     EXPRESSION_DIMENSION, EXPRESSION_LABELS, LANDMARK_COUNT, MAX_FRAMES, OPENXR_DIMENSION,
@@ -39,16 +40,36 @@ def local_file(path, suffix):
     return str(path)
 
 
-def verified_checkpoint(path, metadata, checkpoint):
+def verified_checkpoint(path, metadata, checkpoint, snapshot):
     path = Path(path)
-    if not path.is_absolute() or path.is_symlink() or not path.is_dir():
+    snapshot = Path(snapshot)
+    if not path.is_absolute() or path.is_symlink() or not path.is_dir() or path.resolve(strict=True) != path:
         raise ValueError("GNM requires an admitted local checkpoint directory.")
-    for name, (size, sha256) in (("metadata.json", metadata), ("model.tflite", checkpoint)):
+    if (not snapshot.is_absolute() or snapshot.exists() or not snapshot.parent.is_dir()
+            or snapshot.parent.resolve(strict=True) != snapshot.parent or snapshot.is_relative_to(path)):
+        raise ValueError("GNM checkpoints require a fresh worker-private snapshot directory.")
+    if disk_usage(snapshot.parent).free < metadata[0] + checkpoint[0]:
+        raise ValueError("Insufficient local disk space to snapshot the verified checkpoint.")
+    snapshot.mkdir(mode=0o700)
+    for name, (size, expected) in (("metadata.json", metadata), ("model.tflite", checkpoint)):
         file = Path(local_file(path / name, Path(name).suffix))
-        with file.open("rb") as stream:
-            if file.stat().st_size != size or file_digest(stream, "sha256").hexdigest() != sha256:
-                raise ValueError("The local GNM checkpoint differs from its pinned official preset.")
-    return str(path)
+        verify_checkpoint_file(file, snapshot / name, size, expected)
+    return str(snapshot)
+
+
+def verify_checkpoint_file(source, output, size, expected):
+    if source.stat().st_size != size:
+        raise ValueError("The local GNM checkpoint differs from its pinned official preset.")
+    count, digest = 0, sha256()
+    with source.open("rb") as incoming, output.open("xb") as outgoing:
+        while chunk := incoming.read(1024 * 1024):
+            count += len(chunk)
+            if count > size:
+                raise ValueError("The local GNM checkpoint exceeded its pinned length.")
+            digest.update(chunk)
+            outgoing.write(chunk)
+    if count != size or digest.hexdigest() != expected:
+        raise ValueError("The local GNM checkpoint differs from its pinned official preset.")
 
 
 def fitter_device(jax, accelerator):
@@ -174,7 +195,7 @@ def fit_shot(images, boxes, selected, head, landmark_model, gmr_model):
 
 def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_checkpoint, *,
                 bindings, rate, length, timebase, origin, offset, mirrored, accelerator,
-                glr_preset, minimum_landmarks, capture_eyes, maximum_gap_ms=80):
+                glr_preset, minimum_landmarks, capture_eyes, checkpoint_workspace, maximum_gap_ms=80):
     """Fit staged RGB frames and selected ROIs. Decoder, scope and model digests are host inputs."""
     import jax
     import numpy as np
@@ -206,8 +227,9 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
     if (len({shot for shot, _ in shots}) != len(shots) or any(len(indices) > MAX_SHOT_FRAMES for _, indices in shots)):
         raise ValueError("A shot must be contiguous and at most 240 frames in the initial fitter profile.")
 
-    glr = verified_checkpoint(glr_checkpoint, GLR_METADATA, GLR_PRESETS[glr_preset])
-    gmr_path = verified_checkpoint(gmr_checkpoint, GMR_METADATA, GMR_CHECKPOINT)
+    workspace = Path(checkpoint_workspace)
+    glr = verified_checkpoint(glr_checkpoint, GLR_METADATA, GLR_PRESETS[glr_preset], workspace / "glr")
+    gmr_path = verified_checkpoint(gmr_checkpoint, GMR_METADATA, GMR_CHECKPOINT, workspace / "gmr")
     device = fitter_device(jax, accelerator)
     head, mapper, names = load_basis_and_mapper(head_basis, mapper_file)
     bind_names(names, bindings)
