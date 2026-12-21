@@ -49,7 +49,7 @@ internal static class PerformanceLiveTests
             && live.Present(id, 1, 4, pose) == LivePoseResult.Released && Math.Abs(pose[0] - .5f) < 1e-6
             && live.Present(id, 1, 6, pose) == LivePoseResult.Released && Math.Abs(pose[0] - .1f) < 1e-6,
             "live underrun holds briefly and releases to the exact neutral");
-        check(live.Cancel(id, 1) && live.Cancel(id, 1) && live.Close(id, 1)
+        check(live.Cancel(id, 1) && live.Cancel(id, 1) && !live.Close(id, 1)
             && live.ReadForPlayback(id, 1, buffer) == 0 && live.PushFace(id, 1, 4, [.8f]) == LiveInputResult.Stale,
             "retiring live sessions invalidates late callbacks and releases buffered state");
 
@@ -63,11 +63,11 @@ internal static class PerformanceLiveTests
         check(replacement.Flush(id, 2) == 4 && replacement.ReadForPlayback(id, 2, buffer) == 4
             && replacement.Present(id, 2, 3, pose) == LivePoseResult.Pause,
             "live alternative underrun explicitly asks the playback device to pause");
-        check(replacement.Present(id, 2, 4, pose) == LivePoseResult.Ended && replacement.Close(id, 2),
+        check(replacement.Present(id, 2, 4, pose) == LivePoseResult.Ended && replacement.Close(id, 2) && replacement.Close(id, 2),
             "live flush and close retire a drained line");
         var expiring = new PerformanceLiveSession(id, 3, limits, [.1f], time);
         time.Advance(TimeSpan.FromSeconds(3));
-        check(expiring.PushAudio(id, 3, 0, 0, [.1f, .2f]) == LiveInputResult.Stale && expiring.Close(id, 3),
+        check(expiring.PushAudio(id, 3, 0, 0, [.1f, .2f]) == LiveInputResult.Stale && !expiring.Close(id, 3),
             "live monotonic deadline retires abandoned sessions");
     }
 

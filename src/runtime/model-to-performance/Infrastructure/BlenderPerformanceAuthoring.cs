@@ -10,6 +10,7 @@ public sealed class BlenderPerformanceAuthoring(Workspace workspace, HostExecuti
 {
     const string EntryPoint = "resources/model-to-performance/blender/performance.py";
     const string GlbReader = "resources/model-to-performance/blender/performance_glb.py";
+    const string ContactVerifier = "resources/model-to-performance/blender/contact_qa.py";
     const string MorphAuthoring = "resources/model-to-animation/blender/morph.py";
     const string Inventory = "resources/model-to-performance/blender/scripts.json";
 
@@ -17,9 +18,9 @@ public sealed class BlenderPerformanceAuthoring(Workspace workspace, HostExecuti
     {
         var path = resources.Resolve(Inventory);
         var inventory = JsonNode.Parse(File.ReadAllText(path))?.AsObject();
-        if (inventory?["schemaVersion"]?.GetValue<int>() != 1 || inventory["files"] is not JsonObject files || files.Count != 3)
+        if (inventory?["schemaVersion"]?.GetValue<int>() != 1 || inventory["files"] is not JsonObject files || files.Count != 4)
             throw new InvalidOperationException("The audited performance Blender script inventory is invalid.");
-        foreach (var relative in new[] { EntryPoint, GlbReader, MorphAuthoring })
+        foreach (var relative in new[] { EntryPoint, GlbReader, ContactVerifier, MorphAuthoring })
             if (files[relative]?.GetValue<string>() != resources.Hash(relative))
                 throw new InvalidOperationException("Performance Blender script inventory differs: " + relative);
         return resources.CatalogSha256;

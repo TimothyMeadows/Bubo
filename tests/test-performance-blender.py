@@ -186,17 +186,19 @@ class PortableVerification(unittest.TestCase):
         evidence = ROOT / ".bubo/performance-blender-evidence"
         evidence.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="audited-helper-", dir=evidence) as directory:
-            sandbox = Path(directory) / "resources"
-            scripts = sandbox / "model-to-performance/blender"
-            scripts.mkdir(parents=True)
-            for name in ("performance.py", "performance_glb.py", "scripts.json"):
-                shutil.copyfile(SCRIPTS / name, scripts / name)
-            helper = sandbox / "model-to-animation/blender/morph.py"
-            helper.parent.mkdir(parents=True)
-            shutil.copyfile(RESOURCES.parent / "model-to-animation/blender/morph.py", helper)
+            sandbox = Path(directory)
+            inventory = SCRIPTS / "scripts.json"
+            audited_files = json.loads(inventory.read_bytes())["files"]
+            for name in [inventory.relative_to(ROOT).as_posix(), *audited_files]:
+                destination = sandbox / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, destination)
+            scripts = sandbox / SCRIPTS.relative_to(ROOT)
             (scripts / "morph.py").write_text('raise AssertionError("unlisted helper ran")\n', encoding="utf-8")
-            subprocess.run([sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])", str(scripts / "performance.py")],
-                           check=True, cwd=scripts, capture_output=True, timeout=20)
+            child = subprocess.run([sys.executable, "-c", "import runpy, sys; runpy.run_path(sys.argv[1])",
+                                    str(scripts / "performance.py")],
+                                   cwd=scripts, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+            self.assertEqual(child.returncode, 0, child.stderr)
 
 
 def executable(explicit):

@@ -3,8 +3,12 @@
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import groupby
+import json
+import os
 from pathlib import Path
 from shutil import disk_usage
+import stat
+from typing import BinaryIO
 
 from track import (
     EXPRESSION_DIMENSION, EXPRESSION_LABELS, LANDMARK_COUNT, MAX_FRAMES, OPENXR_DIMENSION,
@@ -33,6 +37,107 @@ class CaptureFrame:
     roi: tuple[float, float, float, float] | None
 
 
+@dataclass(frozen=True)
+class VerifiedSnapshot:
+    path: Path
+    stream: BinaryIO
+    size: int
+    digest: str
+
+    def read_bytes(self):
+        self.stream.seek(0)
+        data = self.stream.read(self.size + 1)
+        if len(data) != self.size or sha256(data).hexdigest() != self.digest:
+            raise ValueError("The consumed GNM snapshot differs from the authorized OpenXR producer.")
+        return data
+
+
+def windows_snapshot_handle(path, *, directory):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    generic_read, share_read, open_existing = 0x80000000, 1, 3
+    open_reparse_point, backup_semantics = 0x00200000, 0x02000000
+    flags = open_reparse_point | (backup_semantics if directory else 0)
+    handle = create(str(path), generic_read, share_read, None, open_existing, flags, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    try:
+        get_info = kernel.GetFileInformationByHandleEx
+        get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        get_info.restype = wintypes.BOOL
+        # FileAttributeTagInfo contains two DWORDs, FileAttributes and ReparseTag.
+        info = (wintypes.DWORD * 2)()
+        if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        attributes = info[0]
+        if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or bool(attributes & stat.FILE_ATTRIBUTE_DIRECTORY) != directory:
+            raise ValueError("A GNM snapshot lease cannot open a reparse point or a different file type.")
+    except BaseException:
+        close(handle)
+        raise
+    return kernel, handle
+
+
+def pin_snapshot_directory(path, leases):
+    if os.name == "nt":
+        kernel, handle = windows_snapshot_handle(path, directory=True)
+        leases.callback(kernel.CloseHandle, handle)
+
+
+def pin_snapshot_ancestors(path, leases):
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("GNM snapshots need an exact absolute ancestor chain.")
+    # Each parent stays protected while its child is opened. OPEN_REPARSE_POINT
+    # applies to the current leaf so its handle can expose a reparse tag.
+    for directory in reversed((path, *path.parents)):
+        pin_snapshot_directory(directory, leases)
+
+
+def snapshot_reader(path):
+    if os.name != "nt":
+        return path.open("rb")
+    import msvcrt
+
+    kernel, handle = windows_snapshot_handle(path, directory=False)
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel.CloseHandle(handle)
+        raise
+    try:
+        return os.fdopen(descriptor, "rb")
+    except OSError:
+        os.close(descriptor)
+        raise
+
+
+def pin_snapshot(path, size, expected, leases):
+    stream = leases.enter_context(snapshot_reader(path))
+    digest = sha256()
+    count = 0
+    if os.fstat(stream.fileno()).st_size != size:
+        raise ValueError("The leased GNM snapshot length differs from its verified input.")
+    while chunk := stream.read(1024 * 1024):
+        count += len(chunk)
+        if count > size:
+            raise ValueError("The leased GNM snapshot exceeded its verified input length.")
+        digest.update(chunk)
+    if count != size or digest.hexdigest() != expected:
+        raise ValueError("The leased GNM snapshot differs from the authorized OpenXR producer.")
+    stream.seek(0)
+    return VerifiedSnapshot(path, stream, size, expected)
+
+
 def local_file(path, suffix):
     path = Path(path)
     if not path.is_absolute() or path.suffix != suffix or path.is_symlink() or not path.is_file():
@@ -40,7 +145,7 @@ def local_file(path, suffix):
     return str(path)
 
 
-def verified_checkpoint(path, metadata, checkpoint, snapshot):
+def verified_checkpoint(path, metadata, checkpoint, snapshot, leases=None):
     path = Path(path)
     snapshot = Path(snapshot)
     if not path.is_absolute() or path.is_symlink() or not path.is_dir() or path.resolve(strict=True) != path:
@@ -51,25 +156,29 @@ def verified_checkpoint(path, metadata, checkpoint, snapshot):
     if disk_usage(snapshot.parent).free < metadata[0] + checkpoint[0]:
         raise ValueError("Insufficient local disk space to snapshot the verified checkpoint.")
     snapshot.mkdir(mode=0o700)
+    if leases is not None:
+        pin_snapshot_directory(snapshot, leases)
     for name, (size, expected) in (("metadata.json", metadata), ("model.tflite", checkpoint)):
         file = Path(local_file(path / name, Path(name).suffix))
         verify_checkpoint_file(file, snapshot / name, size, expected)
+        if leases is not None:
+            pin_snapshot(snapshot / name, size, expected, leases)
     return str(snapshot)
 
 
-def verify_checkpoint_file(source, output, size, expected):
+def verify_checkpoint_file(source, output, size, expected, label="its pinned official preset"):
     if source.stat().st_size != size:
-        raise ValueError("The local GNM checkpoint differs from its pinned official preset.")
+        raise ValueError(f"The local GNM file differs from {label}.")
     count, digest = 0, sha256()
     with source.open("rb") as incoming, output.open("xb") as outgoing:
         while chunk := incoming.read(1024 * 1024):
             count += len(chunk)
             if count > size:
-                raise ValueError("The local GNM checkpoint exceeded its pinned length.")
+                raise ValueError("The local GNM file exceeded its pinned length.")
             digest.update(chunk)
             outgoing.write(chunk)
     if count != size or digest.hexdigest() != expected:
-        raise ValueError("The local GNM checkpoint differs from its pinned official preset.")
+        raise ValueError(f"The local GNM file differs from {label}.")
 
 
 def fitter_device(jax, accelerator):
@@ -81,15 +190,16 @@ def fitter_device(jax, accelerator):
     return devices[0]
 
 
-def load_basis_and_mapper(head_basis, mapper_file):
+def load_basis_and_mapper(head_basis, mapper_snapshot, mapper_metadata, expected_names):
     from gnm import gnm_specs
     from gnm.shape import gnm_numpy
-    from gnm.shape.conversion.openxr.pca_to_openxr import expression_mapper
+    from gnm.shape.conversion.openxr.pca_to_openxr import expression_mapper, expression_mapper_metadata
 
+    metadata = expression_mapper_metadata.ExpressionMapperMetadata.from_json_dict(
+        json.loads(mapper_metadata.read_bytes().decode("utf-8")))
+    mapper = expression_mapper.ExpressionMapper.from_tflite_bytes(
+        mapper_snapshot.read_bytes(), gnm_version=gnm_specs.GNMMajorVersion.V4, metadata=metadata)
     gnm_head = gnm_numpy.GNM.from_custom_file(local_file(head_basis, ".npz"))
-    model = Path(local_file(mapper_file, ".tflite"))
-    local_file(model.with_name("metadata.json"), ".json")
-    mapper = expression_mapper.ExpressionMapper.from_path(str(model), gnm_version=gnm_specs.GNMMajorVersion.V4)
     metadata = mapper.metadata
     if (gnm_head.major_version != gnm_specs.GNMMajorVersion.V4 or gnm_head.variant.name != "HEAD"
             or mapper.input_dimension != EXPRESSION_DIMENSION or mapper.output_dimension != OPENXR_DIMENSION
@@ -97,12 +207,12 @@ def load_basis_and_mapper(head_basis, mapper_file):
             or tuple(gnm_head.expression_names) != tuple(metadata.input_expression_names)):
         raise ValueError("Installed GNM Head and OpenXR mapper must use the same full v4.0 expression basis.")
     names = tuple(metadata.output_expression_names)
-    if len(names) != OPENXR_DIMENSION or len(set(names)) != OPENXR_DIMENSION:
-        raise ValueError("The OpenXR mapper did not declare all 68 unique output names.")
+    if len(names) != OPENXR_DIMENSION or len(set(names)) != OPENXR_DIMENSION or names != tuple(expected_names):
+        raise ValueError("The loaded OpenXR mapper does not match the exact admitted output names and order.")
     return gnm_head, mapper, names
 
 
-def sample_pose(head_basis, mapper_file, decoder_file, *, label, seed, bindings, cue, rate, length):
+def sample_pose(head_basis, mapper_snapshot, mapper_metadata, decoder_file, *, openxr_names, label, seed, bindings, cue, rate, length):
     """Run the semantic decoder once with an explicit seed and build an authored source."""
     import numpy as np
     from gnm.shape import semantic_sampler
@@ -110,7 +220,7 @@ def sample_pose(head_basis, mapper_file, decoder_file, *, label, seed, bindings,
     validate_clock(rate, length)
     if label not in EXPRESSION_LABELS or type(seed) is not int or not 0 <= seed < 2**64:
         raise ValueError("Select a supported GNM semantic pose and an unsigned 64-bit seed.")
-    _, mapper, names = load_basis_and_mapper(head_basis, mapper_file)
+    _, mapper, names = load_basis_and_mapper(head_basis, mapper_snapshot, mapper_metadata, openxr_names)
     bind_names(names, bindings)
     sampler = semantic_sampler.ExpressionSampler.from_custom_file(local_file(decoder_file, ".npz"))
     labels = tuple(name.upper() for name in sampler.expression_names)
@@ -125,7 +235,7 @@ def sample_pose(head_basis, mapper_file, decoder_file, *, label, seed, bindings,
         raise ValueError("GNM mapper returned an unexpected output layout.")
     track = authored_pose_track(names, bindings, tuple(float(weight) for weight in weights[0]), cue,
                                 rate=rate, length=length)
-    return track, {"sourceRevision": SOURCE_REVISION, "label": label, "seed": str(seed),
+    return track, {"sourceRevision": SOURCE_REVISION, "label": label, "seed": str(seed), "openxrNames": names,
                    "basis": "full-head-v4.0", "dimensions": EXPRESSION_DIMENSION,
                    "coefficients": coefficients[0].tolist(), "eyesObserved": False}
 
@@ -193,9 +303,9 @@ def fit_shot(images, boxes, selected, head, landmark_model, gmr_model):
     return expression[0, :, 0], rotations[0, :, 0], (valid & (precision > 0))[0, :, 0].sum(axis=-1)
 
 
-def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_checkpoint, *,
+def fit_capture(images, frames, head_basis, mapper_snapshot, mapper_metadata, glr_checkpoint, gmr_checkpoint, *, openxr_names,
                 bindings, rate, length, timebase, origin, offset, mirrored, accelerator,
-                glr_preset, minimum_landmarks, capture_eyes, checkpoint_workspace, maximum_gap_ms=80):
+                glr_preset, minimum_landmarks, capture_eyes, checkpoint_workspace, leases, maximum_gap_ms=80):
     """Fit staged RGB frames and selected ROIs. Decoder, scope and model digests are host inputs."""
     import jax
     import numpy as np
@@ -228,10 +338,10 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
         raise ValueError("A shot must be contiguous and at most 240 frames in the initial fitter profile.")
 
     workspace = Path(checkpoint_workspace)
-    glr = verified_checkpoint(glr_checkpoint, GLR_METADATA, GLR_PRESETS[glr_preset], workspace / "glr")
-    gmr_path = verified_checkpoint(gmr_checkpoint, GMR_METADATA, GMR_CHECKPOINT, workspace / "gmr")
+    glr = verified_checkpoint(glr_checkpoint, GLR_METADATA, GLR_PRESETS[glr_preset], workspace / "glr", leases)
+    gmr_path = verified_checkpoint(gmr_checkpoint, GMR_METADATA, GMR_CHECKPOINT, workspace / "gmr", leases)
     device = fitter_device(jax, accelerator)
-    head, mapper, names = load_basis_and_mapper(head_basis, mapper_file)
+    head, mapper, names = load_basis_and_mapper(head_basis, mapper_snapshot, mapper_metadata, openxr_names)
     bind_names(names, bindings)
     gnm_loader.register_fitter_vertex_groups(head)
     landmark_model = landmarks.LandmarkModel.from_custom_dir(glr, accelerator=accelerator)
@@ -275,7 +385,7 @@ def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_che
 
     track, masks = capture_track(observations, names, bindings, rate=rate, length=length, timebase=timebase,
                                  origin=origin, offset=offset, gap_ms=maximum_gap_ms)
-    return track, {"sourceRevision": SOURCE_REVISION, "preset": glr_preset, "accelerator": accelerator,
+    return track, {"sourceRevision": SOURCE_REVISION, "preset": glr_preset, "accelerator": accelerator, "openxrNames": names,
                    "fitterPlatform": device.platform, "glrModelRevision": GLR_REVISION,
                    "glrCheckpointSha256": GLR_PRESETS[glr_preset][1], "gmrModelRevision": GMR_REVISION,
                    "gmrCheckpointSha256": GMR_CHECKPOINT[1],

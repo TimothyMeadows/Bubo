@@ -1,5 +1,16 @@
 using System.Text.Json;
 using Bubo.Performance.Domain;
+using Hephaera.AssetProduction;
+
+if (args is ["gpu-guardian", "run", ..])
+    return await GpuGuardian.Serve(args[2..]);
+if (args is ["--gnm-process-fixture", var processMarker])
+    return await GnmOwnedProcessFixture.Worker(processMarker);
+if (args is ["--gnm-child-fixture"])
+{
+    await Task.Delay(Timeout.InfiniteTimeSpan);
+    return 0;
+}
 
 var assertions = 0;
 void Check(bool condition, string name)
@@ -175,7 +186,11 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400
 
 PerformanceLiveTests.Run(Check, Reject);
 RigPublicationTests.Run(Check, Reject);
-Console.WriteLine($"PASS: {assertions} model-to-performance CPU domain assertions.");
+await GnmDispatchFixtures.Run(Check);
+var streamCli = args is ["--stream-cli", var selectedCli] ? Path.GetFullPath(selectedCli) : null;
+BufferedPerformanceTests.Run(Check, Reject, streamCli);
+Console.WriteLine($"PASS: {assertions} model-to-performance CPU assertions.");
+return 0;
 
 static MemoryStream CreateWave((float Left, float Right)[] samples)
 {

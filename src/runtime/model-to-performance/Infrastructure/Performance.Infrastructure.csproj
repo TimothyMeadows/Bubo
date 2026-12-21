@@ -2,5 +2,6 @@
   <PropertyGroup><AssemblyName>Bubo.Performance.Infrastructure</AssemblyName></PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Application/Performance.Application.csproj" />
+    <InternalsVisibleTo Include="Bubo.Performance.Tests" />
   </ItemGroup>
 </Project>

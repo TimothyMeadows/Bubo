@@ -19,6 +19,7 @@ internal static class PerformanceJson
         RespectNullableAnnotations = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
+    static readonly JsonSerializerOptions CompactOptions = new(Options) { WriteIndented = false };
 
     internal static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
@@ -31,7 +32,8 @@ internal static class PerformanceJson
         return result;
     }
 
-    internal static Packet<T> Load<T>(Workspace workspace, string path, int maximum = MaximumBytes)
+    internal static Packet<T> Load<T>(Workspace workspace, string path, int maximum = MaximumBytes,
+        Action<JsonElement>? validateShape = null)
     {
         ValidatePath(path);
         using var stream = File.OpenRead(workspace.Resolve(path));
@@ -39,16 +41,21 @@ internal static class PerformanceJson
         var bytes = new byte[checked((int)stream.Length)];
         stream.ReadExactly(bytes);
         if (stream.ReadByte() != -1) throw new InvalidOperationException("Performance input changed while being read.");
-        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
-        RejectDuplicates(document.RootElement);
-        var value = document.RootElement.Deserialize<T>(Options)
-            ?? throw new InvalidOperationException("Performance JSON is empty.");
-        return new Packet<T>(new FileIdentity(path, Hash(bytes)), value);
+        return new Packet<T>(new FileIdentity(path, Hash(bytes)), Decode<T>(bytes, validateShape));
     }
 
-    internal static byte[] Encode<T>(T value)
+    internal static T Decode<T>(byte[] bytes, Action<JsonElement>? validateShape = null)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(value, Options);
+        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
+        RejectDuplicates(document.RootElement);
+        validateShape?.Invoke(document.RootElement);
+        return document.RootElement.Deserialize<T>(Options)
+            ?? throw new InvalidOperationException("Performance JSON is empty.");
+    }
+
+    internal static byte[] Encode<T>(T value, bool indented = true)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(value, indented ? Options : CompactOptions);
         if (bytes.Length > MaximumBytes) throw new InvalidOperationException("Performance output byte budget exceeded.");
         return bytes;
     }

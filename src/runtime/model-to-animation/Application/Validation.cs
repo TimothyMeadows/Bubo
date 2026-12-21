@@ -74,11 +74,15 @@ public static class MotionValidation
     public static void Recipe(JsonObject recipe)
     {
         Fields(recipe, "schemaVersion", "profile", "fps", "requiredClips", "rig", "parts", "anchors", "clips", "states", "transitions", "parameters", "effects", "budgets", "review", "provenance", "coordinateSystem", "preparation");
-        if (recipe["schemaVersion"]?.GetValue<int>() != 1 || Text(recipe, "profile") is not ("skinned" or "articulated" or "rigid" or "mechanical-assembly"))
+        var version = Integer(recipe, "schemaVersion", 1, 2);
+        var profile = Text(recipe, "profile");
+        if (profile is not ("skinned" or "articulated" or "rigid" or "mechanical-assembly"))
             throw new InvalidOperationException("Unknown motion recipe/profile");
         Integer(recipe, "fps", 1, 120);
         if (recipe["rig"] is not JsonObject || recipe["budgets"] is not JsonObject budget || recipe["review"] is not JsonObject review)
             throw new InvalidOperationException("Rig, budgets and review objects required");
+        if (version == 2 && (profile == "mechanical-assembly" || Text(recipe["rig"]!.AsObject(), "mode") != "preserve"))
+            throw new InvalidOperationException("Version 2 morph recipes preserve a non-mechanical rig");
         foreach (var key in new[] { "requiredClips", "parts", "anchors", "clips", "states", "transitions", "parameters", "effects" })
             _ = Array(recipe, key);
         if (Text(recipe, "profile") == "mechanical-assembly")
@@ -154,7 +158,7 @@ public static class MotionValidation
             var last = Integer(clip, "endFrame", first + 1, 1_000_000);
             if ((last - first) / (double)recipe["fps"]!.GetValue<int>() > budget["maxClipSeconds"]!.GetValue<double>())
                 throw new InvalidOperationException("Clip duration exceeds budget");
-            _ = Array(clip, "channels");
+            ValidateMorphChannels(Array(clip, "channels"), version, first, last);
             if (Text(recipe, "profile") != "mechanical-assembly" && Array(clip, "channels").Any(channel => channel?["target"]?["rig"] is not null))
                 throw new InvalidOperationException("Qualified owned-rig targets require mechanical-assembly");
             _ = Array(clip, "markers");
@@ -165,6 +169,66 @@ public static class MotionValidation
         _ = Array(review, "cameras");
         NoExcludedProviders(recipe);
     }
+
+    static void ValidateMorphChannels(JsonArray channels, int version, int first, int last)
+    {
+        var owners = new HashSet<(string Node, string Key, string Target)>();
+        foreach (var item in channels)
+        {
+            var channel = item!.AsObject();
+            var target = channel["target"] as JsonObject;
+            if (channel["property"]?.GetValue<string>() != "shapeKeyWeight")
+            {
+                if (target is not null && (target.ContainsKey("shapeKey") || target.ContainsKey("key")))
+                    throw new InvalidOperationException("Morph identities require a version 2 shapeKeyWeight channel");
+                if (version == 2) ValidateTransformFrames(Array(channel, "keyframes"), first, last);
+                continue;
+            }
+            if (version != 2 || target is null)
+                throw new InvalidOperationException("Only version 2 motion recipes admit morph channels");
+            Fields(channel, "target", "property", "keyframes", "neutral", "minimum", "maximum", "interpolation");
+            Fields(target, "node", "key", "shapeKey");
+            var owner = (Text(target, "node"), Text(target, "key"), Text(target, "shapeKey"));
+            if (new[] { owner.Item1, owner.Item2, owner.Item3 }.Any(name => name.Length > 128 || name.Any(char.IsControl))
+                || owner.Item3 == "Basis" || !owners.Add(owner) || Text(channel, "interpolation") != "LINEAR")
+                throw new InvalidOperationException("Invalid, duplicate or unsupported morph binding");
+            var min = Number(channel, "minimum", -10, 10);
+            var max = Number(channel, "maximum", min, 10);
+            _ = Number(channel, "neutral", min, max);
+            var keys = Array(channel, "keyframes");
+            if (min >= max || keys.Count is < 2 or > 10000)
+                throw new InvalidOperationException("Invalid morph range or key count");
+            var previous = -1;
+            foreach (var key in keys)
+            {
+                if (key is not JsonArray { Count: 2 } pair || pair[0] is not JsonValue frameValue
+                    || !frameValue.TryGetValue<int>(out var frame) || frame < first || frame > last || frame <= previous
+                    || pair[1] is not JsonValue weight || weight.GetValueKind() != JsonValueKind.Number
+                    || !weight.TryGetValue<double>(out var amount) || !double.IsFinite(amount) || amount < min || amount > max)
+                    throw new InvalidOperationException("Morph keys require ordered in-range frames and scalar weights");
+                previous = frame;
+            }
+            if (keys[0]![0]!.GetValue<int>() != first || previous != last)
+                throw new InvalidOperationException("Morph keys must cover both declared endpoints");
+        }
+    }
+
+    static void ValidateTransformFrames(JsonArray keys, int first, int last)
+    {
+        if (keys.Count < 2)
+            throw new InvalidOperationException("Version 2 transform channels require two or more keys");
+        var previous = first - 1;
+        foreach (var key in keys)
+        {
+            if (key is not JsonArray { Count: 2 } pair || pair[0] is not JsonValue value
+                || !value.TryGetValue<int>(out var frame) || frame <= previous || frame > last)
+                throw new InvalidOperationException("Version 2 transform keys require strictly increasing, in-range integer frames");
+            previous = frame;
+        }
+        if (keys[0]![0]!.GetValue<int>() != first || previous != last)
+            throw new InvalidOperationException("Version 2 transform keys must cover both declared endpoints");
+    }
+
     public static JsonObject Glb(string absolutePath, long maximumBytes = 1073741824)
     {
         var size = new FileInfo(absolutePath).Length;

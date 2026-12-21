@@ -73,6 +73,8 @@ public sealed partial class Pipeline
         if (operation == "retarget")
         {
             if (m.Profile == "mechanical-assembly") throw new InvalidOperationException("Mechanical assembly does not admit single-target FK retargeting");
+            if (effectiveRecipe["schemaVersion"]!.GetValue<int>() == 2)
+                throw new InvalidOperationException("Version 2 morph recipes require explicit named channels and do not use FK retarget");
             var motion = Relative(w, Need("motion-source"));
             _ = MotionValidation.Glb(w.Resolve(motion));
             var mapping = Relative(w, Need("mapping"));
@@ -109,7 +111,7 @@ public sealed partial class Pipeline
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            var bundle = CopyBundle(stage);
+            var bundle = CopyBundle(stage, effectiveRecipe["schemaVersion"]!.GetValue<int>() == 2);
             await CheckBlender(stage.Attempt, cancellation);
             var input = priorMotion is not null ? priorMotion.Artifacts["blend"] : name == "inspect" || name == "prepare" ? m.Model : name == "review" ? Artifact("export", "glb") : Artifact(Order[index - 1], "blend");
             if (name == "motion")
@@ -158,7 +160,10 @@ public sealed partial class Pipeline
             else w.Save(jobPath, job);
             stage.Inputs[jobPath] = HashFile(jobPath);
             if(m.Profile=="mechanical-assembly")_=MechanicalSdk(cancellation);
-            await native.Run(m.Blender, ["--factory-startup", "--background", "--disable-autoexec", "--python-exit-code", "1", "--python", w.Resolve(bundle + "/motion.py"), "--", "--job", w.Resolve(jobPath)], w.Root, w.Resolve(stage.Attempt + "/process.log"), Budget["timeoutSeconds"]!.GetValue<int>(), cancellation, (long)Budget["maxLogBytes"]!.GetValue<double>());
+            string[] invocation = ["--factory-startup", "--background", "--disable-autoexec", "--python-exit-code", "1", "--python", w.Resolve(bundle + "/motion.py"), "--", "--job", w.Resolve(jobPath)];
+            if (stage.Inputs.TryGetValue(bundle + "/scripts.json", out var scriptInventoryHash))
+                invocation = [.. invocation, "--scripts-sha256", scriptInventoryHash];
+            await native.Run(m.Blender, invocation, w.Root, w.Resolve(stage.Attempt + "/process.log"), Budget["timeoutSeconds"]!.GetValue<int>(), cancellation, (long)Budget["maxLogBytes"]!.GetValue<double>());
             if(m.Profile=="mechanical-assembly")_=MechanicalSdk(cancellation);
             var result = LoadObject(stage.Attempt + "/result.json");
             if (Text(result, "schemaVersion") != "hephaera-motion-stage/v1" || Text(result, "operation") != operation || Text(result, "profile") != m.Profile || Text(result, "inputSha256") != HashFile(input))
@@ -267,24 +272,36 @@ public sealed partial class Pipeline
             ["state"] = System.Text.Json.JsonSerializer.SerializeToNode(stage, Workspace.Json)
         });
     }
-    string CopyBundle(Stage stage)
+    string CopyBundle(Stage stage, bool mixed)
     {
         var directory = Path.Combine(Baseline, "resources/model-to-animation/blender");
         var manifest = Path.Combine(directory, "scripts.json");
         if (!File.Exists(manifest))
             throw new InvalidOperationException("Missing audited motion script manifest");
-        RejectLinks(directory);
-        var spec = JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
-        if (spec["schemaVersion"]?.GetValue<int>() != 1 || spec["files"] is not JsonObject files || files.Count is < 1 or > 20 || files["motion.py"] is null)
+        RejectLinks(manifest);
+        var inventory = File.ReadAllBytes(manifest);
+        var spec = JsonNode.Parse(inventory)!.AsObject();
+        if (spec["schemaVersion"]?.GetValue<int>() != 1 || spec["files"] is not JsonObject files || files.Count is < 1 or > 20
+            || files["motion.py"] is null || mixed && files["performance_glb.py"] is null)
             throw new InvalidOperationException("Invalid audited script inventory");
         var destination = stage.Attempt + "/scripts";
         Directory.CreateDirectory(w.ResolveWrite(destination));
-        stage.ExternalInputs[manifest] = w.HashFile(manifest);
+        var manifestHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(inventory));
+        stage.ExternalInputs[manifest] = manifestHash;
+        if (mixed)
+        {
+            var target = destination + "/scripts.json";
+            using var copy = new FileStream(w.ResolveWrite(target), FileMode.CreateNew);
+            copy.Write(inventory);
+            stage.Inputs[target] = manifestHash;
+        }
         foreach (var pair in files)
         {
             if (!Regex.IsMatch(pair.Key, "^[a-z][a-z0-9_]*\\.py$"))
                 throw new InvalidOperationException("Script manifest must contain fixed local Python basenames");
-            var source = Path.Combine(directory, pair.Key);
+            var source = pair.Key == "performance_glb.py"
+                ? Path.Combine(Baseline, "resources/model-to-performance/blender/performance_glb.py")
+                : Path.Combine(directory, pair.Key);
             RejectLinks(source);
             var expected = pair.Value!.GetValue<string>();
             MotionValidation.Hash(expected);
@@ -329,7 +346,8 @@ public sealed partial class Pipeline
     }
     void ValidatePackage(JsonObject package, Stage stage)
     {
-        if (Text(package, "schemaVersion") != "hephaera-motion-package/v1" || Text(package, "profile") != m.Profile)
+        var version = Recipe["schemaVersion"]!.GetValue<int>();
+        if (Text(package, "schemaVersion") != $"hephaera-motion-package/v{version}" || Text(package, "profile") != m.Profile)
             throw new InvalidOperationException("Wrong motion package profile/schema");
         NoExcludedProviders(package);
         foreach (var key in new[] { "coordinateSystem", "rig", "provenance", "budgets" })
@@ -374,6 +392,13 @@ public sealed partial class Pipeline
             var matches = exported.Where(item => item["name"]?.GetValue<string>() == action || item["name"]?.GetValue<string>() == Text(clip, "id")).ToArray();
             if (matches.Length != 1 || matches[0]["channels"] is not JsonArray channels || channels.Count == 0 || matches[0]["samplers"] is not JsonArray samplers || samplers.Count == 0)
                 throw new InvalidOperationException("Declared clip is not a real uniquely bound GLB animation: " + action);
+            if (version == 2)
+            {
+                ValidateMorphBindings(clip, declared, channels, glb);
+                ValidateTransformBindings(declared, channels, glb);
+            }
+            else if (channels.Any(channel => channel?["target"]?["path"]?.GetValue<string>() == "weights"))
+                throw new InvalidOperationException("Version 1 motion packages must use transform animation only");
             if (m.Profile == "mechanical-assembly")
             {
                 var names = Array(glb,"nodes").Select(node=>Text(node!.AsObject(),"name")).ToArray();
@@ -403,5 +428,75 @@ public sealed partial class Pipeline
                 throw new InvalidOperationException("Export changed semantic runtime binding: " + key);
         if (package["engine"] is not null && !JsonNode.DeepEquals(package["engine"], m.Engine))
             throw new InvalidOperationException("Package conflicts with effective engine");
+    }
+
+    static void ValidateTransformBindings(JsonObject declared, JsonArray channels, JsonObject glb)
+    {
+        var nodes = Array(glb, "nodes");
+        var joints = (glb["skins"]?.AsArray() ?? []).SelectMany(skin => Array(skin!.AsObject(), "joints"))
+            .Select(joint => joint!.GetValue<int>()).ToHashSet();
+        var actual = channels.Select(channel => channel!["target"]!.AsObject())
+            .Select(target => (Node: Integer(target, "node", 0, nodes.Count - 1), Path: Text(target, "path")))
+            .ToLookup(item => (Text(nodes[item.Node]!.AsObject(), "name"), item.Path, Bone: joints.Contains(item.Node)));
+        foreach (var channel in Array(declared, "channels").Select(item => item!.AsObject()))
+        {
+            var property = Text(channel, "property");
+            if (property == "shapeKeyWeight") continue;
+            var target = channel["target"]!.AsObject();
+            var name = target["node"]?.GetValue<string>() ?? Text(target, "bone");
+            var path = property switch { "location" => "translation", "rotation_quaternion" => "rotation", "scale" => "scale",
+                _ => throw new InvalidOperationException("Unsupported mixed motion transform property") };
+            if (actual[(name, path, target["bone"] is not null)].Count() != 1)
+                throw new InvalidOperationException("Mixed motion GLB lost or duplicated a declared transform binding: " + name + "." + property);
+        }
+    }
+
+    static void ValidateMorphBindings(JsonObject clip, JsonObject declared, JsonArray channels, JsonObject glb)
+    {
+        var weightNodes = channels.Where(channel => channel?["target"]?["path"]?.GetValue<string>() == "weights")
+            .Select(channel => channel!["target"]!["node"]!.GetValue<int>()).ToArray();
+        if (weightNodes.Distinct().Count() != weightNodes.Length)
+            throw new InvalidOperationException("Motion GLB duplicates a morph weight channel");
+        var bindings = Array(clip, "morphBindings");
+        var nodes = Array(glb, "nodes");
+        var meshes = Array(glb, "meshes");
+        var expected = new HashSet<(int Node, int Primitive, int Target)>();
+        var expectedNodes = new HashSet<int>();
+        foreach (var value in Array(declared, "channels").Select(item => item!.AsObject())
+                     .Where(channel => Text(channel, "property") == "shapeKeyWeight"))
+        {
+            var source = value["target"]!.AsObject();
+            var sourceNode = Text(source, "node");
+            var sourceKey = Text(source, "key");
+            var targetName = Text(source, "shapeKey");
+            var matches = nodes.Select((item, index) => (item, index))
+                .Where(row => row.item?["name"]?.GetValue<string>() == sourceNode).ToArray();
+            if (matches.Length != 1 || !weightNodes.Contains(matches[0].index))
+                throw new InvalidOperationException("Motion GLB lost a declared morph owner");
+            var index = matches[0].index;
+            _ = expectedNodes.Add(index);
+            var meshIndex = Integer(matches[0].item!.AsObject(), "mesh", 0, meshes.Count - 1);
+            var mesh = meshes[meshIndex]!.AsObject();
+            var names = Array(mesh["extras"]!.AsObject(), "targetNames");
+            var targets = names.Select((item, target) => (item, target)).Where(row => row.item?.GetValue<string>() == targetName).ToArray();
+            if (targets.Length != 1)
+                throw new InvalidOperationException("Motion GLB lost or duplicated the named morph target");
+            var targetIndex = targets[0].target;
+            var primitives = Array(mesh, "primitives");
+            for (var primitive = 0; primitive < primitives.Count; primitive++)
+            {
+                var rows = bindings.Select(item => item!.AsObject()).Where(row =>
+                    Integer(row, "node", 0, nodes.Count - 1) == index && row["primitive"]!.GetValue<int>() == primitive &&
+                    row["targetIndex"]!.GetValue<int>() == targetIndex).ToArray();
+                if (!expected.Add((index, primitive, targetIndex)) || rows.Length != 1 ||
+                    Array(primitives[primitive]!.AsObject(), "targets").Count != names.Count ||
+                    rows[0]["mesh"]!.GetValue<int>() != meshIndex || Text(rows[0], "sourceNode") != sourceNode ||
+                    Text(rows[0], "key") != sourceKey || Text(rows[0], "shapeKey") != targetName ||
+                    new[] { "neutral", "minimum", "maximum" }.Any(key => !JsonNode.DeepEquals(rows[0][key], value[key])))
+                    throw new InvalidOperationException("Motion package changed declared per-primitive morph ownership");
+            }
+        }
+        if (!expectedNodes.SetEquals(weightNodes) || expected.Count != bindings.Count)
+            throw new InvalidOperationException("Motion package contains an unowned morph binding or weight track");
     }
 }

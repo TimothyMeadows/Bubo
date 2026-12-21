@@ -37,9 +37,9 @@ def main():
     capability = run("capabilities", "--api-version", "2")
     assert "model-to-performance" in capability["workflows"]
     assert capability["apiVersions"] == [2] and "media" in capability["workflows"]
-    assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression"}
-    assert not any(backend["qualified"] or backend["installed"] for backend in capability["performance"]["backends"])
-    assert {"compose", "speech"} <= set(capability["performance"]["operations"])
+    assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression", "gnm-head", "gnm-prediction"}
+    assert not any(backend[key] for backend in capability["performance"]["backends"] for key in ("qualified", "installed", "verified", "smokeTested"))
+    assert {"compose", "speech", "poses", "capture"} <= set(capability["performance"]["operations"])
     assert run("capabilities", "--api-version", "1", expected="Explicit --api-version 2")["apiVersion"] == 2
 
     parent = ROOT / ".bubo/performance-cli"
@@ -112,6 +112,16 @@ def main():
                     "map": track, "clock": clock, "playableStart": "0", "playableEnd": "24000"}
         invoke("speech", speech=no_local, expected="explicit full-art LOCAL media policy")
         invoke("setup", speech=no_local, expected="operation-inapplicable fields")
+        gnm = {"backend": "gnm-head", "source": track, "installation": track, "authorization": track, "terms": track}
+        invoke("poses", gnm=gnm, expected="full-art LOCAL media policy")
+        invoke("capture", gnm=gnm, expected="full-art LOCAL media policy")
+        invoke("poses", expected="operation-inapplicable fields")
+        invoke("poses", gnm=gnm, speech=no_local, expected="operation-inapplicable fields")
+        invoke("setup", gnm=gnm, expected="operation-inapplicable fields")
+        invoke("setup", gnm=None, expected="no explicitly null fields")
+        invoke("setup", stream=None, expected="no explicitly null fields")
+        invoke("capture", gnm=gnm, extra=("--execute",), expected="Unknown or inapplicable option")
+        gnm_producer_admission(project, context, policy, clock, admit, save, invoke)
         invoke("init", recipe=recipe, output=version.replace("/fixture/", "/another/"), expected="actual task")
         assert not (project / version).exists()
         init = invoke("init", recipe=recipe, output=version)
@@ -129,6 +139,11 @@ def main():
         assert any(key["tick"] == "6001" and key["value"] == 0.8 for key in curves["channels"][0]["keys"])
         assert curves["channels"][0]["keys"][-1] == {"tick": "24000", "value": 0.15}
         assert invoke("validate", manifest=manifest) == composed
+        probes = admit(save("inputs/contact-probes.json", {}))
+        invoke("contact-qa", manifest=manifest, expected="missing or operation-inapplicable fields")
+        invoke("contact-qa", manifest=manifest, contactProbes=probes, expected="missing or operation-inapplicable fields")
+        invoke("contact-qa", manifest=manifest, contactProbes=probes, bakeReceipt=probes, expected="exact original bake receipt")
+        invoke("status", manifest=manifest, contactProbes=probes, expected="operation-inapplicable fields")
         initial_curves = curves_file.read_bytes()
         curves_file.write_bytes(initial_curves + b"\n")
         invoke("validate", manifest=manifest, expected="saved performance composition differs")
@@ -160,6 +175,56 @@ def main():
             native_fixture(options.blender.resolve(), project, context, references, admit, save, ref, invoke)
         else:
             print("NOT RUN: protected Blender 4.5 production path requires --blender with an exact local executable.")
+
+
+def gnm_producer_admission(project, context, policy, clock, admit, save, invoke):
+    original_context = dict(context)
+    shared = ".hephaera/.cache/local-media/shared-state"
+    state = ".hephaera/.cache/tasks/fixture/performance-inference"
+    prefix = "inputs/gnm"
+    head = save(prefix + "/head.npz", {"fixture": "head"})
+    mapper = save(prefix + "/model.tflite", {"fixture": "one mapper"})
+    other_mapper = save(prefix + "/alternative.tflite", {"fixture": "compatible mapper"})
+    decoder = save(prefix + "/decoder.npz", {"fixture": "decoder"})
+    output_names = ["eyes_closed_l", *[f"fixture_{index}" for index in range(67)]]
+    layout = {"gnm_shape_version": "V4_0", "gnm_shape_variant": "HEAD", "input_dimension": 383, "output_dimension": 68,
+              "input_expression_names": [f"input_{index}" for index in range(383)], "output_expression_names": output_names}
+    metadata = save(prefix + "/metadata.json", layout)
+    install = {"schemaVersion": "bubo-gnm-installation/v1", "sourceRevision": "c665e65c75c016c48e118fa160d2d3db5fcf3de4",
+               "target": "win-x64", "backend": "gnm-head", "modelId": "fixture", "pythonVersion": "3.12.1",
+               "toolRoot": prefix, "python": head, "sitePackages": prefix + "/site", "notices": metadata,
+               "models": {"headBasis": head, "mapper": mapper, "decoder": decoder},
+               "files": [head, decoder, mapper, metadata, other_mapper]}
+    original = admit(save(prefix + "/installation.json", install))
+    replacement = admit(save(prefix + "/replacement.json", {**install, "models": {**install["models"], "mapper": other_mapper}}))
+    expires = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    terms = admit(save(prefix + "/terms.json", {"schemaVersion": "bubo-gnm-terms/v1", "task": "fixture",
+                  "purpose": "local-gnm-inference", "backend": "gnm-head", "modelId": "fixture", "installation": original,
+                  "sharedState": shared, "expiresAt": expires, "authorized": True, "maximumAttempts": 1}), "rights")
+
+    def selection(provider):
+        source = admit(save(prefix + "/source.json", {"schemaVersion": "bubo-gnm-source/v1", "clock": clock,
+                            "bindings": [{"providerName": provider, "semanticId": "lid-left", "neutral": 0}],
+                            "pose": {"label": "WINK_LEFT", "seed": "1",
+                                     "cue": [{"tick": "0", "value": 0}, {"tick": clock["length"], "value": 1}]}}))
+        authorization = admit(save(prefix + "/authorization.json", {"schemaVersion": "bubo-gnm-source-authorization/v1",
+                              "task": "fixture", "purpose": "model-to-performance", "scope": "gnm-pose",
+                              "source": source, "expiresAt": expires, "authorized": True}), "rights")
+        return {"backend": "gnm-head", "source": source, "authorization": authorization, "installation": original, "terms": terms}
+
+    context.update(roots={**context["roots"], "state": state, "mediaState": shared},
+                   policy={**context["policy"], "pipeline": "LOCAL", "media": policy},
+                   budgets={**context["budgets"], "maxPrivateBytes": 268435456})
+    try:
+        selected = selection("eyes_closed_l")
+        invoke("poses", gnm={**selected, "installation": replacement}, expected="terms must bind the exact installation")
+        invoke("poses", gnm=selection("unknown_face_control"), expected="exact controls from the authorized OpenXR mapper")
+        save(metadata["path"], {**layout, "output_expression_names": output_names[::-1]})
+        invoke("poses", gnm=selection("eyes_closed_l"), expected="reference digest changed")
+        assert not (project / state / "gnm").exists(), "Rejected producer substitutions must never start a native attempt."
+        print("PASS: protected GNM CLI rejects compatible mapper and channel-order substitutions before native inference.")
+    finally:
+        context.update(original_context)
 
 
 def native_fixture(blender, project, context, references, admit, save, ref, invoke):

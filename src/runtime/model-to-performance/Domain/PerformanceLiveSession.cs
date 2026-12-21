@@ -23,10 +23,23 @@ public sealed class PerformanceLiveSession
     readonly long openedAt;
     Face? held;
     long position, written, solverRead, playbackRead, lastFace = -1, sequence;
-    bool started, flushed, retired;
+    bool started, flushed, retired, closed;
 
     public PerformanceLiveSession(Guid session, long generation, LivePerformanceLimits limits,
         ReadOnlySpan<float> neutral, TimeProvider? clock = null)
+    {
+        ValidateProfile(session, generation, limits, neutral);
+        Session = session;
+        Generation = generation;
+        this.limits = limits;
+        this.clock = clock ?? TimeProvider.System;
+        openedAt = this.clock.GetTimestamp();
+        this.neutral = neutral.ToArray();
+        audio = new float[checked(limits.Capacity * limits.AudioChannels)];
+        future = new Queue<Face>(limits.FacialCapacity);
+    }
+
+    public static void ValidateProfile(Guid session, long generation, LivePerformanceLimits limits, ReadOnlySpan<float> neutral)
     {
         ArgumentNullException.ThrowIfNull(limits);
         if (session == Guid.Empty || generation < 1 || limits.Rate is < 8_000 or > 192_000
@@ -48,14 +61,6 @@ public sealed class PerformanceLiveSession
         if (limits.Capacity < Math.Min(latestStartupBlockEnd, limits.MaximumFrames))
             throw new ArgumentException("The audio buffer cannot admit the entire block that reaches the selected startup look-ahead.");
         CheckNormalized(neutral);
-        Session = session;
-        Generation = generation;
-        this.limits = limits;
-        this.clock = clock ?? TimeProvider.System;
-        openedAt = this.clock.GetTimestamp();
-        this.neutral = neutral.ToArray();
-        audio = new float[checked(limits.Capacity * limits.AudioChannels)];
-        future = new Queue<Face>(limits.FacialCapacity);
     }
 
     public Guid Session { get; }
@@ -187,8 +192,10 @@ public sealed class PerformanceLiveSession
         lock (sync)
         {
             if (session != Session || generation != Generation) return false;
-            if (Active(session, generation) && (!flushed || position != written))
+            if (!Active(session, generation)) return closed;
+            if (!flushed || position != written)
                 throw new InvalidOperationException("Flush and drain the live line before closing, or cancel it.");
+            closed = true;
             Retire();
             return true;
         }

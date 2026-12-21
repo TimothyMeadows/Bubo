@@ -7,8 +7,22 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
-    IPerformanceAuthoring authoring, IPerformanceSpeech speech)
+    IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm)
 {
+    public PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
+        IPerformanceAuthoring authoring, IPerformanceSpeech speech)
+        : this(workspace, context, buildSha256, authoring, speech, UnavailableGnm.Instance)
+    {
+    }
+
+    sealed class UnavailableGnm : IPerformanceGnm
+    {
+        internal static readonly UnavailableGnm Instance = new();
+
+        public Task<GnmWorkerResult> Generate(GnmNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+            => Task.FromException<GnmWorkerResult>(new InvalidOperationException("No protected GNM worker is configured for this performance receiver."));
+    }
+
     const string ManifestName = "manifest.json";
     const string CompositionDirectory = "composition";
     const string CurvesName = "curves.json";
@@ -24,15 +38,21 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["request"] = "bubo-performance-request/v1", ["recipe"] = "bubo-performance-recipe/v1",
             ["manifest"] = ManifestSchema, ["rig"] = "bubo-face-rig/v1", ["track"] = "bubo-face-track/v1",
-            ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema
+            ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
+            ["contactProbes"] = "bubo-performance-contact-probes/v1"
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
+        ["bufferedPlayback"] = new JsonObject
+        {
+            ["operation"] = "stream", ["profile"] = "prepared-mono-pcm", ["transport"] = "local-named-pipe",
+            ["endpointPrefix"] = BufferedPerformancePipe.EndpointPrefix, ["providerInference"] = false
+        },
         ["backends"] = new JsonArray(new JsonObject
         {
             ["id"] = "audio2face-3d-regression", ["operation"] = "speech", ["installed"] = false,
             ["verified"] = false, ["smokeTested"] = false, ["qualified"] = false,
             ["requires"] = "Explicit local installation and terms, selected auditable WAV, CUDA 12.8–12.9 and TensorRT 10.13–10.x."
-        }),
+        }, GnmCapability("gnm-head", "poses"), GnmCapability("gnm-prediction", "capture")),
         ["importedTrackModes"] = new JsonArray(Mixer.Modes.Select(static mode => (JsonNode?)JsonValue.Create(mode)).ToArray()),
         ["requiredFeatures"] = new JsonArray("full-art-host-context", "immutable-performance-inputs", "signed-decimal-ticks"),
         ["platformLimits"] = new JsonObject
@@ -42,6 +62,13 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["blenderMaxDurationSeconds"] = NativeDurationSeconds, ["blenderMaxCurveKeys"] = NativeCurveKeyLimit,
             ["portableMaxBindings"] = PortableBindingLimit
         }
+    };
+
+    static JsonObject GnmCapability(string backend, string operation) => new()
+    {
+        ["id"] = backend, ["operation"] = operation, ["installed"] = false, ["verified"] = false, ["smokeTested"] = false,
+        ["qualified"] = false, ["sourceRevision"] = GnmSourceRevision, ["target"] = "win-x64", ["sharedMediaState"] = GnmSharedState,
+        ["requires"] = "Exact local Python 3.12 and model closure, current source authority and terms, shared state and owned native memory limits."
     };
 
     public async Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation)
@@ -55,7 +82,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
                 throw new InvalidOperationException("Performance requires a current resolved engine " + field + ".");
         cancellation.ThrowIfCancellationRequested();
         var registered = context.HashReference(requestPath, "input");
-        var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestPath, 65_536);
+        var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestPath, 65_536, PerformanceRequests.ValidateShape);
         if (request.Identity.Sha256 != registered)
             throw new InvalidOperationException("Performance dispatch request changed after protected admission.");
         PerformanceRequests.Validate(request.Value, operation);
@@ -63,8 +90,10 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             "doctor" or "setup" => Diagnostics(operation),
             "speech" => await GenerateSpeech(request.Value, cancellation),
+            "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
+            "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
             "init" => Initialize(request.Value, cancellation),
-            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" =>
+            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" or "contact-qa" =>
                 await ExecuteStage(request.Value, cancellation),
             _ => throw new InvalidOperationException("Unsupported performance operation.")
         };
@@ -137,6 +166,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             return await PrepareRig(request, manifest, inputs, cancellation);
         if (request.Operation == "bake")
             return await Bake(request, manifest, inputs, curves, completedBake, cancellation);
+        if (request.Operation == "contact-qa")
+            return await MeasureContact(request, manifest, inputs, curves, cancellation);
         if (request.Operation is "export" or "verify-package" || completedBake && request.Operation is ("status" or "validate"))
             return VerifyBaked(manifestRef, manifest, inputs, curves, ReadBakeReceipt(manifest, request.BakeReceipt), cancellation);
         if (rigExists && request.Operation is ("status" or "validate"))

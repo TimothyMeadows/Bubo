@@ -5,9 +5,11 @@ import math
 
 from core import all_curves, digest, identity, inventory, meshes, objects, read_glb, relative, save_json
 from authoring import activate, analyze_clips, reset_pose
+from morph_motion import (REST, SLOTS, compare_import_transforms, mixed, morph_channels, owner_handle, register_rest, rest_values,
+                          target_on, verify_portable)
 
 
-def restore_imported_actions(recipe):
+def restore_imported_actions(recipe, imported=None, verified=None, transforms=None):
     import bpy
     from authoring import remember_rest
     for clip in recipe["clips"]:
@@ -15,12 +17,42 @@ def restore_imported_actions(recipe):
         if action is None:
             raise ValueError("Independent re-import lost an expected action")
         owners = []
+        slots = []
         for obj in objects():
             if not obj.animation_data:
                 continue
             if obj.animation_data.action == action or any(strip.action == action for track in obj.animation_data.nla_tracks for strip in track.strips):
                 owners.append(obj.name)
-        if not owners or not list(all_curves(action)):
+                if mixed(recipe):
+                    slots.append({"node": obj.name, "key": None, "slot": owner_handle(obj, action)})
+        if mixed(recipe):
+            importer, imported_meshes = imported
+            compare_import_transforms(importer, action, transforms[clip["id"]], recipe["fps"])
+            mesh_slots = {}
+            for channel in morph_channels(clip):
+                binding = next(item for item in verified[clip["id"]] if item["sourceNode"] == channel["target"]["node"]
+                               and item["shapeKey"] == channel["target"]["shapeKey"])
+                obj = imported_meshes.get(binding["node"])
+                if obj is None:
+                    raise ValueError("Fresh import lost the exact GLB morph node and mesh binding")
+                register_rest(obj, channel, imported=True)
+                owner, key, path = target_on(obj, channel, imported=True)
+                handle = owner_handle(owner, action)
+                if handle is None or key != owner.key_blocks[binding["targetIndex"] + 1]:
+                    raise ValueError("Fresh import lost the exact Key slot or shape target order")
+                curves = [curve for layer in action.layers for strip in layer.strips for bag in strip.channelbags
+                          if bag.slot_handle == handle for curve in bag.fcurves if curve.data_path == path]
+                if len(curves) != 1:
+                    raise ValueError("Fresh import lost the exact morph scalar F-curve")
+                keys = channel["keyframes"]
+                samples = keys + [[(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] for a, b in zip(keys, keys[1:])]
+                if any(abs(curves[0].evaluate(action.frame_range[0] + frame - clip["startFrame"]) - weight) > .001
+                       for frame, weight in samples):
+                    raise ValueError("Fresh import changed the sampled morph weights")
+                mesh_slots[obj.name] = {"node": obj.name, "key": owner.name, "slot": handle, "sourceNode": binding["sourceNode"]}
+            slots.extend(mesh_slots.values())
+            action[SLOTS] = json.dumps(slots)
+        if not (owners or slots) or not list(all_curves(action)):
             raise ValueError("Re-imported action has no real bindings")
         action["hephaera_clip_id"] = clip["id"]
         action["hephaera_owners"] = json.dumps(owners)
@@ -40,7 +72,15 @@ def snapshot(frame, clip):
     activate(clip)
     bpy.context.scene.frame_set(math.floor(frame), subframe=frame - math.floor(frame))
     bpy.context.view_layer.update()
-    return {obj.name: (obj.matrix_basis.copy(), {bone.name: bone.matrix_basis.copy() for bone in obj.pose.bones} if obj.type == "ARMATURE" else {}) for obj in objects() if obj.type not in ("CAMERA", "LIGHT")}
+    result = {}
+    for obj in objects():
+        if obj.type in ("CAMERA", "LIGHT"):
+            continue
+        bones = {bone.name: bone.matrix_basis.copy() for bone in obj.pose.bones} if obj.type == "ARMATURE" else {}
+        owner = obj.data.shape_keys if obj.type == "MESH" else None
+        shapes = {name: owner.key_blocks[name].value for name in rest_values(owner)} if owner and REST in owner else {}
+        result[obj.name] = (obj.matrix_basis.copy(), bones, shapes)
+    return result
 
 
 def apply_blend(first, second, fraction):
@@ -50,6 +90,8 @@ def apply_blend(first, second, fraction):
         obj.matrix_basis = first[name][0].lerp(second[name][0], fraction)
         for bone in first[name][1]:
             obj.pose.bones[bone].matrix_basis = first[name][1][bone].lerp(second[name][1][bone], fraction)
+        for shape, value in first[name][2].items():
+            obj.data.shape_keys.key_blocks[shape].value = value * (1 - fraction) + second[name][2][shape] * fraction
     bpy.context.view_layer.update()
 
 
@@ -59,7 +101,7 @@ def proof_times(clip, fps):
     return sorted(set(min(value, duration) for value in values))
 
 
-def review(job, root, source, output, recipe):
+def review(job, root, source, output, recipe, imported=None):
     import bpy
     from mathutils import Vector
     if source.suffix.lower() != ".glb":
@@ -69,7 +111,8 @@ def review(job, root, source, output, recipe):
         from mechanical import approved_numerics, compare_runtime, verify_portable_geometry
         compare_runtime(job["mechanicalHandoff"]["bindings"], document, job["mechanicalHandoff"]["components"], approved_numerics(root,job["mechanicalHandoff"],job["mechanicalMetadata"]))
         verify_portable_geometry(root, source, job["mechanicalHandoff"], recipe)
-    restore_imported_actions(recipe)
+    verified, transforms = verify_portable(source, recipe, job["scriptsSha256"]) if mixed(recipe) else (None, None)
+    restore_imported_actions(recipe, imported, verified, transforms)
     clips = analyze_clips(recipe)
     measured = inventory(recipe, recipe["profile"] == "skinned")
     review_spec = recipe["review"]
@@ -180,6 +223,9 @@ def review(job, root, source, output, recipe):
                 packet["frames"].append({**render_frame(output/"f"/("t"+str(index).zfill(3)),sample,view),"time":fraction*transition["duration"]})
         packets.append(packet)
     data = {"schemaVersion":"hephaera-motion-review/v1","asset":job["asset"],"profile":recipe["profile"],"inputSha256":digest(source),"frameCount":len(artifacts),"requestedFrameCount":requested,"renderer":review_spec["renderer"],"previewFps":review_spec["fps"],"resolution":review_spec["resolution"],"cameras":cameras,"fit":{"kind":"one shared full-motion bounds fit","min":list(minimum),"max":list(maximum),"center":list(center),"orthoScale":camera_data.ortho_scale},"clips":clips,"packets":packets,"metrics":measured,"independentReimport":{"actualGlb":True,"skinCount":len(document.get("skins",[])),"animationCount":len(document.get("animations",[]))},"limits":["Sampled playback covers the complete declared duration; it is not a native engine transition/collision/feel verdict.","Workbench previews assess form/deformation; final materials and target rendering require actual engine evidence."],"humanApproval":"pending","independentReview":"pending","runtimeVerification":"not-run"}
+    if verified is not None:
+        data["independentReimport"]["morphBindings"] = verified
+        data["independentReimport"]["verifiedTransformChannels"] = {clip: len(channels) for clip, channels in transforms.items()}
     path=output/"motion-review.json";save_json(path,data);artifacts["reviewReport"]=relative(root,path)
     # Scripts consume only JSON we author and relative local images; content is escaped.
     html_packets=[]

@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core import confined, digest, inventory, load_job, load_scene, relative, rig_identity, save_blend, save_json
 import authoring
+from morph_motion import mixed, morph_channels, register_rest
 
 
 def main():
@@ -16,10 +17,15 @@ def main():
         from mechanical import verify_sdk
         verify_sdk(job)
     before=digest(source)
-    load_scene(source,recipe["fps"],recipe["profile"]=="mechanical-assembly")
+    operation=job["operation"]
+    imported = load_scene(source,recipe["fps"],recipe["profile"]=="mechanical-assembly",
+                          mixed_review=mixed(recipe) and operation=="review", admit_morphs=mixed(recipe))
     import bpy
     bpy.context.scene.render.fps=recipe["fps"]
-    operation=job["operation"]
+    if mixed(recipe) and operation != "review":
+        for clip in recipe["clips"]:
+            for channel in morph_channels(clip):
+                register_rest(authoring.node(channel["target"]["node"]), channel)
     mechanical = None
     if recipe["profile"] == "mechanical-assembly":
         from mechanical import admit, validate_scene
@@ -40,6 +46,8 @@ def main():
     elif operation=="author":
         clips=authoring.author(recipe,job.get("revisionClip"))
     elif operation=="retarget":
+        if mixed(recipe):
+            raise ValueError("Version 2 morph recipes require explicit named channels and do not use FK retarget")
         motion_source=confined(root,job.get("motionSource"))
         if motion_source.suffix.lower()!=".glb" or not motion_source.is_file():raise ValueError("Retarget requires an immutable actual source GLB")
         clips=authoring.retarget(recipe,root,motion_source,job.get("mapping"))
@@ -49,7 +57,7 @@ def main():
         artifacts,clips=authoring.export_package(job,root,source,output,recipe)
     elif operation=="review":
         from review import review
-        artifacts,clips,measured=review(job,root,source,output,recipe)
+        artifacts,clips,measured=review(job,root,source,output,recipe,imported)
     else:raise ValueError("Unknown operation")
     if operation in ("prepare","rig","author","retarget","bake"):
         if mechanical is not None:

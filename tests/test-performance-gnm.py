@@ -2,8 +2,11 @@
 """CPU fixtures for GNM's named source boundary. No inference weights or footage."""
 
 from fractions import Fraction
+from contextlib import ExitStack
 from hashlib import sha256
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -177,33 +180,249 @@ class GnmTrackFixtures(unittest.TestCase):
 
 
 class GnmWorkerFixtures(unittest.TestCase):
+    def test_isolated_bootstrap_does_not_process_site_hooks_and_denies_network(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary)
+            package_dir = folder / "packages"
+            package_dir.mkdir()
+            (package_dir / "should_not_run.pth").write_text("import pathlib; pathlib.Path('site-ran').touch()", encoding="utf-8")
+            fake_worker = folder / "synthetic.py"
+            fake_worker.write_text(
+                "import socket, sys\nfrom pathlib import Path\n"
+                "assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode\n"
+                "try:\n    socket.socket()\nexcept PermissionError:\n    Path(sys.argv[2]).write_text('network denied')\n"
+                "else:\n    raise RuntimeError('network guard did not run')\n",
+                encoding="utf-8")
+            bootstrap = Path(worker.__file__).with_name("bootstrap.py")
+            version = ".".join(str(value) for value in sys.version_info[:3])
+            track = folder / "track.json"
+            label = [str(bootstrap), version, sys.base_prefix, str(package_dir), str(fake_worker),
+                     "fixture-request", str(track), "fixture-evidence", "0" * 64]
+            command = [sys.executable, "-I", "-B", "-S", *label]
+            outcome = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=15)
+            self.assertEqual(outcome.returncode, 0, outcome.stderr)
+            self.assertEqual(track.read_text(encoding="utf-8"), "network denied")
+            self.assertFalse((folder / "site-ran").exists())
+            command[5] = "3.12.not-current"
+            wrong_version = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(wrong_version.returncode, 0)
+
     def test_pose_worker_has_a_private_exact_output_and_explicit_seed(self):
         with fixture_directory() as temporary:
             folder = Path(temporary)
-            models = {}
-            for name in ("headBasis", "mapper", "decoder"):
-                file = folder / name
-                file.write_bytes(b"fixture only")
-                models[name] = str(file)
+            packet = self.pose_packet(folder)
             request = folder / "request.json"
             track_file, evidence_file = folder / "track.json", folder / "evidence.json"
-            packet = {"schemaVersion": "bubo-gnm-worker-request/v1", "operation": "poses", "models": models,
-                      "clock": {"rate": 1000, "length": "100"},
-                      "bindings": [{"providerName": "eyes_closed_l", "semanticId": "blink-left", "neutral": 0}],
-                      "pose": {"label": "WINK_LEFT", "seed": str(2**64 - 1),
-                               "cue": [{"tick": "0", "value": 0}, {"tick": "100", "value": 0}]}}
             request.write_text(json.dumps(packet), encoding="utf-8")
-            with mock.patch.object(worker.native, "sample_pose", return_value=({"kind": "authored"}, {"fixture": True})) as native_pose:
-                worker.main([request, track_file, evidence_file])
+            digest = sha256(request.read_bytes()).hexdigest()
+            result = {"openxrNames": packet["producer"]["openxrNames"]}
+            with mock.patch.object(worker.native, "sample_pose", return_value=({"kind": "authored"}, result)) as native_pose:
+                with self.assertRaisesRegex(ValueError, "exact protected dispatch"):
+                    worker.main([request, track_file, evidence_file, "0" * 64])
+                native_pose.assert_not_called()
+                worker.main([request, track_file, evidence_file, digest])
                 self.assertEqual(native_pose.call_args.kwargs["seed"], 2**64 - 1)
                 self.assertEqual(native_pose.call_args.kwargs["length"], 100)
+                self.assertNotEqual(native_pose.call_args.args[1].path, Path(packet["models"]["mapper"]))
                 self.assertEqual(json.loads(track_file.read_text(encoding="utf-8")), {"kind": "authored"})
-                self.assertEqual(json.loads(evidence_file.read_text(encoding="utf-8")), {"fixture": True})
+                self.assertEqual(json.loads(evidence_file.read_text(encoding="utf-8")), {
+                    **result, "producer": packet["producer"], "workerRequestSha256": digest,
+                    "workerTrackSha256": sha256(track_file.read_bytes()).hexdigest()
+                })
                 with self.assertRaisesRegex(ValueError, "fresh files"):
-                    worker.main([request, track_file, evidence_file])
+                    worker.main([request, track_file, evidence_file, digest])
             packet["pose"]["seed"] = "-1"
             with self.assertRaisesRegex(ValueError, "64-bit seed"):
-                worker.run(packet)
+                worker.run(packet, checkpoint_parent=folder)
+
+    @staticmethod
+    def pose_packet(folder):
+        models, files = {}, {}
+        names = [*NAMES, *(f"test_{index}" for index in range(64))]
+        for role, filename in {"headBasis": "head.npz", "mapper": "model.tflite", "decoder": "decoder.npz",
+                               "mapperMetadata": "metadata.json"}.items():
+            file = folder / filename
+            payload = json.dumps({"output_expression_names": names}).encode() if role == "mapperMetadata" else role.encode()
+            file.write_bytes(payload)
+            if role != "mapperMetadata":
+                models[role] = str(file)
+            files[role] = {"path": filename, "sha256": sha256(payload).hexdigest()}
+        selection = dict.fromkeys(("installation", "terms", "source", "authorization"), files["headBasis"])
+        return {"schemaVersion": "bubo-gnm-worker-request/v2", "operation": "poses", "models": models,
+                "clock": {"rate": 1000, "length": "100"},
+                "producer": {"schemaVersion": "bubo-gnm-producer/v1", "attempt": "fixture", "sourceRevision": worker.SOURCE_REVISION,
+                             "modelId": "fixture", "selection": {**selection, "backend": "gnm-head"},
+                             "files": files, "openxrNames": names},
+                "bindings": [{"providerName": "eyes_closed_l", "semanticId": "blink-left", "neutral": 0}],
+                "pose": {"label": "WINK_LEFT", "seed": str(2**64 - 1),
+                         "cue": [{"tick": "0", "value": 0}, {"tick": "100", "value": 0}]}}
+
+    def test_compatible_mapper_and_order_substitutions_fail_before_publication(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary)
+            for role in ("mapper", "mapperMetadata"):
+                with self.subTest(role=role), mock.patch.object(worker.native, "sample_pose") as native_pose:
+                    packet = self.pose_packet(folder)
+                    file = folder / packet["producer"]["files"][role]["path"]
+                    file.write_bytes(file.read_bytes() + b" ")
+                    with self.assertRaisesRegex(ValueError, "authorized OpenXR producer"):
+                        worker.run(packet, checkpoint_parent=folder)
+                    native_pose.assert_not_called()
+            packet = self.pose_packet(folder)
+            order = packet["producer"]["openxrNames"]
+            other_names = [order[1], order[0], *order[2:]]
+            with mock.patch.object(worker.native, "sample_pose", return_value=({"kind": "authored"}, {"openxrNames": other_names})):
+                with self.assertRaisesRegex(ValueError, "different OpenXR channel layout"):
+                    worker.run(packet, checkpoint_parent=folder)
+
+    def test_post_snapshot_compatible_mapper_is_never_consumed(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary)
+            packet = self.pose_packet(folder)
+            original = Path(packet["models"]["mapper"]).read_bytes()
+            replacement = folder / "compatible.tflite"
+            replacement.write_bytes(original.upper())
+            names = tuple(packet["producer"]["openxrNames"])
+            basis_names = tuple(f"pca_{index}" for index in range(383))
+            version = SimpleNamespace(V4="fixture-v4")
+            geometry = SimpleNamespace(major_version=version.V4, variant=SimpleNamespace(name="HEAD"),
+                                       expression_names=basis_names)
+            metadata = SimpleNamespace(gnm_shape_version=SimpleNamespace(name="V4_0"),
+                                       input_expression_names=basis_names, output_expression_names=names)
+            mapper = SimpleNamespace(input_dimension=383, output_dimension=68, metadata=metadata)
+            from_bytes = mock.Mock(return_value=mapper)
+            upstream = {
+                "gnm": SimpleNamespace(gnm_specs=SimpleNamespace(GNMMajorVersion=version)),
+                "gnm.shape": SimpleNamespace(gnm_numpy=SimpleNamespace(
+                    GNM=SimpleNamespace(from_custom_file=lambda _: geometry))),
+                "gnm.shape.conversion.openxr.pca_to_openxr": SimpleNamespace(
+                    expression_mapper=SimpleNamespace(ExpressionMapper=SimpleNamespace(from_tflite_bytes=from_bytes)),
+                    expression_mapper_metadata=SimpleNamespace(ExpressionMapperMetadata=SimpleNamespace(
+                        from_json_dict=lambda _: metadata))),
+            }
+
+            def consume(head, snapshot, metadata_snapshot, _decoder, **selected):
+                with mock.patch.dict(sys.modules, upstream):
+                    return_value = worker.native.load_basis_and_mapper(head, snapshot, metadata_snapshot,
+                                                                      selected["openxr_names"])
+                self.assertEqual(return_value[2], names)
+                return {"kind": "authored"}, {"openxrNames": names}
+
+            original_snapshot = worker.snapshot
+            attempts = []
+
+            def replace_after_snapshot(file, target, reference, limit, leases):
+                if target.name == "decoder.npz":
+                    consumed_path = target.parent / "model.tflite"
+                    self.assertEqual(consumed_path.read_bytes(), original)
+                    if os.name == "nt":
+                        with self.assertRaises(PermissionError):
+                            replacement.replace(consumed_path)
+                        with self.assertRaises(PermissionError):
+                            consumed_path.write_bytes(replacement.read_bytes())
+                    else:
+                        replacement.replace(consumed_path)
+                        self.assertEqual(consumed_path.read_bytes(), original.upper())
+                    attempts.append(consumed_path)
+                return original_snapshot(file, target, reference, limit, leases)
+
+            with (
+                mock.patch.object(worker, "snapshot", side_effect=replace_after_snapshot),
+                mock.patch.object(worker.native, "sample_pose", side_effect=consume),
+            ):
+                worker.run(packet, checkpoint_parent=folder)
+            self.assertEqual(len(attempts), 1)
+            from_bytes.assert_called_once_with(original, gnm_version=version.V4, metadata=metadata)
+            self.assertFalse(attempts[0].exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction and read-sharing fixture.")
+    def test_path_loader_cannot_reopen_through_a_replaced_ancestor(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary).resolve()
+            active, retired = folder / "active", folder / "retired"
+            for name, value in (("approved", b"approved"), ("substitute", b"different")):
+                directory = folder / name
+                directory.mkdir()
+                (directory / "head.npz").write_bytes(value)
+
+            def junction(target):
+                command = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+                result = subprocess.run([str(command), "/d", "/c", "mklink", "/J", "active", target],
+                                        cwd=folder, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(active.is_junction())
+
+            # The original leaf-only read lease stays valid even after the real
+            # junction is renamed and the same pathname points elsewhere.
+            junction("approved")
+            with worker.native.snapshot_reader(active / "head.npz") as leaf:
+                self.assertEqual(active.resolve().parent, folder)
+                self.assertEqual(retired.parent.resolve(), folder)
+                active.rename(retired)
+                junction("substitute")
+                self.assertEqual(leaf.read(), b"approved")
+                self.assertEqual((active / "head.npz").read_bytes(), b"different")
+            with ExitStack() as leases:
+                with self.assertRaisesRegex(ValueError, "reparse point"):
+                    worker.native.pin_snapshot_ancestors(active, leases)
+            active.rmdir()
+            retired.rmdir()
+
+            parent = folder / "outer"
+            attempt = parent / "attempt"
+            attempt.mkdir(parents=True)
+            packet = self.pose_packet(folder)
+            expected = Path(packet["models"]["headBasis"]).read_bytes()
+            observed = []
+
+            def reopen_head(head, _mapper, _metadata, _decoder, **selected):
+                for directory in (parent, attempt, head.parent):
+                    renamed = directory.with_name("redirect-intent")
+                    self.assertTrue(directory.resolve().is_relative_to(folder))
+                    self.assertTrue(renamed.parent.resolve().is_relative_to(folder))
+                    with self.assertRaises(PermissionError):
+                        directory.rename(renamed)
+                observed.append(head.read_bytes())
+                return {"kind": "authored"}, {"openxrNames": selected["openxr_names"]}
+
+            with mock.patch.object(worker.native, "sample_pose", side_effect=reopen_head):
+                worker.run(packet, checkpoint_parent=attempt)
+            self.assertEqual(observed, [expected])
+            self.assertEqual(list(attempt.iterdir()), [])
+
+            checkpoint_source = folder / "approved"
+            metadata, model = b"{}", b"synthetic checkpoint"
+            (checkpoint_source / "metadata.json").write_bytes(metadata)
+            (checkpoint_source / "model.tflite").write_bytes(model)
+            with ExitStack() as leases:
+                worker.native.pin_snapshot_ancestors(attempt, leases)
+                checkpoint = Path(verified_checkpoint(
+                    checkpoint_source, (len(metadata), sha256(metadata).hexdigest()),
+                    (len(model), sha256(model).hexdigest()), attempt / "glr", leases))
+                self.assertTrue(checkpoint.resolve().is_relative_to(folder))
+                with self.assertRaises(PermissionError):
+                    checkpoint.rename(attempt / "redirected-glr")
+                self.assertEqual((checkpoint / "model.tflite").read_bytes(), model)
+            parent.rename(folder / "retired-outer")
+
+    def test_mapper_replaced_after_copy_before_lease_is_rejected_before_sdk(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary)
+            packet = self.pose_packet(folder)
+            copy = worker.native.verify_checkpoint_file
+
+            def altered_copy(source, output, size, expected, label):
+                copy(source, output, size, expected, label)
+                if output.name == "model.tflite":
+                    output.write_bytes(output.read_bytes().upper())
+
+            with (
+                mock.patch.object(worker.native, "verify_checkpoint_file", side_effect=altered_copy),
+                mock.patch.object(worker.native, "sample_pose") as sample,
+            ):
+                with self.assertRaisesRegex(ValueError, "leased GNM snapshot"):
+                    worker.run(packet, checkpoint_parent=folder)
+                sample.assert_not_called()
 
     def test_capture_timeline_preserves_pts_and_explicit_missing_regions(self):
         with fixture_directory() as temporary:

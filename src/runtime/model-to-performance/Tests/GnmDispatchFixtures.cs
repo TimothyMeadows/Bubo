@@ -1,0 +1,441 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Bubo.Performance.Application;
+using Bubo.Performance.Domain;
+using Bubo.Performance.Infrastructure;
+using Hephaera.AssetProduction;
+using HostExecutionContext = Bubo.Host.HostExecutionContext;
+
+internal static class GnmDispatchFixtures
+{
+    const string MediaState = ".hephaera/.cache/local-media/shared-state";
+    static readonly string Build = new('b', 64);
+    static readonly Clock Clock = new(1_000, new Tick(100));
+    static readonly GnmBinding[] Bindings = [new("eyes_closed_l", "blink.left", -0.2)];
+    static readonly GnmPose Pose = new("WINK_LEFT", "123", [new(new Tick(0), 0), new(new Tick(50), 1), new(new Tick(100), 0)]);
+
+    internal static async Task Run(Action<bool, string> check)
+    {
+        var parent = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), ".bubo", "gnm-dispatch-fixtures"));
+        var root = Path.Combine(parent, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            TestClosedInstallation(root, check);
+            var firstSource = Write(root, "inputs/source.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose));
+            var first = new Worker(root);
+            var output = await Dispatch(root, "fixture-a", firstSource, first);
+            using var payload = JsonDocument.Parse(JsonSerializer.SerializeToUtf8Bytes(output.Data, Workspace.Json));
+            check(first.Launches == 1 && payload.RootElement.GetProperty("stage").GetString() == "inferred-track"
+                && !payload.RootElement.GetProperty("qualified").GetBoolean(), "GNM owned pose transport publishes an explicitly unqualified canonical fixture");
+            var differentTask = new Worker(root);
+            await Reject(() => Dispatch(root, "fixture-b", firstSource, differentTask), "allowance for this source is exhausted");
+            check(differentTask.Launches == 0 && Claims(root, "gnm-head", firstSource) == 1, "GNM source allowance cannot reset across tasks");
+            await Reject(() => Dispatch(root, "fixture-b", firstSource, differentTask, mediaState: MediaState + "-alternate"), "canonical shared media ledger");
+            check(differentTask.Launches == 0, "GNM cannot select a new ledger root to reset a source allowance");
+
+            var alternate = Write(root, "inputs/alternate.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "456" }));
+            var noProvider = new Worker(root);
+            await Reject(() => Dispatch(root, "fixture-legacy", alternate, noProvider, legacy: true), "No protected GNM worker is configured");
+            check(noProvider.Launches == 0 && Claims(root, "gnm-head", alternate) == 0,
+                "The original five-argument receiver requires explicit opt-in for GNM and never reserves an attempt");
+            var expired = new Worker(root);
+            await Reject(() => Dispatch(root, "fixture-c", alternate, expired, expiresAt: DateTimeOffset.UnixEpoch), "Current GNM source authority");
+            check(expired.Launches == 0 && Claims(root, "gnm-head", alternate) == 0, "GNM expired source authority fails before consuming an attempt");
+            var unknown = Write(root, "inputs/unknown-label.json",
+                new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Label = "UNKNOWN" }));
+            var unsupported = new Worker(root);
+            await Reject(() => Dispatch(root, "fixture-label", unknown, unsupported), "declared label");
+            check(unsupported.Launches == 0 && Claims(root, "gnm-head", unknown) == 0,
+                "GNM rejects unsupported labels without starting a worker or charging the allowance");
+            var largeClock = new Clock(1_000, new Tick(5_000));
+            var manyKeys = Write(root, "inputs/too-many-keys.json", new GnmSource("bubo-gnm-source/v1", largeClock, Bindings,
+                Pose with { Cue = Enumerable.Range(0, 4_097).Select(tick => new GnmCue(new Tick(tick), .5)).ToArray() }));
+            await Reject(() => Dispatch(root, "fixture-cue-limit", manyKeys, unsupported), "ordered bounded cue");
+            check(unsupported.Launches == 0 && Claims(root, "gnm-head", manyKeys) == 0,
+                "GNM rejects more than the worker's 4096 cue keys without consuming an allowance");
+            using var lostCallback = new CancellationTokenSource();
+            var beforeStart = new Worker(root, callback: lostCallback);
+            await RejectCancellation(() => Dispatch(root, "fixture-callback", alternate, beforeStart));
+            check(beforeStart.Launches == 0 && Claims(root, "gnm-head", alternate) == 0,
+                "A cancelled GPU admission callback consumes no GNM allowance");
+            var badOutput = new Worker(root, wrongClock: true);
+            await Reject(() => Dispatch(root, "fixture-c", alternate, badOutput), "track kind, clock or channel count");
+            check(badOutput.Launches == 1 && Claims(root, "gnm-head", alternate) == 1 && !File.Exists(Path.Combine(root, badOutput.Attempt!, "receipt.json")),
+                "GNM invalid worker output preserves the reserved attempt and emits no accepted receipt");
+            foreach (var substitution in new[] { "mapper", "track" })
+            {
+                var substituted = Write(root, "inputs/substitute-" + substitution + ".json",
+                    new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = substitution == "mapper" ? "52" : "53" }));
+                var worker = new Worker(root, substitute: substitution, priorTrack: first.Attempt + "/worker-track.json");
+                await Reject(() => Dispatch(root, "fixture-producer", substituted, worker), "exact authorized OpenXR producer");
+                check(worker.Launches == 1 && Claims(root, "gnm-head", substituted) == 1
+                    && !File.Exists(Path.Combine(root, worker.Attempt!, "receipt.json")),
+                    "A compatible substituted GNM " + substitution + " cannot receive the authorized producer's success receipt");
+            }
+            foreach (var change in new[] { (Field: "cue", Seed: "54"), (Field: "model-path", Seed: "55"), (Field: "on-disk", Seed: "56") })
+            {
+                var originalRequest = Write(root, "inputs/request-" + change.Field + ".json",
+                    new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = change.Seed }));
+                var worker = new Worker(root, substitute: change.Field);
+                await Reject(() => Dispatch(root, "fixture-request-pose", originalRequest, worker),
+                    change.Field == "on-disk" ? "reference digest changed" : "complete authorized operation payload and model identities");
+                check(worker.Launches == 1 && Claims(root, "gnm-head", originalRequest) == 1
+                    && !File.Exists(Path.Combine(root, worker.Attempt!, "receipt.json")),
+                    "Changing the GNM pose request's " + change.Field + " under the original producer emits no success receipt");
+            }
+
+            var interruption = Write(root, "inputs/interrupted.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "789" }));
+            using var cancellation = new CancellationTokenSource();
+            var cancelled = new Worker(root, cancel: cancellation);
+            try { _ = await Dispatch(root, "fixture-c", interruption, cancelled, cancellation: cancellation.Token); }
+            catch (OperationCanceledException) { }
+            check(cancellation.IsCancellationRequested && Claims(root, "gnm-head", interruption) == 1
+                && !File.Exists(Path.Combine(root, cancelled.Attempt!, "receipt.json")), "GNM cancellation leaves the owned claim and no accepted receipt");
+
+            foreach (var sourceExpires in new[] { true, false })
+            {
+                var expiring = Write(root, "inputs/expiring-" + sourceExpires + ".json",
+                    new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = sourceExpires ? "777" : "888" }));
+                var interrupted = new Worker(root, waitForExpiry: true);
+                var bound = DateTimeOffset.UtcNow.AddSeconds(2);
+                using var testSafetyTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                await RejectCancellation(() => Dispatch(root, "fixture-expiry", expiring, interrupted,
+                    expiresAt: sourceExpires ? bound : null, termsExpireAt: sourceExpires ? null : bound,
+                    cancellation: testSafetyTimeout.Token));
+                check(!testSafetyTimeout.IsCancellationRequested && interrupted.Launches == 1 && Claims(root, "gnm-head", expiring) == 1
+                    && !File.Exists(Path.Combine(root, interrupted.Attempt!, "receipt.json")),
+                    "GNM active worker lifetime ends with the earlier source or terms expiry without a successful receipt");
+            }
+
+            var video = Write(root, "inputs/original.mp4", new { fixture = "not a decoded recording" });
+            var rgb = Write(root, "inputs/prepared.npy", new { fixture = "RGB" });
+            var timing = Write(root, "inputs/timeline.json", new { fixture = "presentation" });
+            var capture = new GnmCapture(video, rgb, timing, "performer-a", "cpu", "edge_xxs", 450, true, 80);
+            var otherVideo = Write(root, "inputs/capture-eyes.mp4", new { fixture = "another synthetic capture" });
+            var eyesRequest = capture with { Original = otherVideo };
+            var eyesSource = Write(root, "inputs/eyes-request.json",
+                new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Capture: eyesRequest));
+            var changedEyes = new Worker(root, substitute: "eyes");
+            await Reject(() => Dispatch(root, "fixture-request-capture", eyesSource, changedEyes, eyesRequest),
+                "complete authorized operation payload and model identities");
+            check(changedEyes.Launches == 1 && Claims(root, "gnm-prediction", otherVideo) == 1
+                && !File.Exists(Path.Combine(root, changedEyes.Attempt!, "receipt.json")),
+                "Flipping captureEyes under the original GNM producer emits no success receipt");
+            var prepared = Write(root, "inputs/capture.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Capture: capture));
+            var captured = new Worker(root);
+            await Reject(() => Dispatch(root, "fixture-d", prepared, captured, capture, performer: "performer-b"), "selected performer");
+            check(captured.Launches == 0, "GNM capture must bind consent to the exact selected performer");
+            var returned = await Dispatch(root, "fixture-d", prepared, captured, capture);
+            using var capturePayload = JsonDocument.Parse(JsonSerializer.SerializeToUtf8Bytes(returned.Data, Workspace.Json));
+            var canonical = capturePayload.RootElement.GetProperty("track");
+            var captureReference = new FileIdentity(canonical.GetProperty("path").GetString()!, canonical.GetProperty("sha256").GetString()!);
+            var captureTrack = PerformanceJson.Load<Track>(new Workspace(root), captureReference).Value;
+            using var captureDocument = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(root, captureReference.Path)));
+            var rawKeys = captureDocument.RootElement.GetProperty("channels")[0].GetProperty("keys");
+            var keys = captureTrack.Channels[0].Keys;
+            check(captureTrack.Channels[0].Neutral == -.2 && keys[0].Value == -.7 && keys[1].Value is null
+                    && rawKeys[1].GetProperty("value").ValueKind == JsonValueKind.Null,
+                "GNM canonical capture retains signed values and explicit missing keys through production serialization and strict reread");
+            var signedRig = new Rig("bubo-face-rig/v1", Build, [new("blink.left", "upper-face",
+                new("shapeKeyWeight", "Face", "Blink_L"), -.2, -1, 1)]);
+            var recipe = new Recipe("bubo-performance-recipe/v1", "captured", new FileIdentity("inputs/rig.json", Build),
+                Clock, new FrameRate(100, 1), [new(captureReference)]);
+            var composed = Mixer.Compose(recipe, signedRig, [new(captureTrack, null)]).Channels[0].Keys;
+            check(Math.Abs(composed.Single(key => key.Tick.Value == 50).Value + .7) < 1e-12
+                && composed.Single(key => key.Tick.Value == 60).Value == -.2,
+                "Composition uses the recorded signed value and restores neutral at the explicit missing sample");
+            var otherCapture = capture with { Timeline = Write(root, "inputs/another-timeline.json", new { fixture = "edited presentation" }) };
+            var reEdit = Write(root, "inputs/re-edit.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Capture: otherCapture));
+            await Reject(() => Dispatch(root, "fixture-e", reEdit, new Worker(root), otherCapture), "allowance for this source is exhausted");
+            check(Claims(root, "gnm-prediction", video) == 1, "GNM prepared capture edits do not reset the original video's allowance");
+            await TestOwnedLifetime(root, check);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    static async Task TestOwnedLifetime(string root, Action<bool, string> check)
+    {
+        var executable = Environment.ProcessPath;
+        if (!new NativeProcess().SupportsPrivateMemoryLimit || executable is null
+            || Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("NOT RUN: live GNM ownership fixture requires a built apphost and 64-bit Windows owned-job limits. No model runs here.");
+            return;
+        }
+
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var queuedSource = Write(root, "inputs/queued.json",
+            new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "323" }));
+        var queued = new Worker(root, executable: executable);
+        const string queueTask = "fixture-owned-queue";
+        using (await GpuLease.Acquire(12, safety.Token))
+        {
+            var operation = Dispatch(root, queueTask, queuedSource, queued,
+                termsExpireAt: DateTimeOffset.UtcNow.AddSeconds(4), cancellation: safety.Token);
+            await GnmOwnedProcessFixture.WaitFor(() => GuardianFiles(queueTask, "job.json").Length == 1, operation, safety.Token);
+            check(!operation.IsCompleted && queued.Owned?.Marker is { } marker && !File.Exists(marker)
+                && Claims(root, "gnm-head", queuedSource) == 0, "The real GPU guardian queues GNM while another owner holds the lease");
+            await RejectCancellation(() => operation);
+            var result = GuardianResult(queueTask);
+            check(!safety.IsCancellationRequested && result.Status == "failed" && result.NativeRetired
+                && !File.Exists(queued.Owned!.Marker) && Claims(root, "gnm-head", queuedSource) == 0
+                && !File.Exists(Path.Combine(root, queued.Owned.Attempt!, "receipt.json")),
+                "Expiry in the real GPU queue retires ownership with zero reservations, no child and no successful GNM receipt");
+        }
+
+        var activeSource = Write(root, "inputs/owned-running.json",
+            new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "432" }));
+        var active = new Worker(root, executable: executable);
+        const string activeTask = "fixture-owned-process";
+        var running = Dispatch(root, activeTask, activeSource, active,
+            expiresAt: DateTimeOffset.UtcNow.AddSeconds(6), cancellation: safety.Token);
+        await GnmOwnedProcessFixture.WaitFor(() => active.Owned?.Marker is { } marker && File.Exists(marker), running, safety.Token);
+        var identities = JsonSerializer.Deserialize<GnmOwnedProcessFixture.Identity[]>(File.ReadAllBytes(active.Owned!.Marker!))!;
+        check(identities.Length == 2 && identities.All(GnmOwnedProcessFixture.Alive)
+            && Claims(root, "gnm-head", activeSource) == 1, "The real guardian launches the model-free GNM worker and its child after one reservation");
+        await RejectCancellation(() => running);
+        var finished = GuardianResult(activeTask);
+        using var available = await GpuLease.Acquire(4, safety.Token);
+        check(!safety.IsCancellationRequested && finished.Status == "failed" && finished.NativeRetired
+            && !identities.Any(GnmOwnedProcessFixture.Alive) && Claims(root, "gnm-head", activeSource) == 1
+            && !File.Exists(Path.Combine(root, active.Owned.Attempt!, "receipt.json")),
+            "Expiry kills both real processes before reusing GPU ownership and retains exactly one failed GNM claim");
+
+        string[] GuardianFiles(string task, string name)
+        {
+            var directory = Path.Combine(root, ".hephaera/.cache/tasks", task, "performance-inference/gpu-guardian");
+            return Directory.Exists(directory) ? Directory.GetFiles(directory, name, SearchOption.AllDirectories) : [];
+        }
+        GpuGuardianOutcome GuardianResult(string task) => JsonSerializer.Deserialize<GpuGuardianOutcome>(
+            File.ReadAllBytes(GuardianFiles(task, "result.json").Single()), Workspace.Json)!;
+    }
+
+    static void TestClosedInstallation(string root, Action<bool, string> check)
+    {
+        const string toolRoot = "local-tools/gnm-closure";
+        const string runtime = toolRoot + "/runtime";
+        const string site = runtime + "/Lib/site-packages";
+        var files = new[] { runtime + "/python.exe", runtime + "/python312.dll", runtime + "/python312.zip",
+            site + "/gnm/gnm_specs.py", site + "/numpy/__init__.py", site + "/jax/__init__.py", site + "/ai_edge_litert/__init__.py",
+            toolRoot + "/NOTICE", toolRoot + "/head.npz", toolRoot + "/mapper.tflite", toolRoot + "/metadata.json", toolRoot + "/decoder.npz" }
+            .Select(file => Write(root, file, new { fixture = true })).ToArray();
+        var install = new GnmInstallation("bubo-gnm-installation/v1", PerformanceService.GnmSourceRevision, "win-x64", "gnm-head", "fixture",
+            "3.12.1", toolRoot, files[0], site, files[7], new GnmModels(files[8], files[9], files[11]), files);
+        var policy = Write(root, "inputs/closure-policy.json", new { fixture = true });
+        var contextFile = Write(root, "closure-context.json", new
+        {
+            schemaVersion = "bubo-host-context/v1", projectRoot = root, task = "closure-fixture",
+            roots = new { state = "state", staging = "staging", mediaState = MediaState, tools = new[] { toolRoot },
+                inputs = new[] { "inputs" }, outputs = Array.Empty<string>() },
+            policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy,
+                engine = new { effectiveEngine = "THREEJS", selectionSource = "default" }, libraries = Array.Empty<string>() },
+            references = new[] { Reference(policy, "policy") },
+            tools = new[] { new { path = Path.Combine(root, files[0].Path), files[0].Sha256, kind = "python" } },
+            budgets = new { timeoutSeconds = 30, maxLogBytes = 32768, maxPrivateBytes = 268435456 }
+        });
+        var host = Bubo.Host.HostExecutionContext.Load(root, contextFile.Path);
+        var worker = new GnmPerformanceWorker(new Workspace(root, host), host, new AuditedResources(root, Build));
+        check(worker.VerifyInstallation(install, "poses", default).Length == files.Length,
+            "GNM exact closed installation inventory verifies without executing a fixture tool");
+        var extra = Write(root, site + "/unregistered.pth", new { fixture = true });
+        RejectClosure("unexpected entry", "GNM rejects unexpected installation files before process admission");
+        File.Delete(Path.Combine(root, extra.Path));
+        var glr = toolRoot + "/glr";
+        var gmr = toolRoot + "/gmr";
+        var glrParameters = Write(root, glr + "/metadata.json", new { fixture = true });
+        var gmrParameters = Write(root, gmr + "/metadata.json", new { fixture = true });
+        var glrWeights = Write(root, glr + "/model.tflite", new { fixture = true });
+        var gmrWeights = Write(root, gmr + "/different.tflite", new { fixture = true });
+        var prediction = install with { Models = new GnmModels(files[8], files[9], Glr: glr, Gmr: gmr),
+            Files = [..files, glrParameters, gmrParameters, glrWeights, gmrWeights] };
+        RejectClosure("unique pinned TFLite", "GNM capture rejects a uniquely named but noncanonical checkpoint model", prediction, "capture");
+        File.Delete(Path.Combine(root, gmrWeights.Path));
+        var canonical = Write(root, gmr + "/model.tflite", new { fixture = true });
+        prediction.Files[^1] = canonical;
+        check(worker.VerifyInstallation(prediction, "capture", default).Length == prediction.Files.Length,
+            "GNM accepts exact installed GLR and GMR model.tflite filenames with metadata");
+        foreach (var entry in prediction.Files[files.Length..]) File.Delete(Path.Combine(root, entry.Path));
+        Directory.Delete(Path.Combine(root, glr));
+        Directory.Delete(Path.Combine(root, gmr));
+        _ = Write(root, files[8].Path, new { fixture = "changed model bytes" });
+        RejectClosure("exact inventory", "GNM rejects changed registered model bytes before process admission");
+
+        void RejectClosure(string expected, string message, GnmInstallation? selection = null, string operation = "poses")
+        {
+            try { _ = worker.VerifyInstallation(selection ?? install, operation, default); }
+            catch (InvalidOperationException error) when (error.Message.Contains(expected, StringComparison.Ordinal))
+            {
+                check(true, message);
+                return;
+            }
+            throw new InvalidOperationException("Expected GNM closure rejection: " + expected);
+        }
+    }
+
+    static int Claims(string root, string backend, FileIdentity source)
+    {
+        var folder = Path.Combine(root, MediaState, "model-to-performance", "gnm", backend, source.Sha256);
+        return Directory.Exists(folder) ? Directory.GetFiles(folder, "claim-*.json").Length : 0;
+    }
+
+    static async Task Reject(Func<Task<PerformanceExecution<object>>> run, string expected)
+    {
+        try { _ = await run(); }
+        catch (InvalidOperationException error) when (error.Message.Contains(expected, StringComparison.Ordinal)) { return; }
+        throw new InvalidOperationException("Expected GNM rejection: " + expected);
+    }
+
+    static async Task RejectCancellation(Func<Task<PerformanceExecution<object>>> run)
+    {
+        try { _ = await run(); }
+        catch (OperationCanceledException) { return; }
+        throw new InvalidOperationException("Expected GNM lifetime cancellation.");
+    }
+
+    static async Task<PerformanceExecution<object>> Dispatch(string root, string task, FileIdentity source, Worker worker,
+        GnmCapture? capture = null, string? performer = null, DateTimeOffset? expiresAt = null, CancellationToken cancellation = default,
+        string mediaState = MediaState, DateTimeOffset? termsExpireAt = null, bool legacy = false)
+    {
+        var backend = capture is null ? "gnm-head" : "gnm-prediction";
+        var operation = capture is null ? "poses" : "capture";
+        var deadline = DateTimeOffset.UtcNow.AddDays(1);
+        var metadata = Write(root, "inputs/policy.json", new { fixture = true });
+        const string modelRoot = "inputs/model";
+        var head = Write(root, modelRoot + "/head.npz", new { fixture = "head" });
+        var mapper = Write(root, modelRoot + "/mapper.tflite", new { fixture = "mapper" });
+        var mapperMetadata = Write(root, modelRoot + "/metadata.json", new
+        {
+            gnm_shape_version = "V4_0", gnm_shape_variant = "HEAD", input_dimension = 383, output_dimension = 68,
+            input_expression_names = Enumerable.Range(0, 383).Select(i => "input_" + i).ToArray(),
+            output_expression_names = OpenxrNames
+        });
+        FileIdentity[] modelFiles = [head, mapper, mapperMetadata];
+        GnmModels models;
+        if (capture is not null)
+        {
+            var glr = modelRoot + "/glr";
+            var gmr = modelRoot + "/gmr";
+            models = new GnmModels(head, mapper, Glr: glr, Gmr: gmr);
+            modelFiles = [..modelFiles, ..new[] { glr, gmr }.SelectMany(rootPath => new[] { "metadata.json", "model.tflite" }
+                .Select(name => Write(root, rootPath + "/" + name, new { fixture = rootPath + "/" + name })))];
+        }
+        else
+        {
+            var decoder = Write(root, modelRoot + "/decoder.npz", new { fixture = "decoder" });
+            models = new GnmModels(head, mapper, decoder);
+            modelFiles = [..modelFiles, decoder];
+        }
+        var installation = Write(root, "inputs/install.json", new GnmInstallation("bubo-gnm-installation/v1", PerformanceService.GnmSourceRevision,
+            "win-x64", backend, "fixture-model", "3.12.1", modelRoot, metadata, modelRoot + "/site", metadata,
+            models, modelFiles, capture?.Preset));
+        var terms = Write(root, "inputs/terms.json", new GnmTerms("bubo-gnm-terms/v1", task, "local-gnm-inference", backend,
+            "fixture-model", installation, mediaState, termsExpireAt ?? deadline, true, 1));
+        var authority = Write(root, "inputs/grant.json", new GnmAuthorization("bubo-gnm-source-authorization/v1", task, "model-to-performance",
+            capture is null ? "gnm-pose" : "gnm-capture", source, expiresAt ?? deadline, true, capture?.Original, performer ?? capture?.Performer));
+        var request = Write(root, "inputs/request.json", new PerformanceRequest("bubo-performance-request/v1", "synthetic-gnm", operation,
+            Gnm: new GnmRequest(backend, installation, terms, source, authority)));
+        var references = new List<object>
+        {
+            Reference(metadata, "policy"), Reference(installation, "input"), Reference(terms, "rights"), Reference(source, "input"),
+            Reference(authority, capture is null ? "rights" : "consent"), Reference(request, "input")
+        };
+        if (capture is not null) references.AddRange([Reference(capture.Original, "input"), Reference(capture.Rgb, "input"), Reference(capture.Timeline, "input")]);
+        var tools = worker.Executable is { } executable
+            ? new object[] { new { path = executable, sha256 = Workspace.Hash(executable), kind = "fixture-process" } } : [];
+        var contextFile = Write(root, "context.json", new
+        {
+            schemaVersion = "bubo-host-context/v1", projectRoot = root, task,
+            roots = new { state = ".hephaera/.cache/tasks/" + task + "/performance-inference", staging = "staging/" + task,
+                mediaState, inputs = new[] { "inputs" }, tools = Array.Empty<string>(), outputs = Array.Empty<string>() },
+            policy = new { pipeline = "LOCAL", styleSha256 = metadata.Sha256, media = metadata,
+                engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = new string('a', 64), registrySha256 = Build },
+                libraries = Array.Empty<string>() },
+            references, tools, budgets = new { timeoutSeconds = 30, maxLogBytes = 32768, maxPrivateBytes = 1_073_741_824 }
+        });
+        var host = HostExecutionContext.Load(root, contextFile.Path);
+        var workspace = new Workspace(root, host);
+        var service = legacy ? new PerformanceService(workspace, host, Build, worker, worker)
+            : new PerformanceService(workspace, host, Build, worker, worker, worker.Receiver(host));
+        return await service.Execute(operation, request.Path, cancellation);
+    }
+
+    static object Reference(FileIdentity identity, string kind) => new { identity.Path, identity.Sha256, kind };
+    static readonly string[] OpenxrNames = ["eyes_closed_l", ..Enumerable.Range(1, 67).Select(i => "fixture_" + i)];
+
+    static FileIdentity Write<T>(string root, string relative, T value)
+    {
+        var file = Path.Combine(root, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllBytes(file, PerformanceJson.Encode(value));
+        return new FileIdentity(relative, Workspace.Hash(file));
+    }
+
+    private sealed class Worker(string root, bool wrongClock = false, CancellationTokenSource? cancel = null,
+        CancellationTokenSource? callback = null, bool waitForExpiry = false, string? executable = null, string? substitute = null,
+        string? priorTrack = null)
+        : IPerformanceAuthoring, IPerformanceSpeech, IPerformanceGnm
+    {
+        public int Launches { get; private set; }
+        public string? Attempt { get; private set; }
+        internal string? Executable => executable;
+        internal GnmOwnedProcessFixture? Owned { get; private set; }
+        internal IPerformanceGnm Receiver(HostExecutionContext host)
+            => executable is null ? this : Owned = new GnmOwnedProcessFixture(host, executable);
+        public string VerifyBundle() => throw new InvalidOperationException("The GNM fixture never runs Blender.");
+        public Task Run(string executable, string jobPath, string logPath, CancellationToken cancellation) => throw new InvalidOperationException("The GNM fixture never runs Blender.");
+        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+            => throw new InvalidOperationException("The GNM fixture never runs Audio2Face.");
+
+        public async Task<GnmWorkerResult> Generate(GnmNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+        {
+            callback?.Cancel();
+            await reserve(callback?.Token ?? cancellation);
+            Launches++;
+            Attempt = input.Attempt;
+            cancel?.Cancel();
+            cancellation.ThrowIfCancellationRequested();
+            if (waitForExpiry) await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+            var values = input.Operation == "poses" ? new TrackKey[] { new(new Tick(50), substitute == "track" ? .2 : .7) }
+                : [new(new Tick(50), -.7), new(new Tick(60), null)];
+            var track = new Track("bubo-face-track/v1", input.Operation == "poses" ? "authored" : "capture",
+                wrongClock ? new Clock(Clock.Rate, new Tick(99)) : Clock, [new("blink.left", input.Source.Bindings[0].Neutral, values)]);
+            var trackRef = Write(root, input.Attempt + "/worker-track.json", track);
+            var requestPath = input.Attempt + "/worker-request.json";
+            var fullRequest = Path.Combine(root, requestPath);
+            File.WriteAllBytes(fullRequest, input.WorkerRequestBytes.ToArray());
+            var request = new FileIdentity(requestPath, Workspace.Hash(fullRequest));
+            if (substitute is "cue" or "eyes" or "model-path" or "on-disk")
+            {
+                var changedRequest = JsonNode.Parse(input.WorkerRequestBytes.Span)!;
+                if (substitute == "eyes") changedRequest["capture"]!["captureEyes"] = false;
+                else if (substitute == "model-path")
+                    changedRequest["models"]!["mapper"] = Path.Combine(root, "inputs/model/other.tflite");
+                else changedRequest["pose"]!["cue"]![1]!["value"] = .2;
+                var changedIdentity = Write(root, requestPath, changedRequest);
+                if (substitute != "on-disk") request = changedIdentity;
+            }
+            var observedProducer = input.Producer;
+            if (substitute == "mapper")
+            {
+                var files = new Dictionary<string, FileIdentity>(input.Producer.Files, StringComparer.Ordinal)
+                { ["mapper"] = new FileIdentity(input.Producer.Files["mapper"].Path, new string('f', 64)) };
+                observedProducer = input.Producer with { Files = files };
+            }
+            var evidence = new { sourceRevision = PerformanceService.GnmSourceRevision, label = input.Source.Pose?.Label,
+                seed = input.Source.Pose?.Seed, preset = input.Source.Capture?.Preset,
+                accelerator = input.Source.Capture?.Accelerator, capturesAudio = false, producer = observedProducer,
+                openxrNames = input.Producer.OpenxrNames, workerRequestSha256 = request.Sha256, workerTrackSha256 = trackRef.Sha256 };
+            if (substitute == "track")
+            {
+                var copied = Path.Combine(root, trackRef.Path);
+                File.Copy(Path.Combine(root, priorTrack!), copied, overwrite: true);
+                trackRef = trackRef with { Sha256 = Workspace.Hash(copied) };
+            }
+            return new GnmWorkerResult(trackRef, Write(root, input.Attempt + "/worker-evidence.json", evidence), request);
+        }
+    }
+}

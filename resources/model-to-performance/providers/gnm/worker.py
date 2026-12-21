@@ -1,6 +1,8 @@
 """Execute audited GNM adapter functions from one protected local attempt."""
 
+from contextlib import ExitStack
 from fractions import Fraction
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -13,12 +15,13 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import native
-from track import Binding, EXPRESSION_LABELS, MAX_FRAMES, OPENXR_DIMENSION, checked_ticks, validate_clock
+from track import Binding, EXPRESSION_LABELS, MAX_FRAMES, OPENXR_DIMENSION, SOURCE_REVISION, bind_names, checked_ticks, validate_clock
 
 
 PACKET_LIMIT = 2 * 1024 * 1024
 RESULT_LIMIT = 64 * 1024 * 1024
 DECIMAL = re.compile(r"0|-?[1-9][0-9]{0,19}")
+DIGEST = re.compile(r"[a-f0-9]{64}")
 
 
 def fields(value, required):
@@ -44,7 +47,7 @@ def canonical_file(value, *, write=False, directory=False):
     return file
 
 
-def strict_json(file):
+def strict_json(file, digest=None):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -60,6 +63,8 @@ def strict_json(file):
         data = stream.read(PACKET_LIMIT + 1)
     if len(data) > PACKET_LIMIT:
         raise ValueError("GNM worker input exceeds its private packet bound.")
+    if digest is not None and (not isinstance(digest, str) or not DIGEST.fullmatch(digest) or sha256(data).hexdigest() != digest):
+        raise ValueError("The GNM request bytes differ from the exact protected dispatch.")
     return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=nonfinite)
 
 
@@ -115,45 +120,95 @@ def capture_buffer(file):
     return frames
 
 
+def snapshot(file, target, reference, limit, leases):
+    fields(reference, "path sha256")
+    source = canonical_file(file)
+    size = source.stat().st_size
+    expected = reference["sha256"]
+    if not isinstance(expected, str) or not DIGEST.fullmatch(expected) or not 0 < size <= limit:
+        raise ValueError("Invalid authorized GNM producer file identity or length.")
+    if native.disk_usage(target.parent).free < size:
+        raise ValueError("Insufficient local disk space to snapshot the authorized GNM input.")
+    native.verify_checkpoint_file(source, target, size, expected, "the authorized OpenXR producer")
+    return native.pin_snapshot(target, size, expected, leases)
+
+
 def run(packet, *, checkpoint_parent=None):
     operation = packet.get("operation") if isinstance(packet, dict) else None
     if operation not in ("poses", "capture"):
         raise ValueError("Select one supported GNM operation.")
     source = "pose" if operation == "poses" else "capture"
-    fields(packet, "schemaVersion operation models clock bindings " + source)
-    if packet["schemaVersion"] != "bubo-gnm-worker-request/v1":
+    fields(packet, "schemaVersion operation models clock bindings producer " + source)
+    if packet["schemaVersion"] != "bubo-gnm-worker-request/v2":
         raise ValueError("Unsupported GNM worker request version.")
     clock = fields(packet["clock"], "rate length")
     rate, length = clock["rate"], decimal(clock["length"])
     validate_clock(rate, length)
     bindings = map_inputs(packet["bindings"])
     models = fields(packet["models"], "headBasis mapper decoder" if operation == "poses" else "headBasis mapper glr gmr")
-    if operation == "poses":
+    producer = fields(packet["producer"], "schemaVersion attempt sourceRevision modelId selection files openxrNames")
+    selected = fields(producer["selection"], "backend installation terms source authorization")
+    expected_backend = "gnm-head" if operation == "poses" else "gnm-prediction"
+    if (producer["schemaVersion"] != "bubo-gnm-producer/v1" or producer["sourceRevision"] != SOURCE_REVISION
+            or selected["backend"] != expected_backend):
+        raise ValueError("The GNM request names another authorized producer.")
+    names = producer["openxrNames"]
+    if not isinstance(names, list) or len(names) != OPENXR_DIMENSION:
+        raise ValueError("The authorized GNM mapper must declare its exact OpenXR output names.")
+    bind_names(names, bindings)
+    files = fields(producer["files"], "headBasis mapper mapperMetadata decoder" if operation == "poses" else
+                   "headBasis mapper mapperMetadata glrMetadata glrWeights gmrMetadata gmrWeights rgb timeline")
+    if checkpoint_parent is None:
+        raise ValueError("GNM requires a reserved attempt directory for verified input snapshots.")
+    checkpoint_parent = canonical_file(checkpoint_parent, directory=True)
+    with ExitStack() as ancestors:
+        native.pin_snapshot_ancestors(checkpoint_parent, ancestors)
+        with TemporaryDirectory(prefix="gnm-inputs-", dir=checkpoint_parent) as scratch, ExitStack() as leases:
+            scratch = Path(scratch)
+            native.pin_snapshot_directory(scratch, leases)
+            track, evidence = run_verified(packet, models, files, bindings, names, rate, length, scratch, leases)
+    if tuple(evidence.get("openxrNames", ())) != tuple(names):
+        raise ValueError("GNM observations were produced by a different OpenXR channel layout.")
+    return track, {**evidence, "producer": producer}
+
+
+def run_verified(packet, models, files, bindings, names, rate, length, scratch, leases):
+    basis = snapshot(models["headBasis"], scratch / "head.npz", files["headBasis"], 8 * 1024**3, leases)
+    mapper_path = canonical_file(models["mapper"])
+    mapper = snapshot(mapper_path, scratch / "model.tflite", files["mapper"], RESULT_LIMIT, leases)
+    metadata = snapshot(mapper_path.with_name("metadata.json"), scratch / "metadata.json", files["mapperMetadata"],
+                        1024 * 1024, leases)
+    if packet["operation"] == "poses":
         pose = fields(packet["pose"], "label seed cue")
         seed = decimal(pose["seed"])
         if pose["label"] not in EXPRESSION_LABELS or not 0 <= seed < 2**64:
             raise ValueError("Select a declared GNM semantic label and unsigned 64-bit seed.")
-        if not isinstance(pose["cue"], list) or not 2 <= len(pose["cue"]) <= MAX_FRAMES:
+        if not isinstance(pose["cue"], list) or not 2 <= len(pose["cue"]) <= 4096:
             raise ValueError("A pose needs bounded editable key timings.")
         cue = [(checked_ticks(decimal(key["tick"])), key["value"]) for key in
                (fields(item, "tick value") for item in pose["cue"])]
-        basis, mapper, decoder = (canonical_file(models[key]) for key in ("headBasis", "mapper", "decoder"))
-        return native.sample_pose(basis, mapper, decoder, label=pose["label"], seed=seed,
+        decoder = snapshot(models["decoder"], scratch / "decoder.npz", files["decoder"], 8 * 1024**3, leases)
+        return native.sample_pose(basis.path, mapper, metadata, decoder.path, openxr_names=names, label=pose["label"], seed=seed,
                                   bindings=bindings, cue=cue, rate=rate, length=length)
 
     capture = fields(packet["capture"], "rgb timeline accelerator preset minimumLandmarks captureEyes maximumGapMs")
-    frames, timebase, origin, offset, mirrored = capture_timeline(capture["timeline"])
-    basis, mapper = (canonical_file(models[key]) for key in ("headBasis", "mapper"))
+    timeline = snapshot(capture["timeline"], scratch / "timeline.json", files["timeline"], PACKET_LIMIT, leases)
+    rgb = snapshot(capture["rgb"], scratch / "capture.npy", files["rgb"], native.MAX_CAPTURE_BYTES + 4096, leases)
+    frames, timebase, origin, offset, mirrored = capture_timeline(timeline.path)
     glr, gmr = (canonical_file(models[key], directory=True) for key in ("glr", "gmr"))
-    if checkpoint_parent is None:
-        raise ValueError("GNM capture requires a reserved attempt directory for verified model snapshots.")
-    checkpoint_parent = canonical_file(checkpoint_parent, directory=True)
-    with TemporaryDirectory(prefix="gnm-checkpoints-", dir=checkpoint_parent) as checkpoints:
-        return native.fit_capture(capture_buffer(capture["rgb"]), frames, basis, mapper, glr, gmr,
-                                  bindings=bindings, rate=rate, length=length, timebase=timebase, origin=origin, offset=offset,
-                                  mirrored=mirrored, accelerator=capture["accelerator"], glr_preset=capture["preset"],
-                                  minimum_landmarks=capture["minimumLandmarks"], capture_eyes=capture["captureEyes"],
-                                  maximum_gap_ms=capture["maximumGapMs"], checkpoint_workspace=checkpoints)
+    preset = native.GLR_PRESETS.get(capture["preset"])
+    pinned = {"glrMetadata": native.GLR_METADATA, "glrWeights": preset,
+              "gmrMetadata": native.GMR_METADATA, "gmrWeights": native.GMR_CHECKPOINT}
+    for role, pin in pinned.items():
+        fields(files[role], "path sha256")
+        if pin is None or files[role]["sha256"] != pin[1]:
+            raise ValueError("The original capture authorization does not bind the pinned checkpoint producer.")
+    return native.fit_capture(capture_buffer(rgb.path), frames, basis.path, mapper, metadata, glr, gmr,
+                              openxr_names=names, bindings=bindings, rate=rate, length=length,
+                              timebase=timebase, origin=origin, offset=offset, mirrored=mirrored,
+                              accelerator=capture["accelerator"], glr_preset=capture["preset"],
+                              minimum_landmarks=capture["minimumLandmarks"], capture_eyes=capture["captureEyes"],
+                              maximum_gap_ms=capture["maximumGapMs"], checkpoint_workspace=scratch, leases=leases)
 
 
 def publish(file, result):
@@ -164,19 +219,21 @@ def publish(file, result):
         stream.write(payload)
         stream.flush()
         os.fsync(stream.fileno())
+    return sha256(payload).hexdigest()
 
 
 def main(args):
-    if len(args) != 3:
-        raise ValueError("The protected GNM runner supplies request, track and evidence paths.")
-    track_file, evidence_file = (canonical_file(item, write=True) for item in args[1:])
+    if len(args) != 4:
+        raise ValueError("The protected GNM runner supplies request, track and evidence paths and the protected request digest.")
+    track_file, evidence_file = (canonical_file(item, write=True) for item in args[1:3])
     if track_file.parent != evidence_file.parent or track_file == evidence_file:
         raise ValueError("GNM outputs must share one reserved attempt directory.")
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1",
                       HF_HUB_DISABLE_TELEMETRY="1", JAX_ENABLE_COMPILATION_CACHE="0")
-    track, evidence = run(strict_json(args[0]), checkpoint_parent=track_file.parent)
-    publish(track_file, track)
-    publish(evidence_file, evidence)
+    request_sha256 = args[3]
+    track, evidence = run(strict_json(args[0], request_sha256), checkpoint_parent=track_file.parent)
+    track_sha256 = publish(track_file, track)
+    publish(evidence_file, {**evidence, "workerRequestSha256": request_sha256, "workerTrackSha256": track_sha256})
 
 
 if __name__ == "__main__":

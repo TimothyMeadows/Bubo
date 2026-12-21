@@ -29,6 +29,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Protected facial performance contract checks failed.' }
     python -X utf8 tests/test-performance-blender.py --cpu-only
     if ($LASTEXITCODE -ne 0) { throw 'Facial GLB contract checks failed.' }
+    python -B -X utf8 tests/test-motion-morph.py
+    if ($LASTEXITCODE -ne 0) { throw 'Mixed motion morph contract checks failed.' }
+    python -B -X utf8 tests/test-performance-contact-qa.py
+    if ($LASTEXITCODE -ne 0) { throw 'Facial contact QA checks failed.' }
     python -I -B tests/test-performance-gnm.py
     if ($LASTEXITCODE -ne 0) { throw 'GNM facial-track fixture checks failed.' }
     python -B -X utf8 tests/test-performance-native-curves.py

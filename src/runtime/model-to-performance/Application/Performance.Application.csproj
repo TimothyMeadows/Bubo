@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><AssemblyName>Bubo.Performance.Application</AssemblyName></PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Bubo.Performance.Tests" />
     <ProjectReference Include="../Domain/Performance.Domain.csproj" />
     <ProjectReference Include="../../asset-production/AssetProduction.csproj" />
   </ItemGroup>

@@ -131,8 +131,10 @@ def validate_recipe(recipe, profile):
     if not isinstance(recipe, dict) or any(key not in recipe for key in required):
         raise ValueError("Motion recipe omits required production settings")
     no_excluded_providers(recipe)
-    if recipe["schemaVersion"] != 1 or recipe["profile"] != profile or profile not in PROFILES:
+    if type(recipe["schemaVersion"]) is not int or recipe["schemaVersion"] not in (1, 2) or recipe["profile"] != profile or profile not in PROFILES:
         raise ValueError("Recipe profile/version disagrees with the job")
+    if recipe["schemaVersion"] == 2 and (profile == "mechanical-assembly" or recipe["rig"].get("mode") != "preserve"):
+        raise ValueError("Version 2 morph recipes preserve a non-mechanical rig")
     if profile == "mechanical-assembly":
         from mechanical import validate_recipe as validate_mechanical_recipe
         validate_mechanical_recipe(recipe)
@@ -194,6 +196,8 @@ def validate_recipe(recipe, profile):
             raise ValueError("Clip channels/markers must be arrays")
         if profile != "mechanical-assembly" and any("rig" in channel.get("target", {}) for channel in clip["channels"]):
             raise ValueError("Owned-rig channel targets require mechanical-assembly")
+        from morph_motion import validate_channels
+        validate_channels(recipe, clip)
         for marker in clip["markers"]:
             finite(marker.get("time"), "Marker time", 0, (end - start) / recipe["fps"])
             text(marker.get("event"), "Marker event")
@@ -221,6 +225,7 @@ def load_job():
     import bpy
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", required=True)
+    parser.add_argument("--scripts-sha256")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
     path = Path(args.job).absolute()
     if not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
@@ -266,11 +271,17 @@ def load_job():
     if source.suffix.lower() == ".glb":
         read_glb(source)
     recipe = validate_recipe(job.get("recipe"), job.get("profile"))
+    if recipe.get("schemaVersion", 1) == 2:
+        if not isinstance(args.scripts_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", args.scripts_sha256):
+            raise ValueError("Mixed motion requires the exact staged script inventory digest")
+        # Take the inventory identity from the protected process arguments.
+        job["scriptsSha256"] = args.scripts_sha256
     return job, root, source, output, result, recipe
 
 
-def load_scene(source, fps, mechanical=False):
+def load_scene(source, fps, mechanical=False, mixed_review=False, admit_morphs=False):
     import bpy
+    imported = None
     if source.suffix.lower() == ".blend":
         bpy.ops.wm.open_mainfile(filepath=str(source), load_ui=False, use_scripts=False)
         if bpy.context.scene.render.fps != fps:
@@ -281,6 +292,9 @@ def load_scene(source, fps, mechanical=False):
         if mechanical:
             from mechanical import import_static_gltf
             import_static_gltf(source)
+        elif mixed_review:
+            from morph_motion import import_mesh_bindings
+            imported = import_mesh_bindings(source)
         else:
             bpy.ops.import_scene.gltf(filepath=str(source), loglevel=0)
         # The glTF importer creates hidden bone-display meshes; these are UI
@@ -297,12 +311,17 @@ def load_scene(source, fps, mechanical=False):
             raise ValueError("Linked/instanced dependencies require an explicit realized working copy")
         if obj.animation_data and obj.animation_data.drivers:
             raise ValueError("Executable/input drivers require explicitly baked safe channels")
+        if obj.type == "MESH" and obj.data.shape_keys:
+            state = obj.data.shape_keys.animation_data
+            if state and (state.drivers or not admit_morphs and (state.action or state.nla_tracks)):
+                raise ValueError("Animated shape keys require version 2 and may not use drivers")
     for image in bpy.data.images:
         if image.source == "FILE" and image.packed_file is None:
             raise ValueError("Unpacked external images are not allowed")
     bpy.context.scene.unit_settings.system = "METRIC"
     bpy.context.scene.unit_settings.scale_length = 1
     bpy.context.view_layer.update()
+    return imported
 
 
 def all_curves(action):
@@ -315,7 +334,8 @@ def all_curves(action):
 
 
 def owned_curves(action):
-    owners={slot.handle:slot.identifier[2:] for slot in action.slots}
+    owners = ({item["slot"]: item["node"] for item in json.loads(action["hephaera_typed_slots"])}
+              if "hephaera_typed_slots" in action else {slot.handle:slot.identifier[2:] for slot in action.slots})
     for layer in action.layers:
         for strip in layer.strips:
             for bag in strip.channelbags:
