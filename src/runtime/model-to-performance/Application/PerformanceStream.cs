@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Bubo.Performance.Domain;
 
 namespace Bubo.Performance.Application;
@@ -21,25 +20,28 @@ public sealed partial class PerformanceService
             schemaVersion = "bubo-buffered-live-attempt/v1", request, selection.Open, open.Ticket,
             hostContextSha256 = context.ContextSha256, runtimeBuildSha256 = buildSha256, startedAt = DateTimeOffset.UtcNow
         });
+        BufferedPerformanceProgress progress = new(new Tick(0), new Tick(0), new Tick(0));
         BufferedPipeOutcome outcome;
         try
         {
-            outcome = await BufferedPerformancePipe.ServeOnce(workspace, selection.Endpoint,
-                cancellation: cancellation, expectedOpen: selection.Open);
+            outcome = await BufferedPerformancePipe.ServeOnce(workspace, selection.Endpoint, null,
+                cancellation, selection.Open, counters => progress = counters);
         }
-        catch (Exception error) when (error is InvalidOperationException or IOException or JsonException or OperationCanceledException)
+        catch (Exception error)
         {
-            WriteOutcome(folder, started, error is OperationCanceledException ? "interrupted" : "failed", null);
+            var terminal = error is OperationCanceledException ? "interrupted" : "failed";
+            WriteOutcome(folder, started, new BufferedPipeOutcome(terminal, open.Ticket, progress));
             throw;
         }
-        var evidence = WriteOutcome(folder, started, outcome.Terminal, outcome);
+        outcome = outcome with { Ticket = open.Ticket, Progress = progress };
+        var evidence = WriteOutcome(folder, started, outcome);
         return new { stage = "buffered-session-ended", profile = "prepared-mono-pcm", outcome.Terminal, outcome.Ticket,
             outcome.Progress, evidence };
     }
 
-    FileIdentity WriteOutcome(string folder, FileIdentity started, string terminal, BufferedPipeOutcome? outcome) =>
+    FileIdentity WriteOutcome(string folder, FileIdentity started, BufferedPipeOutcome outcome) =>
         PerformanceJson.Write(workspace, folder + "/outcome.json", new
         {
-            schemaVersion = "bubo-buffered-live-outcome/v1", started, terminal, outcome, finishedAt = DateTimeOffset.UtcNow
+            schemaVersion = "bubo-buffered-live-outcome/v1", started, terminal = outcome.Terminal, outcome, finishedAt = DateTimeOffset.UtcNow
         });
 }

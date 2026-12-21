@@ -13,6 +13,7 @@ public static class PcmWave
     public static DecodedWave Decode(Stream input, long playableStart, long playableEnd,
         CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (!input.CanSeek || input.Position != 0 || input.Length is < 44 or > MaximumBytes)
             throw new InvalidOperationException("Speech needs a bounded seekable RIFF/WAVE.");
         using var reader = new BinaryReader(input, System.Text.Encoding.ASCII, leaveOpen: true);
@@ -69,27 +70,36 @@ public static class PcmWave
         var samples = new float[checked((int)(playableEnd - playableStart))];
         input.Position = data;
         Span<byte> buffer = stackalloc byte[8];
-        for (var frame = 0; frame < frames; ++frame)
+        try
         {
-            if ((frame & 4095) == 0) cancellation.ThrowIfCancellationRequested();
-            input.ReadExactly(buffer[..align]);
-            double mixed = 0;
-            for (var channel = 0; channel < channels; ++channel)
+            for (var frame = 0; frame < frames; ++frame)
             {
-                var bytes = buffer[(channel * bits / 8)..];
-                var value = format == 3 ? BinaryPrimitives.ReadSingleLittleEndian(bytes) : bits switch
+                if ((frame & 4095) == 0) cancellation.ThrowIfCancellationRequested();
+                input.ReadExactly(buffer[..align]);
+                double mixed = 0;
+                for (var channel = 0; channel < channels; ++channel)
                 {
-                    16 => BinaryPrimitives.ReadInt16LittleEndian(bytes) / 32768.0,
-                    24 => ((bytes[0] | bytes[1] << 8 | bytes[2] << 16) << 8 >> 8) / 8388608.0,
-                    _ => BinaryPrimitives.ReadInt32LittleEndian(bytes) / 2147483648.0
-                };
-                if (!double.IsFinite(value) || Math.Abs(value) > 1)
-                    throw new InvalidOperationException("WAV contains nonfinite or out-of-range samples.");
-                mixed += value;
+                    var bytes = buffer[(channel * bits / 8)..];
+                    var value = format == 3 ? BinaryPrimitives.ReadSingleLittleEndian(bytes) : bits switch
+                    {
+                        16 => BinaryPrimitives.ReadInt16LittleEndian(bytes) / 32768.0,
+                        24 => ((bytes[0] | bytes[1] << 8 | bytes[2] << 16) << 8 >> 8) / 8388608.0,
+                        _ => BinaryPrimitives.ReadInt32LittleEndian(bytes) / 2147483648.0
+                    };
+                    if (!double.IsFinite(value) || Math.Abs(value) > 1)
+                        throw new InvalidOperationException("WAV contains nonfinite or out-of-range samples.");
+                    mixed += value;
+                }
+                if (frame >= playableStart && frame < playableEnd) samples[frame - playableStart] = (float)(mixed / channels);
             }
-            if (frame >= playableStart && frame < playableEnd) samples[frame - playableStart] = (float)(mixed / channels);
+            cancellation.ThrowIfCancellationRequested();
+            return new DecodedWave(rate, channels, frames, samples);
         }
-        return new DecodedWave(rate, channels, frames, samples);
+        catch
+        {
+            Array.Clear(samples);
+            throw;
+        }
     }
 
     /// <summary>Centered Hann-windowed sinc evaluation at absolute sample positions.</summary>

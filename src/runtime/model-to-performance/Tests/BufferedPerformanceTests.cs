@@ -43,7 +43,7 @@ internal static class BufferedPerformanceTests
             approval, new Tick(2), new Tick(14), limits);
 
         (Workspace Workspace, FileIdentity Request, FileIdentity? Launch) Prepare(BufferedPerformanceOpen selection,
-            bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null)
+            bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null, int timeoutSeconds = 30)
         {
             var requestRef = Save("inputs/open.json", selection);
             var refs = new List<object>
@@ -62,7 +62,7 @@ internal static class BufferedPerformanceTests
                 refs.Add(new { launch.Path, launch.Sha256, kind = "input" });
             }
             const string contextPath = "host.json";
-            var budgets = new Dictionary<string, long> { ["timeoutSeconds"] = 30, ["maxLogBytes"] = 65536 };
+            var budgets = new Dictionary<string, long> { ["timeoutSeconds"] = timeoutSeconds, ["maxLogBytes"] = 65536 };
             if (maxPrivateBytes is { } memory) budgets["maxPrivateBytes"] = memory;
             _ = Save(contextPath, new
             {
@@ -97,8 +97,47 @@ internal static class BufferedPerformanceTests
         var sparse = Save("inputs/sparse.json", take with { Frames = [take.Frames[0], take.Frames[^1]] });
         var sparseAdmission = Save("inputs/sparse-admission.json", Admit(wav, sparse));
         reject(() => Open(request with { Face = sparse, Admission = sparseAdmission }), "prepared sparse take cannot deadlock during negotiated startup");
+        var blockCrossingFace = Save("inputs/sparse-startup-crossing.json", take with
+            { Frames = [take.Frames[0], take.Frames[4], take.Frames[^1]] });
+        var blockCrossing = request with { Face = blockCrossingFace,
+            Admission = Save("inputs/sparse-startup-admission.json", Admit(wav, blockCrossingFace)) };
+        reject(() => Open(blockCrossing), "sparse startup must account for the whole PCM block that crosses the first ready face");
+        using (var ready = Open(blockCrossing with { Limits = limits with { Capacity = 11 } }))
+        {
+            check(ready.PushAudio(ticket, 0, new Tick(0), 3).Status == LiveInputResult.Accepted
+                && ready.PushAudio(ticket, 1, new Tick(3), 3).Status == LiveInputResult.Accepted
+                && ready.ReadForPlayback(ticket, new float[3]) == 0
+                && ready.PushAudio(ticket, 2, new Tick(6), 3).Status == LiveInputResult.Accepted
+                && ready.ReadForPlayback(ticket, new float[3]) == 3, "sparse startup accepts the crossing block and begins playback");
+        }
         var alteredApproval = Save("inputs/expired.json", Admit(wav, face) with { ExpiresAt = clock.GetUtcNow() });
         reject(() => Open(request with { Admission = alteredApproval }), "expired prepared voice/face authorization blocks receiving");
+
+        var invalidWave = WriteWave(exactPcm, channels: 1);
+        invalidWave[0] = 0;
+        const string InvalidPath = "inputs/invalid-wave.wav";
+        File.WriteAllBytes(fixture.Resolve(InvalidPath), invalidWave);
+        var unusableWav = new FileIdentity(InvalidPath, fixture.HashProjectFile(InvalidPath));
+        var expiresWhileLoading = Prepare(request with { Wav = unusableWav,
+            Admission = Save("inputs/load-expiry-admission.json", Admit(unusableWav, face)) });
+        var loadingClock = new ExpiryTestClock { AdvanceOnRead = 2 };
+        var expiredBeforeDecode = false;
+        try { using var unused = BufferedPerformanceTransport.Open(expiresWhileLoading.Workspace, expiresWhileLoading.Request, loadingClock); }
+        catch (InvalidOperationException error)
+        {
+            expiredBeforeDecode = error.Message.Contains("expired before private audio decoding", StringComparison.Ordinal);
+        }
+        check(expiredBeforeDecode, "expiry during face and WAV verification prevents parsing even an invalid WAV");
+
+        var decodingClock = new ExpiryTestClock();
+        using (var longPcm = new PcmExpiryStream(WriteWave(new float[9000], channels: 1), decodingClock.Expire))
+        {
+            var expiredDuringDecode = false;
+            try { _ = BufferedPerformanceTransport.DecodeWave(longPcm, 0, 9000,
+                decodingClock.GetUtcNow().AddSeconds(8), decodingClock, CancellationToken.None); }
+            catch (OperationCanceledException) { expiredDuringDecode = longPcm.Position < longPcm.Length; }
+            check(expiredDuringDecode, "expiry cancels an in-progress PCM decode before it can read the rest of the take");
+        }
 
         var sparseAfterStart = Save("inputs/sparse-after-start.json", take with { Frames = [take.Frames[0], take.Frames[1], take.Frames[^1]] });
         var sparseAfterStartAdmission = Save("inputs/sparse-after-start-admission.json", Admit(wav, sparseAfterStart));
@@ -155,6 +194,17 @@ internal static class BufferedPerformanceTests
         var pipeApproval = Save("inputs/pipe-admission.json", Admit(wav, face));
         var pipeInputs = Prepare(request with { Ticket = pipeTicket, Admission = pipeApproval });
         PipeChecks(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, samples, clock, check).GetAwaiter().GetResult();
+
+        var terminalApproval = Save("inputs/terminal-admission.json", Admit(wav, face) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2) });
+        foreach (var terminal in new[] {"malformed", "interrupted", "disconnected", "timeout", "profile"})
+        {
+            var endpoint = BufferedPerformancePipe.CreateEndpoint();
+            var candidate = request with { Ticket = ticket with { Generation = 5 }, Admission = terminalApproval };
+            if (terminal == "profile") candidate = candidate with { Limits = limits with { Capacity = 1 } };
+            var attempt = Prepare(candidate, endpoint: endpoint, timeoutSeconds: terminal == "timeout" ? 1 : 30);
+            OutcomeCheck(attempt.Workspace, attempt.Request, attempt.Launch!, candidate.Ticket, endpoint, terminal, check)
+                .GetAwaiter().GetResult();
+        }
         if (streamCli is not null)
         {
             var endpoint = BufferedPerformancePipe.CreateEndpoint();
@@ -174,6 +224,67 @@ internal static class BufferedPerformanceTests
             }
             check(rejected, "prepared playback enforces the host memory budget for " + use);
         }
+    }
+
+    static async Task OutcomeCheck(Workspace workspace, FileIdentity open, FileIdentity launch,
+        BufferedPerformanceTicket ticket, string endpoint, string behavior, Action<bool, string> check)
+    {
+        const string schema = "bubo-buffered-live-command/v1";
+        var context = workspace.HostContext!;
+        var folder = workspace.Resolve(context.StateRoot + "/buffered-live");
+        var prior = Directory.Exists(folder) ? Directory.GetDirectories(folder) : [];
+        var service = new PerformanceService(workspace, context, new string('d', 64), null!, null!, null!);
+        using var interrupt = new CancellationTokenSource();
+        using var testTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = testTimeout.Token;
+        var serving = service.Execute("stream", launch.Path, interrupt.Token);
+        var startedPlayback = behavior is "malformed" or "interrupted" or "disconnected";
+        if (behavior != "timeout")
+        {
+            await using var pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            await pipe.ConnectAsync(token);
+            using var reader = new StreamReader(pipe, leaveOpen: true);
+            async Task<string?> Send<T>(T command)
+            {
+                await pipe.WriteAsync(PerformanceJson.Encode(command, indented: false), token);
+                await pipe.WriteAsync("\n"u8.ToArray(), token);
+                return await reader.ReadLineAsync(token);
+            }
+            var opened = await Send(new { schemaVersion = schema, operation = "open", request = open });
+            if (startedPlayback)
+            {
+                if (opened is null || await Send(new { schemaVersion = schema, operation = "push-audio", ticket, sequence = 0,
+                    position = "0", frames = 4 }) is null || await Send(new { schemaVersion = schema, operation = "read-audio", ticket, frames = 4 }) is null
+                    || await Send(new { schemaVersion = schema, operation = "present", ticket, position = "3" }) is null)
+                    throw new InvalidOperationException("The terminal evidence fixture could not begin playback.");
+                if (behavior == "malformed") await pipe.WriteAsync("{\n"u8.ToArray(), token);
+                if (behavior == "interrupted") interrupt.Cancel();
+                if (behavior != "disconnected") _ = await reader.ReadLineAsync(token);
+            }
+        }
+        Exception? fault = null;
+        try { await serving.WaitAsync(token); }
+        catch (Exception error) when (!testTimeout.IsCancellationRequested) { fault = error; }
+        var attempt = Directory.GetDirectories(folder).Except(prior).Single();
+        using var evidence = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(attempt, "outcome.json")));
+        var value = evidence.RootElement;
+        var outcome = value.GetProperty("outcome");
+        var progress = outcome.GetProperty("progress");
+        var terminal = behavior switch { "timeout" or "interrupted" => "interrupted", "disconnected" => "disconnected", _ => "failed" };
+        var expectedFault = behavior switch
+        {
+            "profile" => fault is ArgumentException,
+            "malformed" => fault is JsonException,
+            "disconnected" => fault is null,
+            _ => fault is OperationCanceledException
+        };
+        check(expectedFault && value.GetProperty("terminal").GetString() == terminal
+            && outcome.GetProperty("ticket").GetProperty("session").GetGuid() == ticket.Session
+            && progress.GetProperty("queued").GetString() == (startedPlayback ? "4" : "0")
+            && progress.GetProperty("handedToPlayback").GetString() == (startedPlayback ? "4" : "0")
+            && progress.GetProperty("presented").GetString() == (startedPlayback ? "3" : "0"),
+            "buffered session writes exact terminal evidence for " + behavior);
     }
 
     static async Task CliCheck(string cli, Workspace workspace, FileIdentity open, FileIdentity launch,
@@ -326,5 +437,49 @@ internal static class BufferedPerformanceTests
         public override long GetTimestamp() => ticks;
         public override DateTimeOffset GetUtcNow() => new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero).AddTicks(ticks);
         public void Advance(TimeSpan elapsed) => ticks += elapsed.Ticks;
+    }
+
+    sealed class ExpiryTestClock : TimeProvider
+    {
+        static readonly DateTimeOffset Start = new(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        ManualTimer? timer;
+        int reads;
+        bool expired;
+        internal int AdvanceOnRead { get; init; }
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (++reads == AdvanceOnRead) Expire();
+            return expired ? Start.AddSeconds(9) : Start;
+        }
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            timer = new ManualTimer(callback, state);
+        internal void Expire()
+        {
+            expired = true;
+            timer?.Fire();
+        }
+
+        sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
+        {
+            bool disposed;
+            internal void Fire() { if (!disposed) callback(state); }
+            public bool Change(TimeSpan dueTime, TimeSpan period) => !disposed;
+            public void Dispose() => disposed = true;
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+    }
+
+    sealed class PcmExpiryStream(byte[] bytes, Action expire) : MemoryStream(bytes, writable: false)
+    {
+        bool triggered;
+        public override int Read(Span<byte> buffer)
+        {
+            if (!triggered && Position >= 44)
+            {
+                triggered = true;
+                expire();
+            }
+            return base.Read(buffer);
+        }
     }
 }

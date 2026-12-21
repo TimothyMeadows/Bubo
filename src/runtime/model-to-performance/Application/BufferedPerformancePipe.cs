@@ -29,8 +29,13 @@ public static class BufferedPerformancePipe
 
     public static string CreateEndpoint() => EndpointPrefix + Guid.NewGuid().ToString("N");
 
-    public static async Task<BufferedPipeOutcome> ServeOnce(Workspace workspace, string endpoint,
-        TimeProvider? time = null, CancellationToken cancellation = default, FileIdentity? expectedOpen = null)
+    public static Task<BufferedPipeOutcome> ServeOnce(Workspace workspace, string endpoint,
+        TimeProvider? time = null, CancellationToken cancellation = default, FileIdentity? expectedOpen = null) =>
+        ServeOnce(workspace, endpoint, time, cancellation, expectedOpen, null);
+
+    internal static async Task<BufferedPipeOutcome> ServeOnce(Workspace workspace, string endpoint,
+        TimeProvider? time, CancellationToken cancellation, FileIdentity? expectedOpen,
+        Action<BufferedPerformanceProgress>? retainProgress)
     {
         ValidateEndpoint(endpoint);
         var context = workspace.HostContext ?? throw new InvalidOperationException("The local port requires protected host admission.");
@@ -52,15 +57,22 @@ public static class BufferedPerformancePipe
             || expectedOpen is not null && open.Request != expectedOpen)
             throw new InvalidOperationException("The first local command must be an exact buffered open request.");
         using var transport = BufferedPerformanceTransport.Open(workspace, open.Request, time, overall.Token);
+        try { return await RunSession(pipe, input, transport, overall.Token); }
+        finally { retainProgress?.Invoke(transport.Progress()); }
+    }
+
+    static async Task<BufferedPipeOutcome> RunSession(Stream pipe, CommandReader input, BufferedPerformanceTransport transport,
+        CancellationToken overall)
+    {
         if (transport.Info.Ticket.Generation > MaximumPortableGeneration)
             throw new InvalidOperationException("The buffered pipe actor generation exceeds its portable integer range.");
-        using var session = CancellationTokenSource.CreateLinkedTokenSource(overall.Token);
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(overall);
         session.CancelAfter(transport.Info.Lifetime);
         var token = session.Token;
         var maximumBlock = Math.Min(MaximumWireFrames, transport.Info.MaximumBlock);
         await Send(pipe, new Reply(ResponseSchema, "open", "accepted", new { transport.Info, maximumWireFrames = maximumBlock }), token);
 
-        while ((packet = await input.Read(pipe, token)) is not null)
+        while (await input.Read(pipe, token) is { } packet)
         {
             var command = PerformanceJson.Decode<Command>(packet);
             Reply result;

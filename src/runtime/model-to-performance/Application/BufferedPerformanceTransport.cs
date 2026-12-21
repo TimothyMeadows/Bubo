@@ -97,7 +97,8 @@ public sealed class BufferedPerformanceTransport : IDisposable
             throw new InvalidOperationException("The selected buffered WAV differs from its registered input identity.");
         using var stream = new FileStream(workspace.Resolve(request.Wav.Path), FileMode.Open, FileAccess.Read, FileShare.Read);
         CheckWave(stream, request.Wav.Sha256);
-        var loaded = PcmWave.Decode(stream, request.PlayableStart.Value, request.PlayableEnd.Value, cancellation);
+        var loaded = DecodeWave(stream, request.PlayableStart.Value, request.PlayableEnd.Value,
+            admission.ExpiresAt, time, cancellation);
         try
         {
             CheckWave(stream, request.Wav.Sha256);
@@ -117,6 +118,19 @@ public sealed class BufferedPerformanceTransport : IDisposable
             Array.Clear(loaded.Samples);
             throw;
         }
+    }
+
+    internal static DecodedWave DecodeWave(Stream stream, long start, long end, DateTimeOffset expiresAt,
+        TimeProvider time, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var remaining = expiresAt - time.GetUtcNow();
+        if (remaining <= TimeSpan.Zero)
+            throw new InvalidOperationException("Buffered playback authorization expired before private audio decoding.");
+        var timerLimit = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        using var expiry = new CancellationTokenSource(remaining <= timerLimit ? remaining : Timeout.InfiniteTimeSpan, time);
+        using var decoding = CancellationTokenSource.CreateLinkedTokenSource(cancellation, expiry.Token);
+        return PcmWave.Decode(stream, start, end, decoding.Token);
     }
 
     /// <summary>Queue an exact slice of the admitted source; retries after backpressure keep the same sequence.</summary>
@@ -299,8 +313,11 @@ public sealed class BufferedPerformanceTransport : IDisposable
             if (initialReady < 0 && frame.At.Value >= threshold) initialReady = index;
             previous = frame.At.Value;
         }
+        // A producer block is atomic and can end after the first sparse pose that makes playback ready.
+        var startupBlockEnd = initialReady < 0 ? long.MaxValue
+            : Math.Min(take.Frames[initialReady].At.Value + limits.MaximumBlock - 1L, length);
         if (previous != length || !take.Frames[^1].Values.AsSpan().SequenceEqual(take.Neutral)
-            || initialReady < 0 || initialReady >= limits.FacialCapacity || take.Frames[initialReady].At.Value > limits.Capacity)
+            || initialReady >= limits.FacialCapacity || startupBlockEnd > limits.Capacity)
             throw new InvalidOperationException("The buffered take needs a neutral terminal pose and buffers that can reach startup.");
     }
 
