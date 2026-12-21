@@ -16,6 +16,7 @@ The host registers the request and each source identity in an art context with t
 | Operation | Input and result |
 | --- | --- |
 | `doctor`, `setup` | Report available operations and prerequisites. Both are read-only. |
+| `move-directory` | Host-internal atomic no-replacement move for a performance publication or its recovery. Requires exact physical directory identity, scoped write permission, and explicit promotion authority. |
 | `init` | Register a recipe at a fresh task, asset, and version. A revision can retain its previous manifest. |
 | `inspect`, `status` | Show declared channel coverage and current stage identities. |
 | `prepare-rig` | Inspect the exact registered editable source with Blender. The report supplies the `rig/<inspection SHA-256>` review subject. |
@@ -40,6 +41,8 @@ Use a self-contained, uncompressed, little-endian 64-bit `.blend` working copy i
 The master clock rate and exact tick length are explicit. Keys and audio intervals use decimal strings. Imported speech stays on its approved audio clock. In generated and hybrid modes speech owns articulation. Hybrid replaces capture articulation while eligible captured expression can be retimed with explicit anchors. Directed mode needs only authored keys. Captured mode takes an authorized normalized capture track. The `speech-animation`, `capture-retarget`, and `rig-authoring` grants bind the exact applicable input, task, purpose and expiry. The portable package carries only asset IDs, clock, target bindings and portable files. The work files and grant records remain outside it.
 
 The producer and its deterministic fixtures accept existing normalized inputs. `doctor` reports native GNM, Audio2Face, and live availability separately from what the CPU workflow supports. The prepared rig decision uses Bubo's shared independent model review envelope. The host retains full-line creative and actual target-engine review before authorized publication. See the optional [Audio2Face worker](audio2face/README.md) and the [GNM track adapters](providers/gnm/README.md) for dependency-specific setup and qualification.
+
+`move-directory` accepts a `directoryMove` with `action`, canonical `source`, canonical `destination`, and the exact source `identity` as decimal strings for `device`, `inode`, and `birthtimeUnixNanoseconds`. The host's writable publication scope is `assets/models`. `publish` moves a `.performance-<uuid>` sibling to the chosen asset directory. `withdraw` moves the asset directory into a `.performance-recovery-<uuid>/output` path in the same parent. `restore` reverses the latter move when the runtime destination is available. The primitive returns `moved` or `destination-exists` and echoes the request. Windows uses the native directory handle rename. Linux requires filesystem support for physical directory identity and `renameat2(RENAME_NOREPLACE)`. The host owns rights verification and the transaction journal.
 
 ## Verify a synthetic fixture
 

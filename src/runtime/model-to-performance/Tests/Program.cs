@@ -185,6 +185,7 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400
     speechMap with { Bindings = [speechMap.Bindings[0] with { Name = "wrongName" }] }), "missing provider pose name is rejected");
 
 PerformanceLiveTests.Run(Check, Reject);
+await DirectoryMoveTests.Run(Check);
 RigPublicationTests.Run(Check, Reject);
 await GnmDispatchFixtures.Run(Check);
 var streamCli = args is ["--stream-cli", var selectedCli] ? Path.GetFullPath(selectedCli) : null;

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Bubo.Host;
 using Bubo.Performance.Domain;
@@ -7,8 +8,14 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
-    IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm)
+    IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm, IPerformanceDirectoryMover? directoryMover)
 {
+    public PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
+        IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm)
+        : this(workspace, context, buildSha256, authoring, speech, gnm, null)
+    {
+    }
+
     public PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
         IPerformanceAuthoring authoring, IPerformanceSpeech speech)
         : this(workspace, context, buildSha256, authoring, speech, UnavailableGnm.Instance)
@@ -42,6 +49,12 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["contactProbes"] = "bubo-performance-contact-probes/v1"
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
+        ["directoryMove"] = new JsonObject
+        {
+            ["operation"] = "move-directory", ["mode"] = "atomic-no-replace", ["scope"] = "performance-publication",
+            ["platformSupported"] = OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
+                && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64
+        },
         ["bufferedPlayback"] = new JsonObject
         {
             ["operation"] = "stream", ["profile"] = "prepared-mono-pcm", ["transport"] = "local-named-pipe",
@@ -92,6 +105,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             "speech" => await GenerateSpeech(request.Value, cancellation),
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
             "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
+            "move-directory" => MoveDirectory(request.Value.DirectoryMove!, cancellation),
             "init" => Initialize(request.Value, cancellation),
             "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" or "contact-qa" =>
                 await ExecuteStage(request.Value, cancellation),
