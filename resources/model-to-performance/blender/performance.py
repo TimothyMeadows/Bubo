@@ -31,6 +31,7 @@ def audited_helper(relative, name):
 
 morph = audited_helper("model-to-animation/blender/morph.py", "_bubo_performance_morph")
 glb = audited_helper("model-to-performance/blender/performance_glb.py", "_bubo_performance_glb")
+contact_qa = audited_helper("model-to-performance/blender/contact_qa.py", "_bubo_performance_contact_qa")
 require = glb.require
 CLIP = glb.CLIP
 
@@ -551,6 +552,8 @@ def main():
         fields(job, (*base, "curves"), ("bodyClip",))
     elif mode == "verify":
         fields(job, (*base, "curves", "authored"))
+    elif mode == "contact-qa":
+        fields(job, (*base, "curves", "authored", "probes"))
     else:
         require(mode == "inspect", "Unknown performance Blender operation")
         fields(job, base)
@@ -569,23 +572,36 @@ def main():
         validate_curves(curves)
         input_refs.append(job["curves"])
     output.mkdir(parents=True, exist_ok=True)
-    if mode == "verify":
+    if mode in ("verify", "contact-qa"):
         require(source.suffix.lower() == ".glb", "Fresh performance verification requires the actual GLB")
         packet = document(file_ref(root, job["authored"]))
         input_refs.append(job["authored"])
         require(packet.get("schemaVersion") == "bubo-performance-blender-bindings/v1",
                 "Performance binding packet has the wrong schema")
+        plan = None
+        if mode == "contact-qa":
+            spec = document(file_ref(root, job["probes"]))
+            plan = contact_qa.parse(spec, job["input"], curves["clock"])
+            input_refs.append(job["probes"])
         with TemporaryDirectory(prefix="reimport-actor-", dir=output) as temp:
             snapshot = Path(temp) / "actor.glb"
             copy_admitted(source, snapshot, job["input"]["sha256"], glb.MAX_GLB)
             gltf, binary = glb.read_glb(snapshot)
             metrics = glb.verify(gltf, binary, curves, packet)
             importer = import_actor(snapshot, gltf)
-            metrics["reimport"] = check_reimport(curves, gltf, binary, packet, importer)
-        report = {"schemaVersion": "bubo-performance-blender-verification/v1", "freshImport": True,
-                  "glb": job["input"], "bindings": job["authored"], "curves": job["curves"], "metrics": metrics,
-                  "blenderVersion": bpy.app.version_string}
-        result = output / "verification.json"
+            if plan is None:
+                metrics["reimport"] = check_reimport(curves, gltf, binary, packet, importer)
+            else:
+                metrics = contact_qa.evaluate(gltf, importer, plan, curves["clock"])
+        report = {"freshImport": True, "glb": job["input"], "bindings": job["authored"], "curves": job["curves"],
+                  "metrics": metrics, "blenderVersion": bpy.app.version_string}
+        if plan is None:
+            report["schemaVersion"] = "bubo-performance-blender-verification/v1"
+            result = output / "verification.json"
+        else:
+            report.update(schemaVersion="bubo-performance-contact-qa/v1", probes=job["probes"], clip=CLIP,
+                          clock=curves["clock"], units="meters", bodyLayer="independent-face")
+            result = output / "contact-qa.json"
     else:
         load_actor(source, job["input"]["sha256"], output)
         identity = inspect_scene()

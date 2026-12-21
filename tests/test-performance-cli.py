@@ -136,6 +136,11 @@ def main():
         assert any(key["tick"] == "6001" and key["value"] == 0.8 for key in curves["channels"][0]["keys"])
         assert curves["channels"][0]["keys"][-1] == {"tick": "24000", "value": 0.15}
         assert invoke("validate", manifest=manifest) == composed
+        probes = admit(save("inputs/contact-probes.json", {}))
+        invoke("contact-qa", manifest=manifest, expected="missing or operation-inapplicable fields")
+        invoke("contact-qa", manifest=manifest, contactProbes=probes, expected="missing or operation-inapplicable fields")
+        invoke("contact-qa", manifest=manifest, contactProbes=probes, bakeReceipt=probes, expected="exact original bake receipt")
+        invoke("status", manifest=manifest, contactProbes=probes, expected="operation-inapplicable fields")
         initial_curves = curves_file.read_bytes()
         curves_file.write_bytes(initial_curves + b"\n")
         invoke("validate", manifest=manifest, expected="saved performance composition differs")

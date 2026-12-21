@@ -119,6 +119,13 @@ public sealed partial class PerformanceService
     object VerifyBaked(FileIdentity manifestRef, Manifest manifest, Inputs inputs, Curves curves,
         Packet<BakeReceipt> receipt, CancellationToken cancellation)
     {
+        VerifyBakeEvidence(manifestRef, manifest, inputs, curves, receipt, cancellation);
+        return BakedResult(manifest, receipt.Value, receipt.Identity);
+    }
+
+    void VerifyBakeEvidence(FileIdentity manifestRef, Manifest manifest, Inputs inputs, Curves curves,
+        Packet<BakeReceipt> receipt, CancellationToken cancellation)
+    {
         var data = receipt.Value;
         var rig = ReadPreparedRig(manifestRef, manifest, inputs.Rig);
         _ = VerifyComposition(manifestRef, manifest, curves);
@@ -130,7 +137,6 @@ public sealed partial class PerformanceService
         VerifyProduct(data, curves, cancellation);
         CheckFresh(inputs, cancellation);
         _ = AdmitRig(rig.Value.Source, rig.Value.Authorization);
-        return BakedResult(manifest, data, receipt.Identity);
     }
 
     Packet<BakeReceipt> ReadBakeReceipt(Manifest manifest, FileIdentity? expectedReceipt)
@@ -381,12 +387,12 @@ public sealed partial class PerformanceService
     }
 
     async Task RunBlender(string executable, string attempt, string operation, FileIdentity input, CancellationToken cancellation,
-        FileIdentity? curves = null, FileIdentity? bindings = null, string? bodyClip = null)
+        FileIdentity? curves = null, FileIdentity? bindings = null, string? bodyClip = null, FileIdentity? probes = null)
     {
         cancellation.ThrowIfCancellationRequested();
         var path = attempt + "/" + operation + "-job.json";
         var job = new BlenderPerformanceJob("bubo-performance-blender-job/v1", operation, workspace.Root, input,
-            attempt + "/" + operation, curves, bindings, bodyClip);
+            attempt + "/" + operation, curves, bindings, bodyClip, probes);
         _ = PerformanceJson.Write(workspace, path, job);
         await authoring.Run(executable, path, attempt + "/" + operation + ".log", cancellation);
     }

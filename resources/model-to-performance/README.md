@@ -24,6 +24,7 @@ The host registers the request and each source identity in an art context with t
 | `poses`, `capture` | Optionally produce a normalized GNM authored or capture track before initialization. These routes require a registered Windows x64 Python/model closure, current terms, explicit source authority and the shared native owner. |
 | `bake` | Bind the exact prepared rig and independent model decision, save Blender and GLB, and verify with another Blender process. |
 | `export`, `verify-package` | Reread the completed package, inventory, exact source and bake receipts and bindings without changing the candidate or launching Blender. |
+| `contact-qa` | Measure calibrated contact and deformation probes against the verified portable clip in fresh Blender. |
 | `validate` | Validate the exact current recipe, composition, or baked package at its available stage. |
 
 Run calibration and keep the selected rig map tied to the actual Blender inspection fingerprint. A named shape key has an exact object, target, range and neutral weight. A bone mapping names one object, bone and unit local rotation axis and uses radians. Conflicting owners, changed targets or inconsistent neutral values stop authoring. The fixed Blender script closure is covered by the compiled Bubo resource catalogue. The script never runs embedded Blender code or installs anything.
@@ -51,3 +52,18 @@ python tests/test-performance-blender.py --blender ABSOLUTE_BLENDER_4_5 --requir
 ```
 
 The native fixture creates a redistributable asymmetric character with a multi-primitive face, a jaw, independent left and right facial targets, and a body clip holding a prop. The protected CLI test uses synthetic review metadata and disables promotion. The direct Blender fixture retains its native evidence under `.bubo/performance-blender-evidence/`.
+
+## Geometry contact evidence
+
+Use `contact-qa` after the package is baked and verified. The `bubo-performance-request/v1` operation takes the exact `manifest` and a `contactProbes` file reference registered as `input`. Use the same verified Blender and rig, source, review and policy references needed by `verify-package`. This optional diagnostic leaves the candidate and package unchanged and puts its `bubo-performance-contact-qa/v1` evidence under the private manifest directory. The dispatch can succeed with `passed: false` when a measurement violates a threshold.
+
+| Probe specification field | Required value |
+| --- | --- |
+| `schemaVersion`, `glb`, `clip`, `clock`, `units` | `bubo-performance-contact-probes/v1`, the exact delivered GLB path and SHA-256, `PerformanceFace`, the master clock with decimal ticks, and `meters`. |
+| `probes` | Unique IDs and probe kinds. A `lip-contact` pair has `first`, `second` and `maximumGap`. A `deformation` pair has `first`, `second`, `minimumDistance` and `maximumDistance`. A `tooth-clearance` probe has `first`, `teeth` and `minimumClearance`. |
+| Surface point | A `mesh` reference containing the exact glTF `node` index and `name`, the triangulated `triangle` index in the fresh Blender import, its three ordered `vertices`, and three barycentric `weights` summing to one. The tooth target uses the same mesh reference without a triangle. |
+| `windows` | Unique IDs, ordered `startTick` and `endTick`, positive `stepTicks` and selected probe IDs. Windows sample both endpoints and reject work that exceeds the geometric or time-sample budgets. |
+
+The verifier activates only the independent facial action and evaluates Blender geometry at absolute sample times, including subframes. Signed tooth distance is negative inside a calibrated connected, closed, consistently wound tooth surface. A renderer-only shell with open seams needs a compatible closed measurement surface before claiming signed clearance. A probe measures its exact location and recorded window. Global mouth collision, acoustic event accuracy, creative acceptance and in-engine sync require separate evidence. A changed GLB, probe specification or timing selection requires new evidence. Silent clips and existing workflows have no new prerequisite.
+
+Run `python tests/test-performance-contact-qa.py --blender ABSOLUTE_BLENDER_4_5 --require-blender` for the original synthetic fixture. It uses actual baked GLBs to check a short closure, lost contact, tooth penetration and a rest deformation distance. CPU parser tests run without Blender. For explicit diagnostic integration, the existing audited `performance.py --job` entry point also accepts `operation: contact-qa` with exact `input` GLB, `authored` bindings, `curves`, `probes` and a fresh private output directory. Use the documented factory-started, offline Blender process flags.

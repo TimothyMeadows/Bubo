@@ -24,7 +24,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["request"] = "bubo-performance-request/v1", ["recipe"] = "bubo-performance-recipe/v1",
             ["manifest"] = ManifestSchema, ["rig"] = "bubo-face-rig/v1", ["track"] = "bubo-face-track/v1",
-            ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema
+            ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
+            ["contactProbes"] = "bubo-performance-contact-probes/v1"
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["bufferedPlayback"] = new JsonObject
@@ -78,7 +79,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
             "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
             "init" => Initialize(request.Value, cancellation),
-            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" =>
+            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" or "contact-qa" =>
                 await ExecuteStage(request.Value, cancellation),
             _ => throw new InvalidOperationException("Unsupported performance operation.")
         };
@@ -153,6 +154,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             return await PrepareRig(request, manifest, inputs, cancellation);
         if (request.Operation == "bake")
             return await Bake(request, manifest, inputs, curves, cancellation);
+        if (request.Operation == "contact-qa")
+            return await MeasureContact(request, manifest, inputs, curves, cancellation);
         if (request.Operation is "export" or "verify-package" || packageExists && request.Operation is ("status" or "validate"))
             return VerifyBaked(manifestRef, manifest, inputs, curves, ReadBakeReceipt(manifest, request.BakeReceipt), cancellation);
         if (rigExists && request.Operation is ("status" or "validate"))
