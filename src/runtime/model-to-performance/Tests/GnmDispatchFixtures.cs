@@ -3,6 +3,7 @@ using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Bubo.Performance.Infrastructure;
 using Hephaera.AssetProduction;
+using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
 internal static class GnmDispatchFixtures
 {
@@ -33,6 +34,10 @@ internal static class GnmDispatchFixtures
             check(differentTask.Launches == 0, "GNM cannot select a new ledger root to reset a source allowance");
 
             var alternate = Write(root, "inputs/alternate.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "456" }));
+            var noProvider = new Worker(root);
+            await Reject(() => Dispatch(root, "fixture-legacy", alternate, noProvider, legacy: true), "No protected GNM worker is configured");
+            check(noProvider.Launches == 0 && Claims(root, "gnm-head", alternate) == 0,
+                "The original five-argument receiver requires explicit opt-in for GNM and never reserves an attempt");
             var expired = new Worker(root);
             await Reject(() => Dispatch(root, "fixture-c", alternate, expired, expiresAt: DateTimeOffset.UnixEpoch), "Current GNM source authority");
             check(expired.Launches == 0 && Claims(root, "gnm-head", alternate) == 0, "GNM expired source authority fails before consuming an attempt");
@@ -112,11 +117,69 @@ internal static class GnmDispatchFixtures
             var reEdit = Write(root, "inputs/re-edit.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Capture: otherCapture));
             await Reject(() => Dispatch(root, "fixture-e", reEdit, new Worker(root), otherCapture), "allowance for this source is exhausted");
             check(Claims(root, "gnm-prediction", video) == 1, "GNM prepared capture edits do not reset the original video's allowance");
+            await TestOwnedLifetime(root, check);
         }
         finally
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    static async Task TestOwnedLifetime(string root, Action<bool, string> check)
+    {
+        var executable = Environment.ProcessPath;
+        if (!new NativeProcess().SupportsPrivateMemoryLimit || executable is null
+            || Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("NOT RUN: live GNM ownership fixture requires a built apphost and 64-bit Windows owned-job limits. No model runs here.");
+            return;
+        }
+
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var queuedSource = Write(root, "inputs/queued.json",
+            new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "323" }));
+        var queued = new Worker(root, executable: executable);
+        const string queueTask = "fixture-owned-queue";
+        using (await GpuLease.Acquire(12, safety.Token))
+        {
+            var operation = Dispatch(root, queueTask, queuedSource, queued,
+                termsExpireAt: DateTimeOffset.UtcNow.AddSeconds(4), cancellation: safety.Token);
+            await GnmOwnedProcessFixture.WaitFor(() => GuardianFiles(queueTask, "job.json").Length == 1, operation, safety.Token);
+            check(!operation.IsCompleted && queued.Owned?.Marker is { } marker && !File.Exists(marker)
+                && Claims(root, "gnm-head", queuedSource) == 0, "The real GPU guardian queues GNM while another owner holds the lease");
+            await RejectCancellation(() => operation);
+            var result = GuardianResult(queueTask);
+            check(!safety.IsCancellationRequested && result.Status == "failed" && result.NativeRetired
+                && !File.Exists(queued.Owned!.Marker) && Claims(root, "gnm-head", queuedSource) == 0
+                && !File.Exists(Path.Combine(root, queued.Owned.Attempt!, "receipt.json")),
+                "Expiry in the real GPU queue retires ownership with zero reservations, no child and no successful GNM receipt");
+        }
+
+        var activeSource = Write(root, "inputs/owned-running.json",
+            new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "432" }));
+        var active = new Worker(root, executable: executable);
+        const string activeTask = "fixture-owned-process";
+        var running = Dispatch(root, activeTask, activeSource, active,
+            expiresAt: DateTimeOffset.UtcNow.AddSeconds(6), cancellation: safety.Token);
+        await GnmOwnedProcessFixture.WaitFor(() => active.Owned?.Marker is { } marker && File.Exists(marker), running, safety.Token);
+        var identities = JsonSerializer.Deserialize<GnmOwnedProcessFixture.Identity[]>(File.ReadAllBytes(active.Owned!.Marker!))!;
+        check(identities.Length == 2 && identities.All(GnmOwnedProcessFixture.Alive)
+            && Claims(root, "gnm-head", activeSource) == 1, "The real guardian launches the model-free GNM worker and its child after one reservation");
+        await RejectCancellation(() => running);
+        var finished = GuardianResult(activeTask);
+        using var available = await GpuLease.Acquire(4, safety.Token);
+        check(!safety.IsCancellationRequested && finished.Status == "failed" && finished.NativeRetired
+            && !identities.Any(GnmOwnedProcessFixture.Alive) && Claims(root, "gnm-head", activeSource) == 1
+            && !File.Exists(Path.Combine(root, active.Owned.Attempt!, "receipt.json")),
+            "Expiry kills both real processes before reusing GPU ownership and retains exactly one failed GNM claim");
+
+        string[] GuardianFiles(string task, string name)
+        {
+            var directory = Path.Combine(root, ".hephaera/.cache/tasks", task, "performance-inference/gpu-guardian");
+            return Directory.Exists(directory) ? Directory.GetFiles(directory, name, SearchOption.AllDirectories) : [];
+        }
+        GpuGuardianOutcome GuardianResult(string task) => JsonSerializer.Deserialize<GpuGuardianOutcome>(
+            File.ReadAllBytes(GuardianFiles(task, "result.json").Single()), Workspace.Json)!;
     }
 
     static void TestClosedInstallation(string root, Action<bool, string> check)
@@ -203,7 +266,7 @@ internal static class GnmDispatchFixtures
 
     static async Task<PerformanceExecution<object>> Dispatch(string root, string task, FileIdentity source, Worker worker,
         GnmCapture? capture = null, string? performer = null, DateTimeOffset? expiresAt = null, CancellationToken cancellation = default,
-        string mediaState = MediaState, DateTimeOffset? termsExpireAt = null)
+        string mediaState = MediaState, DateTimeOffset? termsExpireAt = null, bool legacy = false)
     {
         var backend = capture is null ? "gnm-head" : "gnm-prediction";
         var operation = capture is null ? "poses" : "capture";
@@ -224,6 +287,8 @@ internal static class GnmDispatchFixtures
             Reference(authority, capture is null ? "rights" : "consent"), Reference(request, "input")
         };
         if (capture is not null) references.AddRange([Reference(capture.Original, "input"), Reference(capture.Rgb, "input"), Reference(capture.Timeline, "input")]);
+        var tools = worker.Executable is { } executable
+            ? new object[] { new { path = executable, sha256 = Workspace.Hash(executable), kind = "fixture-process" } } : [];
         var contextFile = Write(root, "context.json", new
         {
             schemaVersion = "bubo-host-context/v1", projectRoot = root, task,
@@ -232,10 +297,12 @@ internal static class GnmDispatchFixtures
             policy = new { pipeline = "LOCAL", styleSha256 = metadata.Sha256, media = metadata,
                 engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = new string('a', 64), registrySha256 = Build },
                 libraries = Array.Empty<string>() },
-            references, tools = Array.Empty<object>(), budgets = new { timeoutSeconds = 30, maxLogBytes = 32768, maxPrivateBytes = 268435456 }
+            references, tools, budgets = new { timeoutSeconds = 30, maxLogBytes = 32768, maxPrivateBytes = 1_073_741_824 }
         });
-        var host = Bubo.Host.HostExecutionContext.Load(root, contextFile.Path);
-        var service = new PerformanceService(new Workspace(root, host), host, Build, worker, worker, worker);
+        var host = HostExecutionContext.Load(root, contextFile.Path);
+        var workspace = new Workspace(root, host);
+        var service = legacy ? new PerformanceService(workspace, host, Build, worker, worker)
+            : new PerformanceService(workspace, host, Build, worker, worker, worker.Receiver(host));
         return await service.Execute(operation, request.Path, cancellation);
     }
 
@@ -250,11 +317,15 @@ internal static class GnmDispatchFixtures
     }
 
     private sealed class Worker(string root, bool wrongClock = false, CancellationTokenSource? cancel = null,
-        CancellationTokenSource? callback = null, bool waitForExpiry = false)
+        CancellationTokenSource? callback = null, bool waitForExpiry = false, string? executable = null)
         : IPerformanceAuthoring, IPerformanceSpeech, IPerformanceGnm
     {
         public int Launches { get; private set; }
         public string? Attempt { get; private set; }
+        internal string? Executable => executable;
+        internal GnmOwnedProcessFixture? Owned { get; private set; }
+        internal IPerformanceGnm Receiver(HostExecutionContext host)
+            => executable is null ? this : Owned = new GnmOwnedProcessFixture(host, executable);
         public string VerifyBundle() => throw new InvalidOperationException("The GNM fixture never runs Blender.");
         public Task Run(string executable, string jobPath, string logPath, CancellationToken cancellation) => throw new InvalidOperationException("The GNM fixture never runs Blender.");
         public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)

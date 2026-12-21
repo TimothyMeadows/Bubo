@@ -9,6 +9,20 @@ namespace Bubo.Performance.Application;
 public sealed partial class PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
     IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm)
 {
+    public PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
+        IPerformanceAuthoring authoring, IPerformanceSpeech speech)
+        : this(workspace, context, buildSha256, authoring, speech, UnavailableGnm.Instance)
+    {
+    }
+
+    sealed class UnavailableGnm : IPerformanceGnm
+    {
+        internal static readonly UnavailableGnm Instance = new();
+
+        public Task<GnmWorkerResult> Generate(GnmNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+            => Task.FromException<GnmWorkerResult>(new InvalidOperationException("No protected GNM worker is configured for this performance receiver."));
+    }
+
     const string ManifestName = "manifest.json";
     const string CompositionDirectory = "composition";
     const string CurvesName = "curves.json";

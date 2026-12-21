@@ -64,7 +64,7 @@ internal static class RigPublicationTests
             });
             var context = HostExecutionContext.Load(root, path);
             var providers = new RejectProviders();
-            return new PerformanceService(new Workspace(root, context), context, new string('e', 64), runner, providers, providers);
+            return new PerformanceService(new Workspace(root, context), context, new string('e', 64), runner, providers);
         }
 
         var init = Save("inputs/init.json", new PerformanceRequest("bubo-performance-request/v1", "fixture-init", "init",
@@ -164,12 +164,9 @@ internal static class RigPublicationTests
         }
     }
 
-    sealed class RejectProviders : IPerformanceSpeech, IPerformanceGnm
+    sealed class RejectProviders : IPerformanceSpeech
     {
         public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
             CancellationToken cancellation) => throw new InvalidOperationException("No speech process is supplied by this fixture.");
-
-        public Task<GnmWorkerResult> Generate(GnmNativeInput input, Func<CancellationToken, Task> reserve,
-            CancellationToken cancellation) => throw new InvalidOperationException("No GNM process is supplied by this fixture.");
     }
 }
