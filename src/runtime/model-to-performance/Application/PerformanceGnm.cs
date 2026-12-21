@@ -11,6 +11,12 @@ public sealed partial class PerformanceService
     const string GnmInputSchema = "bubo-gnm-source/v1";
     const string GnmRootPrefix = "model-to-performance/gnm/";
     const int GnmChannels = 68;
+    static readonly HashSet<string> GnmPoseLabels = new(StringComparer.Ordinal)
+    {
+        "SURPRISE", "DISGUST", "SUCK", "COMPRESS_FACE", "STRETCH_FACE", "HAPPY", "SQUINT", "PLATYSMA", "BLOW",
+        "FUNNELER", "SMILE_WIDE", "CORNERS_DOWN", "PUCKER", "WINK_LEFT", "WINK_RIGHT", "MOUTH_LEFT", "MOUTH_RIGHT",
+        "LIPS_ROLL_IN", "SNARL", "TONGUE_CENTER"
+    };
 
     async Task<object> GenerateGnm(PerformanceRequest request, CancellationToken cancellation)
     {
@@ -52,6 +58,14 @@ public sealed partial class PerformanceService
             || terms.MaximumAttempts is < 1 or > 16)
             throw new InvalidOperationException("Current GNM model terms must bind the exact installation, shared state and finite attempt allowance.");
 
+        var expires = terms.ExpiresAt < grant.ExpiresAt ? terms.ExpiresAt : grant.ExpiresAt;
+        using var authority = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var remaining = expires - DateTimeOffset.UtcNow;
+        if (remaining <= TimeSpan.Zero)
+            throw new InvalidOperationException("GNM terms or private source authority expired.");
+        if (remaining <= TimeSpan.FromMilliseconds(uint.MaxValue - 1))
+            authority.CancelAfter(remaining);
+
         var inputs = new List<FileIdentity> { selection.Source, selection.Authorization, selection.Installation, selection.Terms };
         if (capture is not null)
         {
@@ -63,12 +77,19 @@ public sealed partial class PerformanceService
             GnmInputFile(capture.Timeline, 2 * 1024 * 1024, ".json");
         }
 
-        void Fresh()
+        void CurrentAuthority(CancellationToken token = default)
         {
-            cancellation.ThrowIfCancellationRequested();
-            context.ValidateFresh();
-            if (terms.ExpiresAt <= DateTimeOffset.UtcNow || grant.ExpiresAt <= DateTimeOffset.UtcNow)
+            token.ThrowIfCancellationRequested();
+            authority.Token.ThrowIfCancellationRequested();
+            if (expires <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("GNM terms or private source authority expired.");
+        }
+
+        void Fresh(CancellationToken token = default)
+        {
+            CurrentAuthority(token);
+            context.ValidateFresh();
+            CurrentAuthority(token);
         }
 
         Fresh();
@@ -79,9 +100,9 @@ public sealed partial class PerformanceService
         var input = new GnmNativeInput(attempt, request.Operation, selection, installation, source, inputs.ToArray());
         var result = await gnm.Generate(input, token =>
         {
-            token.ThrowIfCancellationRequested();
-            Fresh();
+            Fresh(token);
             using var ownership = workspace.Lock(claims + "/claim.lock");
+            CurrentAuthority(token);
             var allowance = claims + "/allowance.json";
             if (!File.Exists(workspace.Resolve(allowance)))
                 _ = PerformanceJson.Write(workspace, allowance, terms.MaximumAttempts);
@@ -89,6 +110,7 @@ public sealed partial class PerformanceService
             if (initial is < 1 or > 16 || Directory.EnumerateFiles(workspace.Resolve(claims), "claim-*.json")
                     .Take(Math.Min(initial, terms.MaximumAttempts)).Count() >= Math.Min(initial, terms.MaximumAttempts))
                 throw new InvalidOperationException("The immutable GNM attempt allowance for this source is exhausted.");
+            CurrentAuthority(token);
             _ = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
             {
                 task = context.TaskId, attempt, request.RequestId, backend, original, selection.Source,
@@ -96,7 +118,7 @@ public sealed partial class PerformanceService
                 reservedAt = DateTimeOffset.UtcNow
             });
             return Task.CompletedTask;
-        }, cancellation);
+        }, authority.Token);
         Fresh();
         if (result.Track.Path != attempt + "/worker-track.json" || result.Evidence.Path != attempt + "/worker-evidence.json")
             throw new InvalidOperationException("GNM worker output escaped its allocated private attempt.");
@@ -110,13 +132,17 @@ public sealed partial class PerformanceService
             throw new InvalidOperationException("GNM observation evidence differs from the selected local source or model.");
         Fresh();
         var canonical = PerformanceJson.Write(workspace, attempt + "/track.json", track);
-        var receipt = PerformanceJson.Write(workspace, attempt + "/receipt.json", new
+        CurrentAuthority();
+        var provisional = PerformanceJson.Write(workspace, attempt + "/receipt.pending.json", new
         {
             schemaVersion = "bubo-performance-gnm/v1", backend, operation = request.Operation, original, selection.Source,
             selection.Installation, selection.Authorization, selection.Terms, installation.ModelId, installation.SourceRevision,
             runtimeBuildSha256 = buildSha256, source.Clock, track = canonical, observations = result.Evidence,
             qualification = "needs-native-and-runtime-qualification"
         });
+        CurrentAuthority();
+        var receipt = new FileIdentity(attempt + "/receipt.json", provisional.Sha256);
+        File.Move(workspace.Resolve(provisional.Path), workspace.ResolveWrite(receipt.Path));
         return new { operation = request.Operation, stage = "inferred-track", track = canonical, evidence = receipt, qualified = false };
     }
 
@@ -135,16 +161,16 @@ public sealed partial class PerformanceService
         Timeline.ValidateClock(source.Clock);
         if (source.SchemaVersion != GnmInputSchema || poses != (source.Pose is not null) || poses == (source.Capture is not null)
             || source.Bindings is null || source.Bindings.Length is < 1 or > GnmChannels
-            || source.Bindings.Any(binding => binding is null || !GnmName(binding.ProviderName) || !GnmName(binding.SemanticId)
-                || !Unit(binding.Neutral))
+            || source.Bindings.Any(binding => binding is null || !GnmProviderName(binding.ProviderName) || !Mixer.IsSemanticId(binding.SemanticId)
+                || !Normalized(binding.Neutral))
             || source.Bindings.Select(binding => binding.ProviderName).Distinct(StringComparer.Ordinal).Count() != source.Bindings.Length
             || source.Bindings.Select(binding => binding.SemanticId).Distinct(StringComparer.Ordinal).Count() != source.Bindings.Length)
             throw new InvalidOperationException("A bounded, named GNM source and unique semantic bindings are required.");
         if (source.Pose is { } pose)
         {
-            if (pose.Label.Length is < 1 or > 32 || pose.Label.Any(ch => !char.IsAsciiLetterUpper(ch) && ch != '_')
+            if (!GnmPoseLabels.Contains(pose.Label)
                 || !ulong.TryParse(pose.Seed, NumberStyles.None, CultureInfo.InvariantCulture, out var seed)
-                || seed.ToString(CultureInfo.InvariantCulture) != pose.Seed || pose.Cue is null || pose.Cue.Length is < 2 or > 6000
+                || seed.ToString(CultureInfo.InvariantCulture) != pose.Seed || pose.Cue is null || pose.Cue.Length is < 2 or > 4096
                 || pose.Cue.Any(key => key is null || !Unit(key.Value) || key.Tick.Value < 0 || key.Tick.Value > source.Clock.Length.Value)
                 || !pose.Cue.Zip(pose.Cue.Skip(1), (left, right) => left.Tick.Value < right.Tick.Value).All(value => value))
                 throw new InvalidOperationException("GNM poses require a declared label, exact seed and ordered bounded cue.");
@@ -172,7 +198,7 @@ public sealed partial class PerformanceService
             foreach (var key in channel.Keys)
             {
                 if (key is null || key.Tick.Value <= previous || key.Tick.Value > source.Clock.Length.Value
-                    || key.Value is double value && !Unit(value))
+                    || key.Value is double value && !Normalized(value))
                     throw new InvalidOperationException("GNM output keys need strictly ordered bounded ticks and finite weights.");
                 previous = key.Tick.Value;
                 observed |= key.Value.HasValue;
@@ -181,8 +207,9 @@ public sealed partial class PerformanceService
         if (!observed) throw new InvalidOperationException("GNM did not return an observed mapped control.");
     }
 
-    static bool GnmName(string name) => name.Length is >= 1 and <= 96 && char.IsAsciiLetterLower(name[0])
-        && name.All(ch => char.IsAsciiLetterLower(ch) || char.IsAsciiDigit(ch) || ch is '_' or '.' or '-');
+    static bool GnmProviderName(string name) => name.Length is >= 1 and <= 96 && char.IsAsciiLetterLower(name[0])
+        && name.All(ch => char.IsAsciiLetterLower(ch) || char.IsAsciiDigit(ch) || ch == '_');
 
     static bool Unit(double value) => double.IsFinite(value) && value is >= 0 and <= 1;
+    static bool Normalized(double value) => double.IsFinite(value) && value is >= -1 and <= 1;
 }

@@ -219,6 +219,18 @@
         "endpoint": { "type": "string", "pattern": "^bubo-face-[0-9a-fA-F]{32}$" }
       }
     },
+    "gnm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend", "installation", "terms", "source", "authorization"],
+      "properties": {
+        "backend": { "enum": ["gnm-head", "gnm-prediction"] },
+        "installation": { "$ref": "#/$defs/identity" },
+        "terms": { "$ref": "#/$defs/identity" },
+        "source": { "$ref": "#/$defs/identity" },
+        "authorization": { "$ref": "#/$defs/identity" }
+      }
+    },
     "request": {
       "type": "object",
       "additionalProperties": false,
@@ -226,7 +238,7 @@
       "properties": {
         "schemaVersion": { "const": "bubo-performance-request/v1" },
         "requestId": { "$ref": "#/$defs/id" },
-        "operation": { "enum": ["doctor", "setup", "init", "inspect", "status", "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa"] },
+        "operation": { "enum": ["doctor", "setup", "init", "inspect", "status", "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "poses", "capture"] },
         "recipe": { "$ref": "#/$defs/identity" },
         "output": { "$ref": "#/$defs/path" },
         "manifest": { "$ref": "#/$defs/identity" },
@@ -240,7 +252,8 @@
         "audio": { "$ref": "#/$defs/audio" },
         "speech": { "$ref": "#/$defs/speech" },
         "stream": { "$ref": "#/$defs/stream" },
-        "contactProbes": { "$ref": "#/$defs/identity" }
+        "contactProbes": { "$ref": "#/$defs/identity" },
+        "gnm": { "$ref": "#/$defs/gnm" }
       },
       "allOf": [
         {
@@ -249,7 +262,7 @@
           "else": { "not": { "anyOf": [{ "required": ["recipe"] }, { "required": ["output"] }, { "required": ["parentManifest"] }] } }
         },
         {
-          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "init", "speech", "stream"] } } },
+          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "init", "speech", "stream", "poses", "capture"] } } },
           "then": { "not": { "required": ["manifest"] } },
           "else": { "required": ["manifest"] }
         },
@@ -285,6 +298,19 @@
           "if": { "properties": { "operation": { "const": "contact-qa" } } },
           "then": { "required": ["contactProbes"] },
           "else": { "not": { "required": ["contactProbes"] } }
+        },
+        {
+          "if": { "properties": { "operation": { "enum": ["poses", "capture"] } } },
+          "then": { "required": ["gnm"] },
+          "else": { "not": { "required": ["gnm"] } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "poses" } } },
+          "then": { "properties": { "gnm": { "properties": { "backend": { "const": "gnm-head" } } } } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "capture" } } },
+          "then": { "properties": { "gnm": { "properties": { "backend": { "const": "gnm-prediction" } } } } }
         }
       ]
     },

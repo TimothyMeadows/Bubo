@@ -31,7 +31,7 @@ public sealed record Target(string Kind, string Object, string Name, double[]? A
 public sealed record RigChannel(string Id, string Region, Target Target, double Neutral,
     double Minimum, double Maximum, double Gain = 1);
 public sealed record Rig(string SchemaVersion, string RigFingerprint, RigChannel[] Channels);
-public sealed record TrackKey(Tick Tick, double? Value);
+public sealed record TrackKey(Tick Tick, [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] double? Value);
 public sealed record TrackChannel(string Id, double Neutral, TrackKey[] Keys);
 public sealed record Track(string SchemaVersion, string Kind, Clock Clock, TrackChannel[] Channels);
 public sealed record TimeAnchor(Tick DestinationTick, Tick SourceTick);

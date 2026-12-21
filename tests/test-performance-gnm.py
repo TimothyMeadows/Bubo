@@ -25,6 +25,12 @@ BINDINGS = (Binding("eyes_closed_l", "blink-left"), Binding("eyes_closed_r", "bl
             Binding("eyes_look_right_l", "gaze-right-left-eye"), Binding("jaw_drop", "jaw", 0.1))
 
 
+def fixture_directory():
+    root = Path(__file__).resolve().parents[1] / ".bubo/performance-gnm-fixtures"
+    root.mkdir(parents=True, exist_ok=True)
+    return TemporaryDirectory(dir=root)
+
+
 def fitted(pts, shot="line", left=0.8, eyes=False):
     return Observation(pts, shot, (0.1, 0.2 if eyes else 0.0, left, 0.4), eyes)
 
@@ -179,7 +185,7 @@ class GnmTrackFixtures(unittest.TestCase):
 
 class GnmWorkerFixtures(unittest.TestCase):
     def test_isolated_bootstrap_does_not_process_site_hooks_and_denies_network(self):
-        with TemporaryDirectory() as temporary:
+        with fixture_directory() as temporary:
             folder = Path(temporary)
             package_dir = folder / "packages"
             package_dir.mkdir()

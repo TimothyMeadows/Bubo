@@ -88,7 +88,12 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
             .Concat(bundle.Values).Append(new GpuInputIdentity(request, workspace.HashProjectFile(request))).ToArray();
         var spec = new GpuProcessSpec(executable, args, attempt, workspace.ResolveWrite(input.Attempt + "/worker.log"),
             host.TimeoutSeconds, host.MaxLogBytes, host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));
-        await runner.RunGpu(spec, cancellation, reserve);
+        await runner.RunGpu(spec, cancellation, async token =>
+        {
+            _ = VerifyInstallation(install, input.Operation, token);
+            token.ThrowIfCancellationRequested();
+            await reserve(token);
+        });
         _ = VerifyInstallation(install, input.Operation, cancellation);
         foreach (var (name, expected) in bundle)
             if (resources.Hash(Bundle + name) != expected.Sha256)
@@ -158,7 +163,9 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
                 || Paths.Equals(install.Models.Glr, install.Models.Gmr))
                 throw new InvalidOperationException("GNM Prediction requires distinct local GLR and GMR checkpoints.");
             foreach (var checkpoint in new[] { install.Models.Glr, install.Models.Gmr })
-                if (!dirs.Contains(Canonical(checkpoint)) || !files.ContainsKey(checkpoint + "/metadata.json")
+                if (!dirs.Contains(Canonical(checkpoint)) || !files.TryGetValue(checkpoint + "/metadata.json", out var metadata)
+                    || metadata.Path != checkpoint + "/metadata.json" || !files.TryGetValue(checkpoint + "/model.tflite", out var weights)
+                    || weights.Path != checkpoint + "/model.tflite" || new FileInfo(workspace.Resolve(weights.Path)).Length < 1
                     || files.Keys.Count(file => Paths.Equals(Parent(file), checkpoint) && file.EndsWith(".tflite", StringComparison.OrdinalIgnoreCase)) != 1)
                     throw new InvalidOperationException("Each GNM checkpoint needs exact metadata and a unique pinned TFLite weights file.");
         }
