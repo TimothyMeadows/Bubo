@@ -11,10 +11,15 @@ namespace Bubo.Performance.Infrastructure;
 public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
 {
     const long UnixEpochFileTime = 116_444_736_000_000_000;
+    readonly Action? beforeWindowsRename;
+
+    public NativePerformanceDirectoryMover() { }
+
+    internal NativePerformanceDirectoryMover(Action beforeWindowsRename) => this.beforeWindowsRename = beforeWindowsRename;
 
     public bool MoveNoReplace(string source, string destination, PerformanceDirectoryIdentity identity)
     {
-        if (OperatingSystem.IsWindows()) return MoveWindows(source, destination, identity);
+        if (OperatingSystem.IsWindows()) return MoveWindows(source, destination, identity, beforeWindowsRename);
         if (OperatingSystem.IsLinux())
         {
             try { return MoveLinux(source, destination, identity); }
@@ -42,10 +47,12 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             birthtimeUnixNanoseconds.ToString(CultureInfo.InvariantCulture));
     }
 
-    static bool MoveWindows(string source, string destination, PerformanceDirectoryIdentity expected)
+    static bool MoveWindows(string source, string destination, PerformanceDirectoryIdentity expected, Action? beforeRename)
     {
+        using var parents = new WindowsAncestors(source, destination);
         using var handle = OpenWindows(source, forMove: true);
         if (IdentityWindows(handle) != expected) throw new IOException("The source directory differs from its exact protected physical identity.");
+        beforeRename?.Invoke();
 
         var bytes = Encoding.Unicode.GetBytes(destination + '\0');
         // FILE_RENAME_INFO places the variable UTF-16 filename after a native-aligned HANDLE and its byte length.
@@ -72,9 +79,9 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         var root = Path.GetPathRoot(directory)!;
         if (GetDriveType(root) is 0 or 1 or 4)
             throw new PlatformNotSupportedException("The Windows directory must be on an available local volume.");
-        const uint readAttributes = 0x80, delete = 0x10000, readWrite = 3, openExisting = 3;
+        const uint listDirectory = 1, readAttributes = 0x80, delete = 0x10000, shareReadWrite = 3, openExisting = 3;
         const uint backupSemantics = 0x02000000, openReparsePoint = 0x00200000;
-        var handle = CreateFile("\\\\?\\" + directory, readAttributes | (forMove ? delete : 0), readWrite, IntPtr.Zero,
+        var handle = CreateFile("\\\\?\\" + directory, listDirectory | readAttributes | (forMove ? delete : 0), shareReadWrite, IntPtr.Zero,
             openExisting, backupSemantics | openReparsePoint, IntPtr.Zero);
         if (!handle.IsInvalid) return handle;
         var error = Marshal.GetLastPInvokeError();
@@ -89,6 +96,35 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         var ino = ((ulong)info.IndexHigh << 32) | info.IndexLow;
         var creation = ((long)info.CreationHigh << 32) | info.CreationLow;
         return Identity(info.VolumeSerial, ino, checked((creation - UnixEpochFileTime) * 100));
+    }
+
+    sealed class WindowsAncestors : IDisposable
+    {
+        readonly Dictionary<string, SafeFileHandle> handles = new(StringComparer.OrdinalIgnoreCase);
+
+        internal WindowsAncestors(string source, string destination)
+        {
+            try
+            {
+                Hold(Path.GetDirectoryName(source)!);
+                Hold(Path.GetDirectoryName(destination)!);
+            }
+            catch { Dispose(); throw; }
+        }
+
+        void Hold(string path)
+        {
+            if (handles.ContainsKey(path)) return;
+            if (Path.GetDirectoryName(path) is { } parent) Hold(parent);
+            var handle = OpenWindows(path, forMove: false);
+            handles.Add(path, handle);
+            _ = IdentityWindows(handle);
+        }
+
+        public void Dispose()
+        {
+            foreach (var handle in handles.Values) handle.Dispose();
+        }
     }
 
     static bool MoveLinux(string source, string destination, PerformanceDirectoryIdentity expected)

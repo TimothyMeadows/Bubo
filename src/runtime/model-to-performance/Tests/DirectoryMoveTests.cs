@@ -53,6 +53,21 @@ internal static class DirectoryMoveTests
             Directory.Delete(workspace.Resolve(live));
             check(await Run(restore) == "moved" && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(live)) == owner,
                 "actual native restoration preserves the original physical identity at a vacant destination");
+            if (OperatingSystem.IsWindows())
+            {
+                var rejectedParents = 0;
+                var guarded = new NativePerformanceDirectoryMover(() =>
+                {
+                    foreach (var ancestor in new[] { "assets/models", Path.GetDirectoryName(recovered)!.Replace('\\', '/') })
+                    {
+                        try { Directory.Move(workspace.Resolve(ancestor), workspace.Resolve(ancestor + "-unowned")); }
+                        catch (IOException) { rejectedParents++; }
+                    }
+                });
+                check(guarded.MoveNoReplace(workspace.Resolve(live), workspace.Resolve(recovered), owner)
+                    && rejectedParents == 2 && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(recovered)) == owner,
+                    "Windows leases both directory ancestries against replacement through the actual no-replace rename");
+            }
         }
         finally { Directory.Delete(root, recursive: true); }
 
