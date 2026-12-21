@@ -231,6 +231,24 @@
         "authorization": { "$ref": "#/$defs/identity" }
       }
     },
+    "directoryMove": {
+      "type": "object", "additionalProperties": false,
+      "required": ["action", "source", "destination", "identity"],
+      "properties": {
+        "action": { "enum": ["publish", "withdraw", "restore"] },
+        "source": { "$ref": "#/$defs/path" },
+        "destination": { "$ref": "#/$defs/path" },
+        "identity": {
+          "type": "object", "additionalProperties": false,
+          "required": ["device", "inode", "birthtimeUnixNanoseconds"],
+          "properties": {
+            "device": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+            "inode": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+            "birthtimeUnixNanoseconds": { "$ref": "#/$defs/tick" }
+          }
+        }
+      }
+    },
     "request": {
       "type": "object",
       "additionalProperties": false,
@@ -238,7 +256,7 @@
       "properties": {
         "schemaVersion": { "const": "bubo-performance-request/v1" },
         "requestId": { "$ref": "#/$defs/id" },
-        "operation": { "enum": ["doctor", "setup", "init", "inspect", "status", "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "poses", "capture"] },
+        "operation": { "enum": ["doctor", "setup", "init", "inspect", "status", "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "poses", "capture", "move-directory"] },
         "recipe": { "$ref": "#/$defs/identity" },
         "output": { "$ref": "#/$defs/path" },
         "manifest": { "$ref": "#/$defs/identity" },
@@ -253,6 +271,7 @@
         "speech": { "$ref": "#/$defs/speech" },
         "stream": { "$ref": "#/$defs/stream" },
         "contactProbes": { "$ref": "#/$defs/identity" },
+        "directoryMove": { "$ref": "#/$defs/directoryMove" },
         "gnm": { "$ref": "#/$defs/gnm" }
       },
       "allOf": [
@@ -262,7 +281,7 @@
           "else": { "not": { "anyOf": [{ "required": ["recipe"] }, { "required": ["output"] }, { "required": ["parentManifest"] }] } }
         },
         {
-          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "init", "speech", "stream", "poses", "capture"] } } },
+          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "init", "speech", "stream", "poses", "capture", "move-directory"] } } },
           "then": { "not": { "required": ["manifest"] } },
           "else": { "required": ["manifest"] }
         },
@@ -298,6 +317,11 @@
           "if": { "properties": { "operation": { "const": "contact-qa" } } },
           "then": { "required": ["contactProbes"] },
           "else": { "not": { "required": ["contactProbes"] } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "move-directory" } } },
+          "then": { "required": ["directoryMove"] },
+          "else": { "not": { "required": ["directoryMove"] } }
         },
         {
           "if": { "properties": { "operation": { "enum": ["poses", "capture"] } } },

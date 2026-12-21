@@ -69,7 +69,8 @@ try
             var performanceResources = new AuditedResources(AppContext.BaseDirectory, RuntimeCatalog.ExpectedSha256);
             var performance = new PerformanceService(performanceWorkspace, context, runtimeBuild,
                 new BlenderPerformanceAuthoring(performanceWorkspace, context, performanceResources),
-                new Audio2FaceSpeech(performanceWorkspace, context), new GnmPerformanceWorker(performanceWorkspace, context, performanceResources));
+                new Audio2FaceSpeech(performanceWorkspace, context), new GnmPerformanceWorker(performanceWorkspace, context, performanceResources),
+                new NativePerformanceDirectoryMover());
             var performanceResult = await performance.Execute(operation,
                 options.GetValueOrDefault("request") ?? throw new InvalidOperationException("Explicit --request required"),
                 performanceCancellation.Token);
