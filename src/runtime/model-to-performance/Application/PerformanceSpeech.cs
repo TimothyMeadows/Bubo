@@ -63,7 +63,7 @@ public sealed partial class PerformanceService
         var track = PerformanceJson.Write(workspace, attempt + "/speech-track.json", projection.Track);
         var evidence = PerformanceJson.Write(workspace, attempt + "/receipt.json", new
         {
-            schemaVersion = "bubo-performance-speech/v1", backend = "audio2face-3d-regression", installation = selection.Installation,
+            schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
             model = install.Model, sdkRevision = install.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
             authorization = selection.Authorization, terms = selection.Terms,
             selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.ProviderRate,

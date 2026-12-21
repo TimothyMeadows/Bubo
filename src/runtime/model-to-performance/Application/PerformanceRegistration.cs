@@ -17,7 +17,7 @@ public sealed partial class PerformanceService
         var selected = request.Registration!;
         var installation = selected.Backend switch
         {
-            "audio2face-3d-regression" => ExistingSpeech(selected),
+            Audio2FaceRegressionBackend => ExistingSpeech(selected),
             "gnm-head" or "gnm-prediction" => ExistingGnm(selected),
             _ => throw new InvalidOperationException("Select an explicit supported performance installation backend.")
         };
@@ -78,6 +78,8 @@ public sealed partial class PerformanceService
                 || notice.Sha256 == installation.Model.Sha256 || notice.Sha256 == installation.Worker.Sha256)
                 throw new InvalidOperationException("Audio2Face model and worker files cannot serve as license notices.");
         }
+        if (notices[0].Sha256 == notices[1].Sha256)
+            throw new InvalidOperationException("Audio2Face SDK and model license notices require distinct content.");
         return new ExistingInstallation(installation.Target, installation.ModelId, installation.SdkRevision, notices, terms.ExpiresAt,
             cancellation =>
             {

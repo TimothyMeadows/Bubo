@@ -12,6 +12,7 @@ internal static class Audio2FaceRegistrationTests
     const string Staging = "staging";
     const string Media = "media";
     const string TaskId = "audio2face-registration";
+    const string RegressionBackend = "audio2face-3d-regression";
     static readonly string Build = new('b', 64);
 
     internal static async Task Run(Action<bool, string> check)
@@ -43,8 +44,10 @@ internal static class Audio2FaceRegistrationTests
         var worker = Write(ToolRoot + "/bubo-audio2face.exe", "inert test worker"u8.ToArray());
         byte[] fakeLibrary = [0x4d, 0x5a, 0, 0xff];
         var library = Write(ToolRoot + "/audio2x.dll", fakeLibrary);
-        var sdk = Write(ToolRoot + "/notices/sdk-license.txt", "Synthetic SDK license fixture\n"u8.ToArray());
-        var model = Write(ToolRoot + "/notices/model-license.txt", "Synthetic model license fixture\n"u8.ToArray());
+        var sdkText = "Synthetic SDK license fixture\n"u8.ToArray();
+        var modelText = "Synthetic model license fixture\n"u8.ToArray();
+        var sdk = Write(ToolRoot + "/notices/sdk-license.txt", sdkText);
+        var model = Write(ToolRoot + "/notices/model-license.txt", modelText);
         var solver = Write(ToolRoot + "/solver.bin", [0]);
         var blendshapes = new { config = "solver.bin", data = "solver.bin" };
         var descriptor = Json(ToolRoot + "/model.json", new
@@ -58,13 +61,15 @@ internal static class Audio2FaceRegistrationTests
         object Reference(FileIdentity reference, string kind) => new { path = reference.Path, reference.Sha256, kind };
 
         async Task<PerformanceExecution<object>> Dispatch(FileIdentity[]? notices, SpeechInstallation? selected = null,
-            string state = State, string staging = Staging, string media = Media)
+            string state = State, string staging = Staging, string media = Media,
+            string operation = "provision", string? backend = RegressionBackend)
         {
             var installation = Json("inputs/installation.json", selected ?? install);
             var terms = Json("inputs/terms.json", new SpeechTerms("bubo-audio2face-terms/v1", TaskId,
                 "local-audio2face-inference", installation, install.ModelId, DateTimeOffset.UtcNow.AddDays(1), true, 1));
-            var request = Write("inputs/request.json", PerformanceJson.Encode(new PerformanceRequest("bubo-performance-request/v1", "audio2face-fixture",
-                "provision", Registration: new PerformanceRegistrationRequest("audio2face-3d-regression", installation, terms, notices))));
+            var registration = backend is null ? null : new PerformanceRegistrationRequest(backend, installation, terms, notices);
+            var request = Write("inputs/request.json", PerformanceJson.Encode(new PerformanceRequest("bubo-performance-request/v1",
+                "audio2face-fixture", operation, Registration: registration)));
             var context = Json("context.json", new
             {
                 schemaVersion = "bubo-host-context/v1", projectRoot = root, task = TaskId,
@@ -81,7 +86,7 @@ internal static class Audio2FaceRegistrationTests
             var host = HostExecutionContext.Load(root, context.Path);
             var workspace = new Workspace(root, host);
             return await new PerformanceService(workspace, host, Build, null!, new Audio2FaceSpeech(workspace, host))
-                .Execute("provision", request.Path, default, execute: true);
+                .Execute(operation, request.Path, default, execute: operation == "provision");
         }
 
         async Task Reject(Func<Task<PerformanceExecution<object>>> action, string expected, string message)
@@ -126,14 +131,28 @@ internal static class Audio2FaceRegistrationTests
         var copiedWorker = install with { Files = install.Files.Select(file => file == sdk ? workerNotice : file).ToArray() };
         await Reject(() => Dispatch([workerNotice, model], copiedWorker), separateRoles,
             "Audio2Face registration rejects an exact copy of its selected worker as a notice");
+        _ = Write(sdk.Path, sdkText);
+        var duplicateNotice = Write(model.Path, sdkText);
+        var duplicateInstall = install with { Files = install.Files.Select(file => file == model ? duplicateNotice : file).ToArray() };
+        await Reject(() => Dispatch([sdk, duplicateNotice], duplicateInstall), "license notices require distinct content",
+            "Audio2Face registration rejects identical valid UTF-8 notices at both canonical license roles");
+        _ = Write(model.Path, modelText);
         check(!Directory.Exists(Path.Combine(root, State)), "Rejected Audio2Face registrations never create a receipt or task state");
-        _ = Write(sdk.Path, "Synthetic SDK license fixture\n"u8.ToArray());
 
-        var result = await Dispatch([model, sdk]);
+        var discovery = await Dispatch(null, operation: "setup", backend: null);
+        var diagnostics = JsonSerializer.SerializeToElement(discovery.Data, Workspace.Json);
+        var backendId = diagnostics.GetProperty("nativeProviders").EnumerateArray()
+            .Select(provider => provider.GetProperty("id").GetString()!)
+            .Single(id => id.StartsWith("audio2face", StringComparison.Ordinal));
+        check(backendId == RegressionBackend && diagnostics.GetProperty("capabilities").GetProperty("backends").EnumerateArray()
+            .Any(provider => provider.GetProperty("id").GetString() == backendId),
+            "Audio2Face setup diagnostics advertise the same exact regression backend as capabilities");
+        var result = await Dispatch([model, sdk], backend: backendId);
         var packet = JsonSerializer.SerializeToElement(result.Data, Workspace.Json);
         var inventory = packet.GetProperty("inventory");
         var receipt = packet.GetProperty("receipt").Deserialize<FileIdentity>(Workspace.Json)!;
         check(packet.GetProperty("stage").GetString() == "installation-registered"
+            && inventory.GetProperty("backend").GetString() == backendId
             && inventory.GetProperty("notices").Deserialize<FileIdentity[]>(Workspace.Json)!.SequenceEqual([model, sdk])
             && !inventory.GetProperty("smokeTested").GetBoolean() && !inventory.GetProperty("qualified").GetBoolean()
             && Workspace.Hash(Path.Combine(root, receipt.Path)) == receipt.Sha256,

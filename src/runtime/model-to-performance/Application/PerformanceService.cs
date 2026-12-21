@@ -35,6 +35,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     const string CompositionName = "receipt.json";
     const string ManifestSchema = "bubo-performance-manifest/v1";
     const string CompositionSchema = "bubo-performance-composition/v1";
+    const string Audio2FaceRegressionBackend = "audio2face-3d-regression";
 
     public static bool Supports(string operation) => PerformanceRequests.Operations.Contains(operation);
 
@@ -66,7 +67,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         },
         ["backends"] = new JsonArray(new JsonObject
         {
-            ["id"] = "audio2face-3d-regression", ["operation"] = "speech", ["installed"] = false,
+            ["id"] = Audio2FaceRegressionBackend, ["operation"] = "speech", ["installed"] = false,
             ["verified"] = false, ["smokeTested"] = false, ["qualified"] = false,
             ["requires"] = "Explicit local installation and terms, selected auditable WAV, CUDA 12.8–12.9 and TensorRT 10.13–10.x."
         }, GnmCapability("gnm-head", "poses"), GnmCapability("gnm-prediction", "capture")),
@@ -133,7 +134,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             new { id = "gnm-head", qualified = false, requirement = "Verified pinned source, weights, applicable terms and local worker." },
             new { id = "gnm-prediction", qualified = false, requirement = "Verified pinned source, weights, local worker and authorized single-performer take." },
-            new { id = "audio2face-3d", qualified = false, requirement = "Verified pinned SDK, compatible CUDA/TensorRT installation, model and authorized recording." }
+            new { id = Audio2FaceRegressionBackend, qualified = false, requirement = "Verified pinned SDK, compatible CUDA/TensorRT installation, model and authorized recording." }
         },
         provisioning = false, capabilities = Capabilities()
     };
