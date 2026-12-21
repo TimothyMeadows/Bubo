@@ -200,14 +200,20 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
 
     static bool MoveLinux(string source, string destination, PerformanceDirectoryIdentity expected, Action? beforeRename, Action? afterRename)
     {
-        using var sourceParent = OpenLinuxParent(Path.GetDirectoryName(source)!);
-        using var destinationParent = OpenLinuxParent(Path.GetDirectoryName(destination)!);
+        var sourceParentPath = Path.GetDirectoryName(source)!;
+        var destinationParentPath = Path.GetDirectoryName(destination)!;
+        using var sourceParent = OpenLinuxParent(sourceParentPath);
+        using var destinationParent = OpenLinuxParent(destinationParentPath);
+        var sourceParentIdentity = LinuxHandleIdentity(sourceParent);
+        var destinationParentIdentity = LinuxHandleIdentity(destinationParent);
         var sourceName = Path.GetFileName(source);
         var destinationName = Path.GetFileName(destination);
         var verified = LinuxStat(sourceParent, sourceName, 0x100 /* AT_SYMLINK_NOFOLLOW */);
         if (LinuxDirectoryIdentity(verified) != expected)
             throw new IOException("The source directory differs from its exact protected physical identity.");
         beforeRename?.Invoke();
+        if (!ParentsAreCurrent())
+            throw new IOException("A protected Linux directory parent changed before the rename.");
         // A trailing slash requires the source entry itself to be a directory at the syscall, even if its name has been swapped.
         if (RenameAt2(sourceParent, sourceName + "/", destinationParent, destinationName, 1 /* RENAME_NOREPLACE */) != 0)
         {
@@ -219,18 +225,41 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             throw MoveError("Linux directory rename failed", error);
         }
         afterRename?.Invoke();
+        var parentsCurrent = ParentsAreCurrent();
         var moved = TryLinuxEntry(destinationParent, destinationName);
-        if (moved is { } actual && IsSameLinuxEntry(verified, actual)) return true;
+        var movedExpectedEntry = moved is { } actual && IsSameLinuxEntry(verified, actual);
+        if (parentsCurrent && movedExpectedEntry) return true;
 
-        // renameat2 identifies the source by name. Verify the raw entry, including links, before reversing a mismatched move.
-        if (moved is { } unexpected && TryLinuxEntry(destinationParent, destinationName) is { } reread
-            && IsSameLinuxEntry(unexpected, reread))
+        // Reverse through the original handles, leaving any entry in the replacement parent alone.
+        // If a parent moved, only the exact verified source is known to be ours to return.
+        if ((parentsCurrent || movedExpectedEntry) && moved is { } entry
+            && TryLinuxEntry(destinationParent, destinationName) is { } reread && IsSameLinuxEntry(entry, reread))
         {
             if (RenameAt2(destinationParent, destinationName, sourceParent, sourceName, 1 /* RENAME_NOREPLACE */) == 0
-                && TryLinuxEntry(sourceParent, sourceName) is { } restored && IsSameLinuxEntry(unexpected, restored))
-                throw new IOException("Linux detected a replaced directory entry and reversed its move without replacing another entry.");
+                && TryLinuxEntry(sourceParent, sourceName) is { } restored && IsSameLinuxEntry(entry, restored))
+                throw new IOException(parentsCurrent
+                    ? "Linux detected a replaced directory entry and reversed its move without replacing another entry."
+                    : "A protected Linux directory parent changed after the rename. Linux returned the exact moved entry to its original parent.");
         }
+        if (!parentsCurrent)
+            throw new IOException("A protected Linux directory parent changed after the rename and the move could not be safely reversed. No publication was confirmed.");
         throw new IOException("Linux could not establish the moved source identity or safely reverse a concurrent replacement. Recheck both protected paths; no publication was confirmed.");
+
+        bool ParentsAreCurrent() => LinuxParentIsCurrent(sourceParentPath, sourceParentIdentity)
+            && LinuxParentIsCurrent(destinationParentPath, destinationParentIdentity);
+    }
+
+    static PerformanceDirectoryIdentity LinuxHandleIdentity(SafeFileHandle directory) =>
+        LinuxDirectoryIdentity(LinuxStat(directory, "", 0x1000 /* AT_EMPTY_PATH */));
+
+    static bool LinuxParentIsCurrent(string path, PerformanceDirectoryIdentity expected)
+    {
+        try
+        {
+            using var current = OpenLinuxParent(path);
+            return LinuxHandleIdentity(current) == expected;
+        }
+        catch (Exception error) when (error is IOException or PlatformNotSupportedException) { return false; }
     }
 
     static SafeFileHandle OpenLinuxParent(string directory)

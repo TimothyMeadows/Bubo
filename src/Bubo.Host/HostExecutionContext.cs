@@ -270,12 +270,19 @@ public sealed class HostExecutionContext
         throw Invalid("Write is outside the host-declared writable roots");
     }
 
-    /// <summary>Admit a write explicitly scoped by the host's declared output roots.</summary>
-    public string ResolveOutputWritePath(string path)
+    /// <summary>Admit a directory move within a declared output root without relocating protected entries.</summary>
+    public string ResolveOutputDirectoryMovePath(string path)
     {
         var full = ResolveWritePath(path);
-        if (outputRoots.Any(scope => IsWithin(full, Full(Root, scope)))) return full;
-        throw Invalid("Publication requires both paths to be inside host-declared output roots");
+        if (!outputRoots.Any(scope => IsWithin(full, Full(Root, scope))))
+            throw Invalid("Publication requires both paths to be inside host-declared output roots");
+        if (IsWithin(Full(Root, ContextPath), full)
+            || references.Keys.Any(reference => IsWithin(Full(Root, reference), full))
+            || tools.Keys.Any(tool => IsWithin(tool, full))
+            || inputRoots.Any(scope => IsWithin(Full(Root, scope), full))
+            || toolRoots.Any(scope => IsWithin(Full(Root, scope), full) || IsWithin(full, Full(Root, scope))))
+            throw Invalid("Publication directory overlaps protected host context, registered evidence/tools or input-only roots");
+        return full;
     }
 
     public void EnsureToolAllowed(string absolutePath) => _ = HashToolFile(absolutePath);

@@ -52,8 +52,8 @@ public sealed partial class PerformanceService
             || birth.ToString(CultureInfo.InvariantCulture) != move.Identity.BirthtimeUnixNanoseconds)
             throw new InvalidOperationException("Performance directory move has an invalid action, path scope or physical identity.");
         var mover = directoryMover ?? throw new PlatformNotSupportedException("No protected no-replace directory mover is configured.");
-        var source = context.ResolveOutputWritePath(move.Source);
-        var destination = context.ResolveOutputWritePath(move.Destination);
+        var source = context.ResolveOutputDirectoryMovePath(move.Source);
+        var destination = context.ResolveOutputDirectoryMovePath(move.Destination);
         context.ValidateFresh();
         cancellation.ThrowIfCancellationRequested();
         var moved = mover.MoveNoReplace(source, destination, move.Identity);

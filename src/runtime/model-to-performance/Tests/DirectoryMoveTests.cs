@@ -45,6 +45,21 @@ internal static class DirectoryMoveTests
             await Reject(() => Run(publish, scope: staged, staging: "assets/models"), "host-declared output roots");
             check(Directory.Exists(workspace.Resolve(staged)) && Directory.Exists(workspace.Resolve(live)),
                 "neither endpoint may rely on generic staging write scope to authorize a publication move");
+            foreach (var kind in new[] { "context", "evidence", "tool", "tool-root", "input-root" })
+            {
+                foreach (var protectSource in new[] { true, false })
+                {
+                    var scopedSource = "assets/models/.performance-" + Guid.NewGuid();
+                    var scopedDestination = "assets/models/checked-" + Guid.NewGuid();
+                    Directory.CreateDirectory(workspace.ResolveWrite(scopedSource));
+                    var scopedOwner = NativePerformanceDirectoryMover.Inspect(workspace.Resolve(scopedSource));
+                    var scopedMove = publish with { Source = scopedSource, Destination = scopedDestination, Identity = scopedOwner };
+                    var parent = protectSource ? scopedSource : scopedDestination;
+                    await Reject(() => Run(scopedMove, protectedEntry: (kind, parent)), "overlaps protected host context");
+                    check(NativePerformanceDirectoryMover.Inspect(workspace.Resolve(scopedSource)) == scopedOwner,
+                        $"publication refuses a nested protected {kind} at the {(protectSource ? "source" : "destination")}");
+                }
+            }
             await Reject(() => Run(publish with { Destination = "assets/private/outside" }), "invalid action, path scope or physical identity");
             var stale = false;
             try { await Run(publish with { Identity = owner with { Inode = occupant.Inode } }); }
@@ -112,27 +127,61 @@ internal static class DirectoryMoveTests
                 foreach (var kind in new[] { "regular", "link", "directory" }) CheckLinuxSourceSwap(root, kind, check);
                 foreach (var kind in new[] { "regular", "link" }) CheckLinuxDestinationSwap(root, kind, sourceOccupied: false, check);
                 CheckLinuxDestinationSwap(root, "regular", sourceOccupied: true, check);
+                foreach (var relocateSource in new[] { false, true })
+                {
+                    CheckLinuxParentRelocation(root, relocateSource, afterRename: false, occupyOldSource: false, symlink: false, check);
+                    CheckLinuxParentRelocation(root, relocateSource, afterRename: true, occupyOldSource: false, symlink: false, check);
+                }
+                CheckLinuxParentRelocation(root, relocateSource: false, afterRename: false, occupyOldSource: false, symlink: true, check);
+                CheckLinuxParentRelocation(root, relocateSource: false, afterRename: true, occupyOldSource: true, symlink: false, check);
             }
         }
         finally { Directory.Delete(root, recursive: true); }
 
-        async Task<string> Run(PerformanceDirectoryMove move, bool allowed = true, string scope = "assets/models", string staging = "staging")
+        async Task<string> Run(PerformanceDirectoryMove move, bool allowed = true, string scope = "assets/models", string staging = "staging",
+            (string Kind, string Parent)? protectedEntry = null)
         {
             var id = Guid.NewGuid().ToString("N");
             var request = PerformanceJson.Write(workspace, "inputs/" + id + ".json", new PerformanceRequest(
                 "bubo-performance-request/v1", id, "move-directory", DirectoryMove: move));
-            var contextPath = PerformanceJson.Write(workspace, "inputs/" + id + "-host.json", new
+            var contextLocation = "inputs/" + id + "-host.json";
+            var references = new List<object> { new { policy.Path, policy.Sha256, kind = "policy" }, new { request.Path, request.Sha256, kind = "input" } };
+            var tools = new List<object>();
+            var inputRoots = new List<string> { "inputs" };
+            var toolRoots = new List<string>();
+            if (protectedEntry is { } entry)
+            {
+                var child = entry.Parent + "/protected";
+                if (entry.Kind is "context" or "evidence" or "tool")
+                    Directory.CreateDirectory(workspace.ResolveWrite(entry.Parent));
+                switch (entry.Kind)
+                {
+                    case "context": contextLocation = child + ".json"; break;
+                    case "evidence":
+                        var evidence = PerformanceJson.Write(workspace, child + ".json", new { exact = true });
+                        references.Add(new { evidence.Path, evidence.Sha256, kind = "review" });
+                        break;
+                    case "tool":
+                        var tool = PerformanceJson.Write(workspace, child + ".json", new { exact = true });
+                        tools.Add(new { path = workspace.Resolve(tool.Path), tool.Sha256, kind = "tool" });
+                        break;
+                    case "input-root": inputRoots.Add(child); break;
+                    case "tool-root": toolRoots.Add(child); break;
+                }
+            }
+            var contextPath = PerformanceJson.Write(workspace, contextLocation, new
             {
                 schemaVersion = "bubo-host-context/v1", projectRoot = root, task = "perform-move",
-                roots = new { state = "state", staging, tools = Array.Empty<string>(), inputs = new[] { "inputs" }, outputs = new[] { scope } },
+                roots = new { state = "state", staging, tools = toolRoots, inputs = inputRoots, outputs = new[] { scope } },
                 policy = new { pipeline = "BLENDER", styleSha256 = policy.Sha256, libraries = Array.Empty<string>(),
                     engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = new string('a', 64),
                         registrySha256 = new string('b', 64) } },
-                references = new[] { new { policy.Path, policy.Sha256, kind = "policy" }, new { request.Path, request.Sha256, kind = "input" } },
-                tools = Array.Empty<object>(), budgets = new { timeoutSeconds = 30, maxLogBytes = 8192 },
+                references, tools, budgets = new { timeoutSeconds = 30, maxLogBytes = 8192 },
                 permissions = new { provisioning = false, promotion = allowed }
             });
             var context = Bubo.Host.HostExecutionContext.Load(root, contextPath.Path);
+            if (protectedEntry is { } nested)
+                _ = context.ResolveWritePath(nested.Parent);
             var execution = await new PerformanceService(new Workspace(root, context), context, new string('c', 64),
                 null!, null!, null!, mover).Execute("move-directory", request.Path, default);
             return ((PerformanceDirectoryMoveResult)execution.Data).Status;
@@ -243,6 +292,51 @@ internal static class DirectoryMoveTests
         check(rejected && !File.Exists(destination) && !Directory.Exists(destination) && LinuxReplacementPreserved(kind, source)
             && NativePerformanceDirectoryMover.Inspect(displaced) == identity,
             "Linux reads and reverses a raw " + kind + " found during post-move verification without replacing another entry");
+    }
+
+    static void CheckLinuxParentRelocation(string root, bool relocateSource, bool afterRename, bool occupyOldSource, bool symlink,
+        Action<bool, string> check)
+    {
+        var scope = Path.Combine(root, "relocation-" + Guid.NewGuid());
+        var sourceParent = Path.Combine(scope, "source");
+        var destinationParent = Path.Combine(scope, "destination");
+        var source = Path.Combine(sourceParent, "candidate");
+        var destination = Path.Combine(destinationParent, "candidate");
+        var relocatedParent = relocateSource ? sourceParent : destinationParent;
+        var relocatedChild = relocateSource ? source : destination;
+        var displaced = Path.Combine(scope, "displaced");
+        var displacedChild = Path.Combine(displaced, "candidate");
+        var originalSource = relocateSource ? displacedChild : source;
+        var originalDestination = relocateSource ? destination : displacedChild;
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(destinationParent);
+        var identity = NativePerformanceDirectoryMover.Inspect(source);
+        var mover = new NativePerformanceDirectoryMover(beforeLinuxRename: afterRename ? null : Relocate,
+            afterLinuxRename: afterRename ? Relocate : null);
+        var rejected = false;
+        try { _ = mover.MoveNoReplace(source, destination, identity); }
+        catch (IOException error) when (error.Message.Contains(afterRename ? "parent changed after" : "parent changed before", StringComparison.Ordinal))
+        {
+            rejected = !afterRename || error.Message.Contains(occupyOldSource ? "No publication was confirmed" : "exact moved entry", StringComparison.Ordinal);
+        }
+        var expectedLocation = occupyOldSource ? originalDestination : originalSource;
+        var preserved = symlink ? (File.GetAttributes(relocatedParent) & FileAttributes.ReparsePoint) != 0
+            : File.ReadAllText(relocatedChild) == "competing parent occupant";
+        check(rejected && preserved && NativePerformanceDirectoryMover.Inspect(expectedLocation) == identity
+            && (occupyOldSource ? File.ReadAllText(originalSource) == "competing source occupant" : !Directory.Exists(originalDestination)),
+            $"Linux refuses a {(relocateSource ? "source" : "destination")} parent relocated {(afterRename ? "after" : "before")} the syscall and preserves all occupants");
+
+        void Relocate()
+        {
+            Directory.Move(relocatedParent, displaced);
+            if (symlink) Directory.CreateSymbolicLink(relocatedParent, displaced);
+            else
+            {
+                Directory.CreateDirectory(relocatedParent);
+                File.WriteAllText(relocatedChild, "competing parent occupant");
+            }
+            if (occupyOldSource) File.WriteAllText(originalSource, "competing source occupant");
+        }
     }
 
     static void PlaceLinuxReplacement(string kind, string location, string displaced)
