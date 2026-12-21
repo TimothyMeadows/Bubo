@@ -15,10 +15,12 @@ The host registers the request and each source identity in an art context with t
 
 | Operation | Input and result |
 | --- | --- |
-| `doctor`, `setup` | Report available operations and prerequisites. Both are read-only. |
+| `doctor`, `setup` | Report available operations and prerequisites. `setup` with a provider selection checks an existing local inventory. Both operations are read-only. |
+| `provision` | Check an existing local provider inventory. With `--execute` and protected provisioning authority, record the verification in private task state. See [provider registration](../../docs/PERFORMANCE_PROVIDER_REGISTRATION.md). |
 | `init` | Register a recipe at a fresh task, asset, and version. A revision can retain its previous manifest. |
 | `inspect`, `status` | Show declared channel coverage and current stage identities. |
 | `prepare-rig` | Inspect the exact registered editable source with Blender. The report supplies the `rig/<inspection SHA-256>` review subject. |
+| `calibrate` | Verify a private diagnostic of neutral, isolated control peaks and explicitly declared pairs on the inspected rig. |
 | `compose` | Resolve ownership and compose the protected normalized tracks to exact target curves. |
 | `speech` | Optionally produce a normalized speech track before initializing the recipe. This requires an independently verified local Audio2Face installation and exact take authorization. |
 | `poses`, `capture` | Optionally produce a normalized GNM authored or capture track before initialization. These routes require a registered Windows x64 Python/model closure, current terms, explicit source authority and the shared native owner. |
@@ -52,6 +54,12 @@ python tests/test-performance-blender.py --blender ABSOLUTE_BLENDER_4_5 --requir
 ```
 
 The native fixture creates a redistributable asymmetric character with a multi-primitive face, a jaw, independent left and right facial targets, and a body clip holding a prop. The protected CLI test uses synthetic review metadata and disables promotion. The direct Blender fixture retains its native evidence under `.bubo/performance-blender-evidence/`.
+
+## Rig control calibration
+
+After `prepare-rig`, register its exact `rigReceipt`, `inspection` and a `bubo-performance-calibration-plan/v1` as host inputs. Send the version's `manifest` and the plan file as `calibration` in a protected `calibrate` request. Keep the original rig-authoring grant, input and verified Blender selection current. The plan names one to sixteen `peaks` using `{ "channel": "blink.left", "value": 0.7 }`, and up to sixteen `pairs` using `{ "id": "blink-and-jaw", "channels": ["blink.left", "jaw.open"] }`. Both channels in a pair must have explicit, in-range isolated peaks. Use `pairs: []` to run the isolated checks alone.
+
+The diagnostic starts at the inspected neutral, ramps to each isolated peak or explicit pair, holds, and returns to neutral. The result carries the editable scene, measured GLB bindings, diagnostic GLB, exact curves, verification and a private `bubo-performance-calibration-receipt/v1`. The report records the pose windows in master sample ticks and labels each mapped control as `neutral-and-peak-verified` or `inspection-only`. The diagnostic exercises channel values in fresh Blender. Geometry contact, creative rig acceptance, a gameplay animation package and publication each use their own evidence flows.
 
 ## Geometry contact evidence
 

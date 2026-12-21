@@ -27,7 +27,7 @@ try
 {
     if (args is ["model-to-performance", "--help"] or ["model-to-performance", "help"])
     {
-        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, init, inspect, status, prepare-rig, speech, poses, capture, compose, bake, export, validate, verify-package, contact-qa, stream. Setup is metadata-only. Contact QA measures calibrated probes on a verified clip. Stream uses an admitted prepared take over a local named pipe.");
+        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, provision, init, inspect, status, prepare-rig, calibrate, speech, poses, capture, compose, bake, export, validate, verify-package, contact-qa, stream. Provision checks an existing offline installation; --execute records its exact inventory after protected authorization. Calibrate verifies diagnostic control poses. Contact QA measures calibrated probes on a verified clip. Stream uses an admitted prepared take over a local named pipe.");
         return 0;
     }
     if (args.Length == 0 || args is ["--help"] or ["help"])
@@ -72,7 +72,7 @@ try
                 new Audio2FaceSpeech(performanceWorkspace, context), new GnmPerformanceWorker(performanceWorkspace, context, performanceResources));
             var performanceResult = await performance.Execute(operation,
                 options.GetValueOrDefault("request") ?? throw new InvalidOperationException("Explicit --request required"),
-                performanceCancellation.Token);
+                performanceCancellation.Token, options.ContainsKey("execute"));
             resultOutput.WriteLine(JsonSerializer.Serialize(new
             {
                 schemaVersion = "bubo-execution-result/v1", apiVersion = 2, status = "succeeded", workflow, operation,
@@ -315,6 +315,7 @@ static void ValidateOperation(string workflow, string operation, Dictionary<stri
     if (workflow is "vfx-assets" or "image-to-splat" or "model-to-performance") common.Remove("manifest");
     string[] specific = (workflow,operation) switch
     {
+        ("model-to-performance", "provision") => ["request", "execute"],
         ("model-to-performance", _) when PerformanceService.Supports(operation) => ["request"],
         ("image-to-splat", "inspect" or "validate" or "generate" or "verify-package") => ["request"],
         ("image-to-splat", "provision") => ["request","execute"],
