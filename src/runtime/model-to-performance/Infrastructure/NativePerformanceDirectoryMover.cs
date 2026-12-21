@@ -52,10 +52,13 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         using var parents = new WindowsAncestors(source, destination);
         using var handle = OpenWindows(source, forMove: true);
         if (IdentityWindows(handle) != expected) throw new IOException("The source directory differs from its exact protected physical identity.");
-        beforeRename?.Invoke();
+        var destinationParent = parents.Destination;
+        var destinationIdentity = IdentityWindows(destinationParent);
+        if (destinationIdentity.Device != expected.Device)
+            throw new IOException("An atomic directory move requires source and destination on the same volume.");
 
-        var bytes = Encoding.Unicode.GetBytes(destination + '\0');
-        // FILE_RENAME_INFO places the variable UTF-16 filename after a native-aligned HANDLE and its byte length.
+        var bytes = Encoding.Unicode.GetBytes(Path.GetFileName(destination) + '\0');
+        // FILE_RENAME_INFORMATION places the relative UTF-16 name after the aligned destination parent handle.
         var lengthOffset = 2 * IntPtr.Size;
         var filenameOffset = lengthOffset + sizeof(uint);
         var size = filenameOffset + bytes.Length;
@@ -63,13 +66,22 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         try
         {
             Marshal.WriteInt32(information, 0, 0);
-            Marshal.WriteIntPtr(information, IntPtr.Size, IntPtr.Zero);
+            Marshal.WriteIntPtr(information, IntPtr.Size, destinationParent.DangerousGetHandle());
             Marshal.WriteInt32(information, lengthOffset, bytes.Length - sizeof(char));
             Marshal.Copy(bytes, 0, information + filenameOffset, bytes.Length);
-            if (SetFileInformationByHandle(handle, 3 /* FileRenameInfo */, information, (uint)size)) return true;
-            var error = Marshal.GetLastPInvokeError();
-            if (error is 80 or 183 || error == 5 && (Directory.Exists(destination) || File.Exists(destination))) return false;
-            throw MoveError("Windows directory rename failed", error);
+            beforeRename?.Invoke();
+            var status = NtSetInformationFile(handle, out _, information, (uint)size, 10 /* FileRenameInformation */);
+            if (status == 0)
+            {
+                if (IdentityWindows(destinationParent) != destinationIdentity)
+                    throw new IOException("The protected Windows destination parent changed during the native move.");
+                return true;
+            }
+            if (status == unchecked((int)0xc0000035) /* STATUS_OBJECT_NAME_COLLISION */) return false;
+            var error = unchecked((int)RtlNtStatusToDosError(status));
+            if (error is 1 or 50 or 87 or 120)
+                throw new PlatformNotSupportedException("The Windows filesystem does not support a parent-handle-relative no-replace directory rename.");
+            throw MoveError("Windows parent-handle-relative directory rename failed", error);
         }
         finally { Marshal.FreeHGlobal(information); }
     }
@@ -92,7 +104,7 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     static PerformanceDirectoryIdentity IdentityWindows(SafeFileHandle handle)
     {
         if (!GetFileInformationByHandle(handle, out var info)) throw MoveError("Windows directory identity is unavailable", Marshal.GetLastPInvokeError());
-        if ((info.Attributes & 0x410) != 0x10) throw new IOException("The source must be a physical directory without a reparse point.");
+        if ((info.Attributes & 0x410) != 0x10) throw new IOException("The move requires physical Windows directories without reparse points.");
         var ino = ((ulong)info.IndexHigh << 32) | info.IndexLow;
         var creation = ((long)info.CreationHigh << 32) | info.CreationLow;
         return Identity(info.VolumeSerial, ino, checked((creation - UnixEpochFileTime) * 100));
@@ -107,10 +119,14 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             try
             {
                 Hold(Path.GetDirectoryName(source)!);
-                Hold(Path.GetDirectoryName(destination)!);
+                var destinationPath = Path.GetDirectoryName(destination)!;
+                Hold(destinationPath);
+                Destination = handles[destinationPath];
             }
             catch { Dispose(); throw; }
         }
+
+        internal SafeFileHandle Destination { get; }
 
         void Hold(string path)
         {
@@ -211,6 +227,13 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoStatusBlock
+    {
+        internal IntPtr Status;
+        internal UIntPtr Information;
+    }
+
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     struct LinuxDirectoryStat
     {
@@ -230,9 +253,10 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, out WindowsFileInfo info);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass, IntPtr information, uint size);
+    [DllImport("ntdll.dll")]
+    static extern int NtSetInformationFile(SafeFileHandle handle, out IoStatusBlock status, IntPtr information, uint size, int informationClass);
+    [DllImport("ntdll.dll")]
+    static extern uint RtlNtStatusToDosError(int status);
     [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
     static extern int OpenAt(IntPtr directory, string path, int flags);
     [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
