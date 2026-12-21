@@ -22,7 +22,8 @@ public sealed partial class PerformanceService
         string Blender, string BlenderSha256, string ResourceCatalogSha256, string Attempt, FileIdentity Inspection, string RigFingerprint);
 
     sealed record BakeReceipt(string SchemaVersion, FileIdentity Manifest, FileIdentity RigReceipt, FileIdentity RigReview,
-        FileIdentity Curves, string Attempt, FileIdentity Blend, FileIdentity Package, FileIdentity Verification,
+        FileIdentity Curves, string Attempt, FileIdentity Blend, FileIdentity AuthoredGlb, FileIdentity AuthoredBindings,
+        FileIdentity Package, FileIdentity Verification,
         string? BodyClip = null, AudioInterval? Audio = null);
 
     sealed record PackageFile(string Path, string Sha256, long Bytes);
@@ -56,7 +57,7 @@ public sealed partial class PerformanceService
         CheckFresh(inputs, cancellation);
         RequireUnexpired(grant);
         VerifyTool(receipt);
-        var identity = PublishReceipt(manifest, receiptPath, receipt);
+        var identity = PublishReceipt(manifest, receiptPath, receipt, cancellation);
         return RigResult(request.Manifest!, new Packet<RigReceipt>(identity, receipt));
     }
 
@@ -75,10 +76,10 @@ public sealed partial class PerformanceService
         var receiptPath = BakeReceiptPath(manifest);
         if (File.Exists(workspace.Resolve(receiptPath)))
         {
-            var existing = PerformanceJson.Load<BakeReceipt>(workspace, receiptPath, 65_536).Value;
-            if (existing.RigReview != request.RigReview || existing.BodyClip != request.BodyClip || existing.Audio != request.Audio)
+            var existing = ReadBakeReceipt(manifest, request.BakeReceipt);
+            if (existing.Value.RigReview != request.RigReview || existing.Value.BodyClip != request.BodyClip || existing.Value.Audio != request.Audio)
                 throw new InvalidOperationException("Baked stage inputs differ; initialize a new version.");
-            return VerifyBaked(manifestRef, manifest, inputs, curves, cancellation);
+            return VerifyBaked(manifestRef, manifest, inputs, curves, existing, cancellation);
         }
 
         var attempt = NewAttempt("bake");
@@ -105,22 +106,19 @@ public sealed partial class PerformanceService
             packet["channels"]!.AsArray(), portableGlb, portableBindings, request.Audio);
         var packageRef = PerformanceJson.Write(workspace, portable + "/package.json", package);
         var receipt = new BakeReceipt(BakeReceiptSchema, manifestRef, rig.Identity, request.RigReview!, curveRef,
-            attempt, blend, packageRef, verification.Identity, request.BodyClip, request.Audio);
+            attempt, blend, glb, bindings, packageRef, verification.Identity, request.BodyClip, request.Audio);
         VerifyProduct(receipt, curves, cancellation);
         CheckFresh(inputs, cancellation);
         _ = AdmitRig(rig.Value.Source, rig.Value.Authorization);
         VerifyTool(rig.Value);
         CheckRigReview(receipt.RigReview, rig.Value.Inspection);
-        var identity = PublishReceipt(manifest, receiptPath, receipt);
+        var identity = PublishReceipt(manifest, receiptPath, receipt, cancellation);
         return BakedResult(manifest, receipt, identity);
     }
 
-    object VerifyBaked(FileIdentity manifestRef, Manifest manifest, Inputs inputs, Curves curves, CancellationToken cancellation)
+    object VerifyBaked(FileIdentity manifestRef, Manifest manifest, Inputs inputs, Curves curves,
+        Packet<BakeReceipt> receipt, CancellationToken cancellation)
     {
-        var path = BakeReceiptPath(manifest);
-        if (!File.Exists(workspace.Resolve(path)))
-            throw new InvalidOperationException("Performance requires a completed bake and fresh Blender verification.");
-        var receipt = PerformanceJson.Load<BakeReceipt>(workspace, path, 65_536);
         var data = receipt.Value;
         var rig = ReadPreparedRig(manifestRef, manifest, inputs.Rig);
         _ = VerifyComposition(manifestRef, manifest, curves);
@@ -135,11 +133,21 @@ public sealed partial class PerformanceService
         return BakedResult(manifest, data, receipt.Identity);
     }
 
+    Packet<BakeReceipt> ReadBakeReceipt(Manifest manifest, FileIdentity? expectedReceipt)
+    {
+        if (expectedReceipt is null || expectedReceipt.Path != BakeReceiptPath(manifest)
+            || context.HashReference(expectedReceipt.Path, "input") != expectedReceipt.Sha256)
+            throw new InvalidOperationException("Supply the exact original bake receipt registered by the host.");
+        return PerformanceJson.Load<BakeReceipt>(workspace, expectedReceipt, 65_536);
+    }
+
     void VerifyProduct(BakeReceipt receipt, Curves curves, CancellationToken cancellation)
     {
         CheckAttempt(receipt.Attempt, "bake");
         var portable = receipt.Attempt + "/portable";
         if (receipt.Blend.Path != receipt.Attempt + "/bake/performance.blend"
+            || receipt.AuthoredGlb.Path != receipt.Attempt + "/bake/performance.glb"
+            || receipt.AuthoredBindings.Path != receipt.Attempt + "/bake/bindings.json"
             || receipt.Package.Path != portable + "/package.json"
             || receipt.Verification.Path != receipt.Attempt + "/verify/verification.json")
             throw new InvalidOperationException("Bake receipt uses unexpected artifact paths.");
@@ -159,12 +167,14 @@ public sealed partial class PerformanceService
         if (ReadFile(glb.Path, glb) != package.Glb.Bytes || ReadFile(bindings.Path, bindings) != package.Bindings.Bytes)
             throw new InvalidOperationException("Portable artifact length differs.");
         _ = ReadFile(receipt.Blend.Path, receipt.Blend);
-        var authored = ReadBindings(bindings, curves, receipt.BodyClip);
+        if (receipt.AuthoredGlb.Sha256 != glb.Sha256 || receipt.AuthoredBindings.Sha256 != bindings.Sha256
+            || ReadFile(receipt.AuthoredGlb.Path, receipt.AuthoredGlb) != package.Glb.Bytes
+            || ReadFile(receipt.AuthoredBindings.Path, receipt.AuthoredBindings) != package.Bindings.Bytes)
+            throw new InvalidOperationException("Portable artifact differs from the exact authored files.");
+        var authored = ReadBindings(receipt.AuthoredBindings, curves, receipt.BodyClip);
         if (!JsonNode.DeepEquals(authored["channels"], package.Channels))
             throw new InvalidOperationException("Portable package channel map differs from measured GLB bindings.");
-        var authoredGlb = glb with { Path = receipt.Attempt + "/bake/performance.glb" };
-        var authoredBindings = bindings with { Path = receipt.Attempt + "/bake/bindings.json" };
-        if (ReadVerification(receipt.Verification.Path, authoredGlb, authoredBindings, receipt.Curves).Identity != receipt.Verification)
+        if (ReadVerification(receipt.Verification.Path, receipt.AuthoredGlb, receipt.AuthoredBindings, receipt.Curves).Identity != receipt.Verification)
             throw new InvalidOperationException("Fresh-process Blender verification report changed.");
     }
 
@@ -381,11 +391,14 @@ public sealed partial class PerformanceService
         await authoring.Run(executable, path, attempt + "/" + operation + ".log", cancellation);
     }
 
-    FileIdentity PublishReceipt<T>(Manifest manifest, string path, T receipt)
+    FileIdentity PublishReceipt<T>(Manifest manifest, string path, T receipt, CancellationToken cancellation)
     {
         var pending = manifest.Directory + "/.receipt-" + Guid.NewGuid().ToString("N") + ".json";
         var identity = PerformanceJson.Write(workspace, pending, receipt);
-        File.Move(workspace.ResolveWrite(pending), workspace.ResolveWrite(path));
+        var pendingPath = workspace.ResolveWrite(pending);
+        var finalPath = workspace.ResolveWrite(path);
+        cancellation.ThrowIfCancellationRequested();
+        File.Move(pendingPath, finalPath);
         return identity with { Path = path };
     }
 

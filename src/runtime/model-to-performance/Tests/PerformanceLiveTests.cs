@@ -20,6 +20,11 @@ internal static class PerformanceLiveTests
             MinimumFaceInterval = 2, LookAhead = 3 }, [.1f], time); }
         catch (ArgumentException error) { rejectedAudioCapacity = error.Message.Contains("audio buffer", StringComparison.Ordinal); }
         check(rejectedAudioCapacity, "live requires enough audio capacity to reach the startup face watermark");
+        rejectedAudioCapacity = false;
+        try { _ = new PerformanceLiveSession(id, 1, limits with { Capacity = 4, MaximumBlock = 3,
+            FacialCapacity = 3, MinimumFaceInterval = 2, LookAhead = 3 }, [.1f], time); }
+        catch (ArgumentException error) { rejectedAudioCapacity = error.Message.Contains("entire block", StringComparison.Ordinal); }
+        check(rejectedAudioCapacity, "live startup capacity includes all samples in the crossing block");
         var buffer = new float[4];
         var pose = new float[1];
         check(live.PushAudio(id, 1, 0, 0, [.1f, .2f, .3f, .4f]) == LiveInputResult.Accepted

@@ -7,7 +7,7 @@ public sealed record PerformanceRequest(string SchemaVersion, string RequestId, 
     FileIdentity? Recipe = null, string? Output = null, FileIdentity? Manifest = null,
     FileIdentity? ParentManifest = null, FileIdentity? Source = null, string? Blender = null,
     string? BodyClip = null, FileIdentity? Authorization = null, FileIdentity? RigReview = null,
-    AudioInterval? Audio = null, SpeechRequest? Speech = null);
+    AudioInterval? Audio = null, SpeechRequest? Speech = null, FileIdentity? BakeReceipt = null);
 
 public sealed record AudioInterval(string AssetId, Tick PlayableStart, Tick PlayableEnd);
 
@@ -41,6 +41,8 @@ internal static partial class PerformanceRequests
             || native != (request.Source is not null) || native != (request.Blender is not null)
             || native != (request.Authorization is not null) || bake != (request.RigReview is not null)
             || !bake && (request.BodyClip is not null || request.Audio is not null)
+            || request.BakeReceipt is not null && operation is not ("bake" or "export" or "verify-package" or "validate" or "status")
+            || request.BakeReceipt is null && operation is ("export" or "verify-package")
             || (operation == "speech") != (request.Speech is not null))
             throw new InvalidOperationException("Performance request has missing or operation-inapplicable fields.");
         if (request.Blender is { } blender && !Path.IsPathFullyQualified(blender))

@@ -199,6 +199,16 @@ def matching_time(actual, expected, _rate):
     return abs(actual_bits - expected_bits) <= 2
 
 
+def scalar_at(times, values, time):
+    right = bisect_left(times, time)
+    if right == 0:
+        return values[0]
+    if right == len(times):
+        return values[-1]
+    fraction = (time - times[right - 1]) / (times[right] - times[right - 1])
+    return values[right - 1] * (1 - fraction) + values[right] * fraction
+
+
 def delivered_samples(times, keys, rate):
     """Bind each authored event to a separate representable key, then evaluate every delivered timestamp."""
     expected = encoded_times(keys, rate)
@@ -209,16 +219,24 @@ def delivered_samples(times, keys, rate):
     expected_values = [key["value"] for key in keys]
     events = dict(zip(indices, expected_values, strict=True))
     for index, time in enumerate(times):
-        right = bisect_left(expected, time)
         if index in events:
             yield events[index]
-        elif right == 0:
-            yield expected_values[0]
-        elif right == len(expected):
-            yield expected_values[-1]
         else:
-            fraction = (time - expected[right - 1]) / (expected[right] - expected[right - 1])
-            yield expected_values[right - 1] * (1 - fraction) + expected_values[right] * fraction
+            yield scalar_at(expected, expected_values, time)
+
+
+def signed_spans(keys):
+    values = [key["value"] for key in keys]
+    require(all(abs(right - left) < math.pi - 1e-6 for left, right in zip(values, values[1:])),
+            "Adjacent facial bone angles must span less than 180 degrees; insert an intermediate key")
+
+
+def midpoint_samples(times, keys, rate):
+    authored = encoded_times(keys, rate)
+    values = [key["value"] for key in keys]
+    for left, right in zip(times, times[1:]):
+        time = (left + right) / 2
+        yield time, scalar_at(authored, values, time)
 
 
 def compare_keyframes(times, values, keys, rate, error_limit):
@@ -259,6 +277,18 @@ def quaternion_product(left, right):
     a, b, c, d = right
     return [w*a + x*d + y*c - z*b, w*b - x*c + y*d + z*a,
             w*c + x*b - y*a + z*d, w*d - x*a - y*b - z*c]
+
+
+def normalize_quaternion(value):
+    length = math.sqrt(sum(component * component for component in value))
+    require(math.isfinite(length) and length > 1e-8, "Facial interpolation yielded an invalid quaternion")
+    return [component / length for component in value]
+
+
+def quaternion_midpoint(left, right):
+    left, right = normalize_quaternion(left), normalize_quaternion(right)
+    sign = -1 if sum(a * b for a, b in zip(left, right)) < 0 else 1
+    return normalize_quaternion([a + sign * b for a, b in zip(left, right)])
 
 
 def verify(document, binary, curves, bindings):
@@ -311,6 +341,7 @@ def verify(document, binary, curves, bindings):
             require(indexed(document["nodes"], item["node"], "bone")["name"] == item["name"],
                     "GLB bone binding changed")
             keys = commands[item["id"]]["keys"]
+            signed_spans(keys)
             reference = document["nodes"][item["node"]].get("rotation", [0, 0, 0, 1])
             require(quaternion_angle(reference, item["neutralQuaternion"]) < 1e-5,
                     "GLB rest rotation differs from the reviewed bone binding")
@@ -319,6 +350,10 @@ def verify(document, binary, curves, bindings):
                 # the left. The source pose axis remains local to that bind basis.
                 orientation = quaternion_product(reference, axis_quaternion(item["axis"], angle))
                 error = quaternion_angle(orientation, actual)
+                max_rotation_error = max(max_rotation_error, math.degrees(error))
+            for left, right, (_, angle) in zip(values[:-1], values[1:], midpoint_samples(times, keys, rate), strict=True):
+                orientation = quaternion_product(reference, axis_quaternion(item["axis"], angle))
+                error = quaternion_angle(orientation, quaternion_midpoint(left, right))
                 max_rotation_error = max(max_rotation_error, math.degrees(error))
             require(max_rotation_error <= 0.25, "GLB lost or changed the signed orientation of a facial bone")
     if bindings.get("bodyClip"):

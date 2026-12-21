@@ -96,23 +96,25 @@ export function bindClockedPerformance({
     if (flight || !from.includes(state)) fail('Operation is unavailable during ' + state + '.');
   }
 
-  async function change(method, args, next) {
+  async function change(method, args, next, prior) {
     const controller = new AbortController();
     const id = ++generation;
-    const task = Promise.resolve().then(() => {
+    const task = Promise.resolve().then(async () => {
+      if (prior) await Promise.allSettled([prior]);
       controller.signal.throwIfAborted();
       return transport[method](...args, {generation: id, signal: controller.signal});
     });
     flight = {task, controller};
     try {
       await task;
+      controller.signal.throwIfAborted();
       if (id === generation) state = next;
     } finally {
       if (flight?.task === task) flight = null;
     }
   }
 
-  async function halt(next, ease = false) {
+  async function halt(next, ease = false, holdPose = false) {
     if (state === 'disposed') return;
     // Enter the new generation synchronously before an old prepare or seek can finish.
     ++generation;
@@ -120,15 +122,12 @@ export function bindClockedPerformance({
     prior?.controller.abort(new Error('Performance generation retired.'));
     state = next;
     releasing = ease && releaseMs ? {started: now(), channels: curves.map(curve => curve.release())} : null;
-    if (!releasing) resetPose();
-    try { await change('stop', [], next); }
-    finally { if (prior) await Promise.allSettled([prior.task]); }
+    if (!releasing && !holdPose) resetPose();
+    await change('stop', [], next, prior?.task);
   }
 
   function endPlayback(lost) {
-    state = 'ended';
-    if (lost) resetPose();
-    const ending = change('stop', [], 'ended');
+    const ending = halt('ended', false, !lost);
     retirement = ending;
     const clear = () => { if (retirement === ending) retirement = undefined; };
     void ending.then(clear, clear);

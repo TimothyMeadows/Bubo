@@ -239,7 +239,13 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     invoke("compose", manifest=manifest)
     baked = invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle")
     assert baked["stage"] == "baked" and baked["valid"]
-    assert baked == invoke("export", manifest=manifest) == invoke("verify-package", manifest=manifest)
+    saved_bake = admit(baked["bakeReceipt"])
+    exact_bake = {"manifest": manifest, "bakeReceipt": saved_bake}
+    invoke("verify-package", manifest=manifest, expected="operation-inapplicable fields")
+    invoke("validate", manifest=manifest, expected="exact original bake receipt")
+    invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle", expected="exact original bake receipt")
+    assert baked == invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle", bakeReceipt=saved_bake)
+    assert baked == invoke("export", **exact_bake) == invoke("verify-package", **exact_bake) == invoke("validate", **exact_bake)
     assert ref(source_path) == source and ref(manifest["path"]) == manifest
     package_path = project / baked["package"]["path"]
     package = json.loads(package_path.read_bytes())
@@ -255,18 +261,42 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     verification["curves"]["sha256"] = "0" * 64
     changed_verification = save(baked["verification"]["path"], verification)
     receipt = json.loads(original_receipt)
-    save(baked["bakeReceipt"]["path"], dict(receipt, verification=changed_verification))
-    invoke("verify-package", manifest=manifest, expected="candidate, bindings and composition")
+    changed_bake = save(baked["bakeReceipt"]["path"], dict(receipt, verification=changed_verification))
+    invoke("verify-package", **exact_bake, expected="Host reference hash changed")
+    # A trusted host must keep the original receipt. Even if a new reference is
+    # submitted to exercise deeper validation, the verifier still checks curves.
+    admit(changed_bake)
+    invoke("verify-package", manifest=manifest, bakeReceipt=changed_bake, expected="candidate, bindings and composition")
     verification_path.write_bytes(original_verification)
     receipt_path.write_bytes(original_receipt)
+    admit(saved_bake)
     surprise = package_path.parent / "private.wav"
     surprise.write_bytes(b"unapproved content")
-    invoke("verify-package", manifest=manifest, expected="inventory contains")
+    invoke("verify-package", **exact_bake, expected="inventory contains")
     surprise.unlink()
     glb = package_path.parent / package["glb"]["path"]
-    with glb.open("ab") as stream:
+    original_glb = glb.read_bytes()
+    original_package = package_path.read_bytes()
+    glb.write_bytes(original_glb + b"tamper")
+    invoke("verify-package", **exact_bake, expected="Performance artifact changed")
+    rewritten_glb = ref(glb.relative_to(project).as_posix())
+    package["glb"].update(sha256=rewritten_glb["sha256"], bytes=glb.stat().st_size)
+    rewritten_package = save(baked["package"]["path"], package)
+    verification = json.loads(original_verification)
+    verification["glb"]["sha256"] = rewritten_glb["sha256"]
+    rewritten_verification = save(baked["verification"]["path"], verification)
+    changed_receipt = dict(receipt, package=rewritten_package, verification=rewritten_verification)
+    changed_receipt["authoredGlb"] = dict(receipt["authoredGlb"], sha256=rewritten_glb["sha256"])
+    save(baked["bakeReceipt"]["path"], changed_receipt)
+    invoke("verify-package", **exact_bake, expected="Host reference hash changed")
+    glb.write_bytes(original_glb)
+    package_path.write_bytes(original_package)
+    verification_path.write_bytes(original_verification)
+    receipt_path.write_bytes(original_receipt)
+    authored_glb = project / receipt["authoredGlb"]["path"]
+    with authored_glb.open("ab") as stream:
         stream.write(b"tamper")
-    invoke("verify-package", manifest=manifest, expected="Performance artifact changed")
+    invoke("verify-package", **exact_bake, expected="Performance artifact changed")
     print("PASS: protected Blender 4.5 inspect/bake/re-import, preserved body, and independently reverified portable output.")
 
 

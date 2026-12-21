@@ -85,6 +85,7 @@ public static class Audio2FaceTrack
             throw new InvalidOperationException("Audio2Face callback payload is truncated or has extra bytes.");
 
         long first = 0, previous = long.MinValue, previousNext = long.MinValue, previousMaster = long.MinValue;
+        long coveredMasterEnd = 0;
         var measuredMotion = false;
         var emittedKeys = 0;
         long prerollFrames = 0, playableFrames = 0;
@@ -107,6 +108,8 @@ public static class Audio2FaceTrack
             if (position < 0 && ++prerollFrames > MaximumPrerollCallbacks
                 || position >= 0 && position <= master.Length.Value && ++playableFrames > maximumPlayableFrames)
                 throw new InvalidOperationException("Audio2Face callback count exceeds its admitted preroll or playable frame budget.");
+            if (position <= master.Length.Value)
+                coveredMasterEnd = Math.Min(master.Length.Value, Timeline.Convert(next, rate, master.Rate));
             for (var channel = 0; channel < width; channel++)
             {
                 var value = reader.ReadSingle();
@@ -122,6 +125,14 @@ public static class Audio2FaceTrack
         }
         if (first > interval || previousNext < samples - interval || !measuredMotion)
             throw new InvalidOperationException("Audio2Face did not cover the approved line with measurable articulation.");
+        if (mapped.FirstOrDefault(channel => channel is not null) is { } retained
+            && retained.Keys[^1].Tick.Value < coveredMasterEnd)
+        {
+            if (++playableFrames > maximumPlayableFrames || emittedKeys + bindings.Count > Mixer.MaximumKeys)
+                throw new InvalidOperationException("Audio2Face terminal coverage exceeds its admitted track key budget.");
+            foreach (var target in mapped.OfType<(Audio2FaceBinding Binding, List<TrackKey> Keys)>())
+                target.Keys.Add(new TrackKey(new Tick(coveredMasterEnd), target.Keys[^1].Value));
+        }
         var channels = mapped.OfType<(Audio2FaceBinding Binding, List<TrackKey> Keys)>()
             .Select(target => new TrackChannel(target.Binding.Channel, target.Binding.Neutral, [.. target.Keys]))
             .OrderBy(channel => channel.Id, StringComparer.Ordinal).ToArray();

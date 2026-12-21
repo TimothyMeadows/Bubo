@@ -157,6 +157,13 @@ Check(projected.Track.Kind == "speech" && projected.FirstCallback == -267 && pro
 Check(Math.Abs(projected.Track.Channels[0].Keys[3].Value!.Value - .375) < 1e-6
     && Math.Abs(projected.Track.Channels[1].Keys[3].Value!.Value - .1875) < 1e-6,
     "skin and tongue maps resolve actual names across a different provider array order");
+var speechRig = rig with { Channels = [rig.Channels[0],
+    new("tongue", "articulation", new("shapeKeyWeight", "Face", "Tongue"), 0, 0, 1)] };
+var deliveredSpeech = Mixer.Compose(Recipe("generated", 1) with { Clock = projected.Track.Clock }, speechRig,
+    [new(projected.Track, null)]);
+Check(projected.Track.Channels[0].Keys[^1].Tick == At(2400) && Value(deliveredSpeech, "jaw", 2400) == .75
+    && Channel(deliveredSpeech, "jaw").Keys.All(key => key.Tick != At(2001)),
+    "the final Audio2Face callback value survives through its covered interval in the composed result");
 Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(duplicate: true), new Clock(24_000, At(2400)), 16_000, 1600, speechMap),
     "duplicate callback timing is rejected");
 Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(dropEnd: true), new Clock(24_000, At(2400)), 16_000, 1600, speechMap),
@@ -167,6 +174,7 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400
     speechMap with { Bindings = [speechMap.Bindings[0] with { Name = "wrongName" }] }), "missing provider pose name is rejected");
 
 PerformanceLiveTests.Run(Check, Reject);
+RigPublicationTests.Run(Check, Reject);
 Console.WriteLine($"PASS: {assertions} model-to-performance CPU domain assertions.");
 
 static MemoryStream CreateWave((float Left, float Right)[] samples)

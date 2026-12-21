@@ -43,8 +43,10 @@ public sealed class PerformanceLiveSession
         if (limits.FacialCapacity < startupFrames)
             throw new ArgumentException("The facial buffer cannot reach the selected look-ahead at its declared maximum frame rate.");
         var latestStartupTick = limits.LookAhead + (long)limits.MinimumFaceInterval - 1;
-        if (limits.Capacity < Math.Min(latestStartupTick, limits.MaximumFrames))
-            throw new ArgumentException("The audio buffer cannot reach the first usable face key beyond the selected look-ahead.");
+        // Admission is atomic for each producer block. The block crossing the ready tick can end later than that tick.
+        var latestStartupBlockEnd = latestStartupTick + limits.MaximumBlock - 1;
+        if (limits.Capacity < Math.Min(latestStartupBlockEnd, limits.MaximumFrames))
+            throw new ArgumentException("The audio buffer cannot admit the entire block that reaches the selected startup look-ahead.");
         CheckNormalized(neutral);
         Session = session;
         Generation = generation;

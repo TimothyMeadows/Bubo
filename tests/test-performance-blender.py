@@ -153,6 +153,23 @@ class PortableVerification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "signed orientation"):
             self.check_clip()
 
+        positive = quaternion_product(rest, axis_quaternion(axis, 3))
+        negative = quaternion_product(rest, axis_quaternion(axis, -3))
+        channel["keys"] = [{"tick": "0", "value": 3}, {"tick": "48000", "value": -3}]
+        self.document["bufferViews"][0]["byteLength"] = 8
+        self.document["bufferViews"][1].update(byteOffset=8, byteLength=32)
+        self.document["accessors"][0]["count"] = self.document["accessors"][1]["count"] = 2
+        self.binary = struct.pack("<10f", 0, 2, *positive, *negative)
+        with self.assertRaisesRegex(ValueError, "insert an intermediate key"):
+            self.check_clip()
+
+        channel["keys"].insert(1, {"tick": "24000", "value": 0})
+        self.document["bufferViews"][0]["byteLength"] = 12
+        self.document["bufferViews"][1].update(byteOffset=12, byteLength=48)
+        self.document["accessors"][0]["count"] = self.document["accessors"][1]["count"] = 3
+        self.binary = struct.pack("<15f", 0, 1, 2, *positive, *rest, *negative)
+        self.assertLess(self.check_clip()["maxRotationTravelErrorDegrees"], 1e-4)
+
     def test_float32_key_precision_and_collapsed_events(self):
         keys = [{"tick": "0", "value": 0}, {"tick": "24580800", "value": .75},
                 {"tick": "28800000", "value": 0}]

@@ -120,6 +120,9 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         var directory = manifest.Directory + "/" + CompositionDirectory;
         var compositionExists = Directory.Exists(workspace.Resolve(directory));
         var rigExists = File.Exists(workspace.Resolve(RigReceiptPath(manifest)));
+        var packageExists = File.Exists(workspace.Resolve(BakeReceiptPath(manifest)));
+        if (request.BakeReceipt is not null && !packageExists)
+            throw new InvalidOperationException("No completed bake matches the registered receipt.");
         if (request.Operation == "status" && !compositionExists && !rigExists)
             return new { manifest = manifestRef, mode = manifest.Mode, stage = "initialized", rigFingerprint = inputs.Rig.RigFingerprint };
         var curves = Mixer.Compose(inputs.Recipe, inputs.Rig, inputs.Sources, cancellation);
@@ -136,9 +139,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             return await PrepareRig(request, manifest, inputs, cancellation);
         if (request.Operation == "bake")
             return await Bake(request, manifest, inputs, curves, cancellation);
-        var packageExists = File.Exists(workspace.Resolve(BakeReceiptPath(manifest)));
         if (request.Operation is "export" or "verify-package" || packageExists && request.Operation is ("status" or "validate"))
-            return VerifyBaked(manifestRef, manifest, inputs, curves, cancellation);
+            return VerifyBaked(manifestRef, manifest, inputs, curves, ReadBakeReceipt(manifest, request.BakeReceipt), cancellation);
         if (rigExists && request.Operation is ("status" or "validate"))
         {
             var prepared = ReadPreparedRig(manifestRef, manifest, inputs.Rig);

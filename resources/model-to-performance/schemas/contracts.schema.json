@@ -226,6 +226,7 @@
         "blender": { "type": "string", "minLength": 1 },
         "bodyClip": { "type": "string", "minLength": 1, "maxLength": 128 },
         "rigReview": { "$ref": "#/$defs/identity" },
+        "bakeReceipt": { "$ref": "#/$defs/identity" },
         "audio": { "$ref": "#/$defs/audio" },
         "speech": { "$ref": "#/$defs/speech" }
       },
@@ -254,6 +255,14 @@
           "if": { "properties": { "operation": { "const": "speech" } } },
           "then": { "required": ["speech"] },
           "else": { "not": { "required": ["speech"] } }
+        },
+        {
+          "if": { "properties": { "operation": { "enum": ["export", "verify-package"] } } },
+          "then": { "required": ["bakeReceipt"] }
+        },
+        {
+          "if": { "properties": { "operation": { "enum": ["bake", "export", "verify-package", "validate", "status"] } } },
+          "else": { "not": { "required": ["bakeReceipt"] } }
         }
       ]
     },

@@ -2,6 +2,7 @@
 
 import argparse
 from hashlib import sha256
+from itertools import chain
 import json
 import math
 from pathlib import Path, PurePosixPath
@@ -239,6 +240,8 @@ def validate_curves(curves):
                 require(-math.pi <= value <= math.pi, "Jaw rotation exceeds the supported angular range")
         require(keys[0]["tick"] == "0" and previous == length, "Curve does not span the complete clock")
         glb.encoded_times(keys, rate)
+        if target["kind"] == "boneRotation":
+            glb.signed_spans(keys)
     return rate
 
 
@@ -518,12 +521,15 @@ def check_reimport(curves, document, binary, bindings, importer):
             matched = imported_curves(obj, action, path)
             require([curve.array_index for curve in matched] == [0, 1, 2, 3],
                     "Fresh Blender import lost a facial quaternion curve")
-            for frame, angle in zip(frames, expected, strict=True):
+            mids = ((offset + glb.float32(time * fps), angle)
+                    for time, angle in glb.midpoint_samples(times, channel["keys"], rate))
+            for frame, angle in chain(zip(frames, expected, strict=True), mids):
                 w, x, y, z = [curve.evaluate(frame) for curve in matched]
                 # The matching BLENDER import mode restores the original pose-local
                 # axes, and the quaternion F-curves are stored in Blender's wxyz order.
                 orientation = glb.axis_quaternion(target["axis"], angle)
-                rotation_error = max(rotation_error, math.degrees(glb.quaternion_angle(orientation, [x, y, z, w])))
+                actual = glb.normalize_quaternion([x, y, z, w])
+                rotation_error = max(rotation_error, math.degrees(glb.quaternion_angle(orientation, actual)))
         checked += 1
     require(weight_error <= .001 and rotation_error <= .25,
             "Fresh Blender import changed reviewed facial motion")

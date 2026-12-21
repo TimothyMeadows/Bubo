@@ -180,6 +180,45 @@ const badMask = structuredClone(racing.args.performance);
 badMask.bindings[0].targets[0].index = 1;
 assert.throws(() => bindPerformance({...racing.args, performance: badMask}), /name or order/);
 
+for (const transition of ['ended', 'lost']) {
+  const transport = port();
+  const seekImmediately = transport.seek;
+  const stop = transport.stop;
+  const events = [];
+  let enteredSeek, releaseSeek;
+  let signal;
+  const seeking = new Promise(resolve => { enteredSeek = resolve; });
+  const release = new Promise(resolve => { releaseSeek = resolve; });
+  transport.seek = async (value, operation) => {
+    transport.seek = seekImmediately;
+    signal = operation.signal;
+    enteredSeek();
+    await release;
+    // A stale asynchronous port attempts to start playback even after cancellation.
+    transport.advance('playing', value);
+    events.push('late-seek');
+  };
+  transport.stop = () => { events.push('stop'); stop(); };
+  const fixture = await actorFixture(transport);
+  await fixture.controller.prepare();
+  await fixture.controller.play();
+  const stale = assert.rejects(fixture.controller.seek(12000), /generation retired/);
+  await seeking;
+  transport.advance(transition, 24000);
+  fixture.controller.present();
+  assert.equal(fixture.controller.inspect().state, 'ended');
+  assert.equal(signal.aborted, true);
+  const after = fixture.controller.seek(6000);
+  releaseSeek();
+  await stale;
+  await after;
+  assert.deepEqual(events, ['late-seek', 'stop']);
+  assert.deepEqual(transport.read(), {state: 'paused', tick: 6000});
+  fixture.controller.present();
+  expectActor(fixture, 0.5);
+  await fixture.controller.dispose();
+}
+
 let heardAt = 0;
 const audioCalls = [];
 const context = {
