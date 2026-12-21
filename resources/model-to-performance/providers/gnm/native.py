@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 from shutil import disk_usage
+import stat
 from typing import BinaryIO
 
 from track import (
@@ -51,28 +52,66 @@ class VerifiedSnapshot:
         return data
 
 
-def snapshot_reader(path):
-    if os.name != "nt":
-        return path.open("rb")
+def windows_snapshot_handle(path, *, directory):
     import ctypes
     from ctypes import wintypes
-    import msvcrt
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     create = kernel.CreateFileW
     create.restype = wintypes.HANDLE
     create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    generic_read, share_read, open_existing, open_reparse_point = 0x80000000, 1, 3, 0x00200000
-    # Hold a read-only sharing lease. Other readers can open the snapshot, while
-    # Windows denies new write and delete handles until native consumption ends.
-    handle = create(str(path), generic_read, share_read, None, open_existing, open_reparse_point, None)
+    generic_read, share_read, open_existing = 0x80000000, 1, 3
+    open_reparse_point, backup_semantics = 0x00200000, 0x02000000
+    flags = open_reparse_point | (backup_semantics if directory else 0)
+    handle = create(str(path), generic_read, share_read, None, open_existing, flags, None)
     if handle is None or handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    try:
+        get_info = kernel.GetFileInformationByHandleEx
+        get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        get_info.restype = wintypes.BOOL
+        # FileAttributeTagInfo contains two DWORDs, FileAttributes and ReparseTag.
+        info = (wintypes.DWORD * 2)()
+        if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        attributes = info[0]
+        if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or bool(attributes & stat.FILE_ATTRIBUTE_DIRECTORY) != directory:
+            raise ValueError("A GNM snapshot lease cannot open a reparse point or a different file type.")
+    except BaseException:
+        close(handle)
+        raise
+    return kernel, handle
+
+
+def pin_snapshot_directory(path, leases):
+    if os.name == "nt":
+        kernel, handle = windows_snapshot_handle(path, directory=True)
+        leases.callback(kernel.CloseHandle, handle)
+
+
+def pin_snapshot_ancestors(path, leases):
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("GNM snapshots need an exact absolute ancestor chain.")
+    # Each parent stays protected while its child is opened. OPEN_REPARSE_POINT
+    # applies to the current leaf so its handle can expose a reparse tag.
+    for directory in reversed((path, *path.parents)):
+        pin_snapshot_directory(directory, leases)
+
+
+def snapshot_reader(path):
+    if os.name != "nt":
+        return path.open("rb")
+    import msvcrt
+
+    kernel, handle = windows_snapshot_handle(path, directory=False)
     try:
         descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except OSError:
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel.CloseHandle(handle)
         raise
     try:
@@ -117,6 +156,8 @@ def verified_checkpoint(path, metadata, checkpoint, snapshot, leases=None):
     if disk_usage(snapshot.parent).free < metadata[0] + checkpoint[0]:
         raise ValueError("Insufficient local disk space to snapshot the verified checkpoint.")
     snapshot.mkdir(mode=0o700)
+    if leases is not None:
+        pin_snapshot_directory(snapshot, leases)
     for name, (size, expected) in (("metadata.json", metadata), ("model.tflite", checkpoint)):
         file = Path(local_file(path / name, Path(name).suffix))
         verify_checkpoint_file(file, snapshot / name, size, expected)

@@ -161,8 +161,12 @@ def run(packet, *, checkpoint_parent=None):
     if checkpoint_parent is None:
         raise ValueError("GNM requires a reserved attempt directory for verified input snapshots.")
     checkpoint_parent = canonical_file(checkpoint_parent, directory=True)
-    with TemporaryDirectory(prefix="gnm-inputs-", dir=checkpoint_parent) as scratch, ExitStack() as leases:
-        track, evidence = run_verified(packet, models, files, bindings, names, rate, length, Path(scratch), leases)
+    with ExitStack() as ancestors:
+        native.pin_snapshot_ancestors(checkpoint_parent, ancestors)
+        with TemporaryDirectory(prefix="gnm-inputs-", dir=checkpoint_parent) as scratch, ExitStack() as leases:
+            scratch = Path(scratch)
+            native.pin_snapshot_directory(scratch, leases)
+            track, evidence = run_verified(packet, models, files, bindings, names, rate, length, scratch, leases)
     if tuple(evidence.get("openxrNames", ())) != tuple(names):
         raise ValueError("GNM observations were produced by a different OpenXR channel layout.")
     return track, {**evidence, "producer": producer}

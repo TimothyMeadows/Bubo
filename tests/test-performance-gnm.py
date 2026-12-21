@@ -2,6 +2,7 @@
 """CPU fixtures for GNM's named source boundary. No inference weights or footage."""
 
 from fractions import Fraction
+from contextlib import ExitStack
 from hashlib import sha256
 import json
 import os
@@ -333,6 +334,76 @@ class GnmWorkerFixtures(unittest.TestCase):
             self.assertEqual(len(attempts), 1)
             from_bytes.assert_called_once_with(original, gnm_version=version.V4, metadata=metadata)
             self.assertFalse(attempts[0].exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction and read-sharing fixture.")
+    def test_path_loader_cannot_reopen_through_a_replaced_ancestor(self):
+        with fixture_directory() as temporary:
+            folder = Path(temporary).resolve()
+            active, retired = folder / "active", folder / "retired"
+            for name, value in (("approved", b"approved"), ("substitute", b"different")):
+                directory = folder / name
+                directory.mkdir()
+                (directory / "head.npz").write_bytes(value)
+
+            def junction(target):
+                command = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+                result = subprocess.run([str(command), "/d", "/c", "mklink", "/J", "active", target],
+                                        cwd=folder, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(active.is_junction())
+
+            # The original leaf-only read lease stays valid even after the real
+            # junction is renamed and the same pathname points elsewhere.
+            junction("approved")
+            with worker.native.snapshot_reader(active / "head.npz") as leaf:
+                self.assertEqual(active.resolve().parent, folder)
+                self.assertEqual(retired.parent.resolve(), folder)
+                active.rename(retired)
+                junction("substitute")
+                self.assertEqual(leaf.read(), b"approved")
+                self.assertEqual((active / "head.npz").read_bytes(), b"different")
+            with ExitStack() as leases:
+                with self.assertRaisesRegex(ValueError, "reparse point"):
+                    worker.native.pin_snapshot_ancestors(active, leases)
+            active.rmdir()
+            retired.rmdir()
+
+            parent = folder / "outer"
+            attempt = parent / "attempt"
+            attempt.mkdir(parents=True)
+            packet = self.pose_packet(folder)
+            expected = Path(packet["models"]["headBasis"]).read_bytes()
+            observed = []
+
+            def reopen_head(head, _mapper, _metadata, _decoder, **selected):
+                for directory in (parent, attempt, head.parent):
+                    renamed = directory.with_name("redirect-intent")
+                    self.assertTrue(directory.resolve().is_relative_to(folder))
+                    self.assertTrue(renamed.parent.resolve().is_relative_to(folder))
+                    with self.assertRaises(PermissionError):
+                        directory.rename(renamed)
+                observed.append(head.read_bytes())
+                return {"kind": "authored"}, {"openxrNames": selected["openxr_names"]}
+
+            with mock.patch.object(worker.native, "sample_pose", side_effect=reopen_head):
+                worker.run(packet, checkpoint_parent=attempt)
+            self.assertEqual(observed, [expected])
+            self.assertEqual(list(attempt.iterdir()), [])
+
+            checkpoint_source = folder / "approved"
+            metadata, model = b"{}", b"synthetic checkpoint"
+            (checkpoint_source / "metadata.json").write_bytes(metadata)
+            (checkpoint_source / "model.tflite").write_bytes(model)
+            with ExitStack() as leases:
+                worker.native.pin_snapshot_ancestors(attempt, leases)
+                checkpoint = Path(verified_checkpoint(
+                    checkpoint_source, (len(metadata), sha256(metadata).hexdigest()),
+                    (len(model), sha256(model).hexdigest()), attempt / "glr", leases))
+                self.assertTrue(checkpoint.resolve().is_relative_to(folder))
+                with self.assertRaises(PermissionError):
+                    checkpoint.rename(attempt / "redirected-glr")
+                self.assertEqual((checkpoint / "model.tflite").read_bytes(), model)
+            parent.rename(folder / "retired-outer")
 
     def test_mapper_replaced_after_copy_before_lease_is_rejected_before_sdk(self):
         with fixture_directory() as temporary:
