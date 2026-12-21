@@ -156,8 +156,15 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
 
     static SafeFileHandle OpenLinuxParent(string directory)
     {
-        const int pathOnly = 0x200000, closeOnExec = 0x80000, noFollow = 0x20000;
-        const int flags = pathOnly | closeOnExec | noFollow;
+        const int pathOnly = 0x200000, closeOnExec = 0x80000;
+        // Linux arm64 declares a different O_NOFOLLOW value from the generic x64 UAPI.
+        var noFollow = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.Arm64 => 0x8000,
+            Architecture.X64 => 0x20000,
+            _ => throw new PlatformNotSupportedException("Native Linux directory moves require x64 or arm64.")
+        };
+        var flags = pathOnly | closeOnExec | noFollow;
         var descriptor = OpenAt(new IntPtr(-100) /* AT_FDCWD */, "/", flags);
         if (descriptor < 0) throw MoveError("Linux filesystem root could not be opened", Marshal.GetLastPInvokeError());
         var handle = new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);

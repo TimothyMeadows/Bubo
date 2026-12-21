@@ -68,6 +68,25 @@ internal static class DirectoryMoveTests
                     && rejectedParents == 2 && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(recovered)) == owner,
                     "Windows leases both directory ancestries against replacement through the actual no-replace rename");
             }
+            else if (OperatingSystem.IsLinux())
+            {
+                var realRoot = workspace.Resolve("assets/models");
+                var alias = Path.Combine(root, "linked-move-parent");
+                Directory.CreateSymbolicLink(alias, realRoot);
+                var refused = 0;
+                foreach (var paths in new[]
+                {
+                    (Path.Combine(alias, "line"), workspace.Resolve(recovered)),
+                    (workspace.Resolve(live), Path.Combine(alias, "junction-target"))
+                })
+                {
+                    try { _ = mover.MoveNoReplace(paths.Item1, paths.Item2, owner); }
+                    catch (IOException error) when (error.Message.Contains("link or non-directory entry", StringComparison.Ordinal)) { refused++; }
+                }
+                check(refused == 2 && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(live)) == owner
+                    && !Directory.Exists(Path.Combine(realRoot, "junction-target")),
+                    "Linux native source and destination ancestor opens reject actual symbolic links without moving a directory");
+            }
         }
         finally { Directory.Delete(root, recursive: true); }
 

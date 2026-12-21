@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using Bubo.Host;
 using Bubo.Performance.Domain;
@@ -52,6 +53,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["operation"] = "move-directory", ["mode"] = "atomic-no-replace", ["scope"] = "performance-publication",
             ["platformSupported"] = OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
+                && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64
         },
         ["bufferedPlayback"] = new JsonObject
         {
