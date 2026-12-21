@@ -1,6 +1,6 @@
 """Recording doubles for the pinned GNM fitting API and its array calls."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from math import isfinite, prod
 from types import SimpleNamespace as Record
@@ -156,9 +156,13 @@ class RecordingGnm:
                                      gnm=initial.gnm.replace(identity=shared((0.25, 0.75)),
                                                              **pose_values(observed.frames, (10, 30, 50))))
         elif self.drift == "identity":
-            result = initial.replace(gnm=initial.gnm.replace(identity=shared((0.25, 0.76))))
+            identity = initial.gnm.identity
+            drifted = identity.replace(value=replace(identity.value, values=(0.25, 0.76)))
+            result = initial.replace(gnm=initial.gnm.replace(identity=drifted))
         elif self.drift == "focal":
-            result = initial.replace(camera=initial.camera.replace(focal_length=shared((216.0, 217.01))))
+            focal_length = initial.camera.focal_length
+            drifted = focal_length.replace(value=replace(focal_length.value, values=(216.0, 217.01)))
+            result = initial.replace(camera=initial.camera.replace(focal_length=drifted))
         else:
             result = initial
         return Record(parameters=result)

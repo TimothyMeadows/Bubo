@@ -5,6 +5,7 @@ from fractions import Fraction
 from contextlib import ExitStack
 from hashlib import sha256
 import json
+from math import prod
 import os
 import subprocess
 import sys
@@ -176,10 +177,9 @@ class GnmTrackFixtures(unittest.TestCase):
             for index, frame in enumerate(final_frames):
                 expected_bases = (10, 30, 50) if frame < MAX_WINDOW_FRAMES and frame not in (
                     previous_missing, next_missing) else (-500, -600, -900)
-                for name, base in zip(POSE_SHAPES, expected_bases, strict=True):
-                    self.assertEqual(frame_pose(initial, name, index)[0], base + frame, (name, frame))
-                    self.assertEqual(frame_pose(initial, name, index)[-1],
-                                     base + frame + (len(frame_pose(initial, name, index)) - 1) / 10)
+                for (name, shape), base in zip(POSE_SHAPES.items(), expected_bases, strict=True):
+                    expected = tuple(base + frame + component / 10 for component in range(prod(shape)))
+                    self.assertEqual(frame_pose(initial, name, index), expected, (name, frame))
 
             for drift in ("identity", "focal"):
                 with self.subTest(drift=drift), self.assertRaisesRegex(ValueError, "changed the frozen shot"):
