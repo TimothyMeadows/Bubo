@@ -27,6 +27,11 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
+        ["bufferedPlayback"] = new JsonObject
+        {
+            ["operation"] = "stream", ["profile"] = "prepared-mono-pcm", ["transport"] = "local-named-pipe",
+            ["providerInference"] = false
+        },
         ["backends"] = new JsonArray(new JsonObject
         {
             ["id"] = "audio2face-3d-regression", ["operation"] = "speech", ["installed"] = false,
@@ -71,6 +76,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             "doctor" or "setup" => Diagnostics(operation),
             "speech" => await GenerateSpeech(request.Value, cancellation),
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
+            "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
             "init" => Initialize(request.Value, cancellation),
             "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" =>
                 await ExecuteStage(request.Value, cancellation),

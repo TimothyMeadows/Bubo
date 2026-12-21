@@ -24,6 +24,8 @@ public sealed record BufferedPerformanceInfo(BufferedPerformanceTicket Ticket, C
 public sealed record BufferedAudioAck(BufferedPerformanceTicket Ticket, LiveInputResult Status, long NextSequence, Tick NextStart,
     int AcceptedFrames, int AvailableFrames);
 
+public sealed record BufferedPerformanceProgress(Tick Queued, Tick HandedToPlayback, Tick Presented);
+
 /// <summary>A local, prepared-take port for one approved PCM line and its verified face timeline.</summary>
 public sealed class BufferedPerformanceTransport : IDisposable
 {
@@ -37,7 +39,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
     readonly PerformanceLiveSession session;
     readonly float[] pcm, scratch, neutral;
     readonly BufferedFaceFrame[] frames;
-    long nextSequence, written, read;
+    long nextSequence, written, read, presented;
     int nextFace;
     bool flushed, retired;
 
@@ -180,6 +182,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
                 result = session.Present(ticket.Session, ticket.Generation, played.Value, pose);
                 PumpFace();
             } while (nextFace > queued);
+            if (result != LivePoseResult.Stale) presented = played.Value;
             return result;
         }
     }
@@ -221,6 +224,11 @@ public sealed class BufferedPerformanceTransport : IDisposable
     }
 
     public void Dispose() => _ = Cancel(ticket);
+
+    internal BufferedPerformanceProgress Progress()
+    {
+        lock (gate) return new BufferedPerformanceProgress(new Tick(written), new Tick(read), new Tick(presented));
+    }
 
     bool Current(BufferedPerformanceTicket active)
     {

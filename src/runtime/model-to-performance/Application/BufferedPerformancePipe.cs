@@ -6,6 +6,9 @@ using Hephaera.AssetProduction;
 
 namespace Bubo.Performance.Application;
 
+public sealed record BufferedPipeOutcome(string Terminal, BufferedPerformanceTicket? Ticket,
+    BufferedPerformanceProgress? Progress);
+
 /// <summary>One opt-in prepared line over a current-user-only, local, bounded named pipe.</summary>
 public static class BufferedPerformancePipe
 {
@@ -25,12 +28,10 @@ public static class BufferedPerformancePipe
 
     public static string CreateEndpoint() => Prefix + Guid.NewGuid().ToString("N");
 
-    public static async Task ServeOnce(Workspace workspace, string endpoint, TimeProvider? time = null,
-        CancellationToken cancellation = default)
+    public static async Task<BufferedPipeOutcome> ServeOnce(Workspace workspace, string endpoint,
+        TimeProvider? time = null, CancellationToken cancellation = default, FileIdentity? expectedOpen = null)
     {
-        if (endpoint is null || !endpoint.StartsWith(Prefix, StringComparison.Ordinal)
-            || !Guid.TryParseExact(endpoint[Prefix.Length..], "N", out var id) || id == Guid.Empty)
-            throw new ArgumentException("Use a fresh local buffered performance endpoint.", nameof(endpoint));
+        ValidateEndpoint(endpoint);
         var context = workspace.HostContext ?? throw new InvalidOperationException("The local port requires protected host admission.");
         if (context.InspectionOnly || context.MediaOnly)
             throw new InvalidOperationException("The local port requires full art host context.");
@@ -41,10 +42,11 @@ public static class BufferedPerformancePipe
         await pipe.WaitForConnectionAsync(overall.Token);
         var input = new CommandReader();
         var packet = await input.Read(pipe, overall.Token);
-        if (packet is null) return;
+        if (packet is null) return new BufferedPipeOutcome("disconnected", null, null);
         var open = PerformanceJson.Decode<Command>(packet);
         if (open.SchemaVersion != RequestSchema || open.Operation != "open" || open.Request is null
-            || open.Ticket is not null || open.Sequence is not null || open.Position is not null || open.Frames is not null)
+            || open.Ticket is not null || open.Sequence is not null || open.Position is not null || open.Frames is not null
+            || expectedOpen is not null && open.Request != expectedOpen)
             throw new InvalidOperationException("The first local command must be an exact buffered open request.");
         using var transport = BufferedPerformanceTransport.Open(workspace, open.Request, time, overall.Token);
         if (transport.Info.Ticket.Generation > MaximumPortableGeneration)
@@ -65,8 +67,18 @@ public static class BufferedPerformancePipe
                 result = new Reply(ResponseSchema, command.Operation, "rejected", Error: "invalid-command-or-state");
             }
             await Send(pipe, result, token);
-            if (result.Status == "accepted" && result.Operation is ("cancel" or "close")) return;
+            if (result.Status == "accepted" && result.Operation is ("cancel" or "close"))
+                return new BufferedPipeOutcome(result.Operation == "close" ? "closed" : "canceled",
+                    transport.Info.Ticket, transport.Progress());
         }
+        return new BufferedPipeOutcome("disconnected", transport.Info.Ticket, transport.Progress());
+    }
+
+    internal static void ValidateEndpoint(string endpoint)
+    {
+        if (endpoint is null || !endpoint.StartsWith(Prefix, StringComparison.Ordinal)
+            || !Guid.TryParseExact(endpoint[Prefix.Length..], "N", out var id) || id == Guid.Empty)
+            throw new InvalidOperationException("Use a fresh local buffered performance endpoint.");
     }
 
     static Reply Execute(BufferedPerformanceTransport transport, Command command, int maximumBlock)

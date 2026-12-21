@@ -47,10 +47,24 @@ Send newline-delimited UTF-8 JSON objects using `schemaVersion: "bubo-buffered-l
 
 The negotiated wire block is at most 4,096 frames. Commands cannot exceed 8 KiB. The pipe rejects unexpected fields and returns `backpressure` without spending a sequence. Commands for another session or generation return `stale`. Structurally malformed or oversized packets close the connection. A valid command with invalid state returns `rejected` and the host may send a corrected command.
 
+## Launch with Bubo
+
+```bash
+bubo model-to-performance stream --api-version 2 --root PROJECT \
+  --host-context PROJECT_CONTEXT_JSON --request PROJECT_LAUNCH_JSON
+```
+
+The host registers the launch request as an input and supplies `operation: "stream"` in the existing `bubo-performance-request/v1` envelope. Its `stream` object contains `optIn: true`, the exact registered `open` request identity and a fresh `endpoint` from `BufferedPerformancePipe.CreateEndpoint()`. The host starts Bubo and connects the audio port while the command is running. The first pipe command must select that exact open request. The CLI returns its ordinary machine-readable execution result after the session terminates. The private attempt receipt records the actual queued, handed-over, and presented sample counts and how the pipe closed. It contains no samples, transcript, or face arrays.
+
+Capability discovery reports this as `bufferedPlayback` with a local pipe and prepared mono PCM. The optional operation has no native inference or playback device qualification.
+
 ## Verify locally
 
 ```bash
 dotnet run --project src/runtime/model-to-performance/Tests/Performance.Tests.csproj
+dotnet build src/Bubo.Cli/Bubo.Cli.csproj -c Debug
+dotnet run --project src/runtime/model-to-performance/Tests/Performance.Tests.csproj -- \
+  --stream-cli src/Bubo.Cli/bin/Debug/net10.0/bubo.dll
 ```
 
 The synthetic fixture drives exact decoded WAV samples and prepared face poses through the managed port and an actual local named pipe. It exercises an unapproved request, mismatched intervals, startup buffering, exact sequences and acknowledgments, byte bounds, backpressure, a stale actor generation, expiry, and current cancellation. The fixture uses a simulated device sample cursor. It provides no timing or capacity measurement for a physical audio device.

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
@@ -8,7 +9,7 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
 internal static class BufferedPerformanceTests
 {
-    public static void Run(Action<bool, string> check, Action<Action, string> reject)
+    public static void Run(Action<bool, string> check, Action<Action, string> reject, string? streamCli)
     {
         var root = Path.Combine(Environment.CurrentDirectory, ".bubo", "buffered-performance", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(root, "inputs"));
@@ -41,7 +42,8 @@ internal static class BufferedPerformanceTests
         var request = new BufferedPerformanceOpen("bubo-buffered-live-open/v1", true, ticket, wav, face,
             approval, new Tick(2), new Tick(14), limits);
 
-        (Workspace Workspace, FileIdentity Request) Prepare(BufferedPerformanceOpen selection, bool includeAdmission = true)
+        (Workspace Workspace, FileIdentity Request, FileIdentity? Launch) Prepare(BufferedPerformanceOpen selection,
+            bool includeAdmission = true, string? endpoint = null)
         {
             var requestRef = Save("inputs/open.json", selection);
             var refs = new List<object>
@@ -52,6 +54,13 @@ internal static class BufferedPerformanceTests
                 new { requestRef.Path, requestRef.Sha256, kind = "input" }
             };
             if (includeAdmission) refs.Add(new { selection.Admission.Path, selection.Admission.Sha256, kind = "rights" });
+            FileIdentity? launch = null;
+            if (endpoint is not null)
+            {
+                launch = Save("inputs/launch.json", new PerformanceRequest("bubo-performance-request/v1", "buffered-fixture",
+                    "stream", Stream: new BufferedStreamRequest(true, requestRef, endpoint)));
+                refs.Add(new { launch.Path, launch.Sha256, kind = "input" });
+            }
             const string contextPath = "host.json";
             _ = Save(contextPath, new
             {
@@ -66,7 +75,7 @@ internal static class BufferedPerformanceTests
                 permissions = new { promotion = false, provisioning = false }
             });
             var workspace = new Workspace(root, HostExecutionContext.Load(root, contextPath));
-            return (workspace, requestRef);
+            return (workspace, requestRef, launch);
         }
 
         BufferedPerformanceTransport Open(BufferedPerformanceOpen selection, bool includeAdmission = true)
@@ -129,6 +138,72 @@ internal static class BufferedPerformanceTests
         var pipeApproval = Save("inputs/pipe-admission.json", Admit(wav, face));
         var pipeInputs = Prepare(request with { Ticket = pipeTicket, Admission = pipeApproval });
         PipeChecks(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, samples, clock, check).GetAwaiter().GetResult();
+        if (streamCli is not null)
+        {
+            var endpoint = BufferedPerformancePipe.CreateEndpoint();
+            var cliTicket = pipeTicket with { Generation = 4 };
+            var cliApproval = Save("inputs/cli-admission.json", Admit(wav, face) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1) });
+            var cli = Prepare(request with { Ticket = cliTicket, Admission = cliApproval }, endpoint: endpoint);
+            CliCheck(streamCli, cli.Workspace, cli.Request, cli.Launch!, cliTicket, endpoint, check).GetAwaiter().GetResult();
+        }
+    }
+
+    static async Task CliCheck(string cli, Workspace workspace, FileIdentity open, FileIdentity launch,
+        BufferedPerformanceTicket ticket, string endpoint, Action<bool, string> check)
+    {
+        const string schema = "bubo-buffered-live-command/v1";
+        var info = new ProcessStartInfo(Path.GetExtension(cli).Equals(".dll", StringComparison.OrdinalIgnoreCase) ? "dotnet" : cli)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        if (info.FileName == "dotnet") info.ArgumentList.Add(cli);
+        foreach (var argument in new[] { "model-to-performance", "stream", "--api-version", "2", "--root",
+            workspace.Root, "--host-context", workspace.HostContext!.ContextPath, "--request", launch.Path })
+            info.ArgumentList.Add(argument);
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("The protected stream CLI could not start.");
+        using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var token = stopped.Token;
+        var stdout = process.StandardOutput.ReadToEndAsync(token);
+        var stderr = process.StandardError.ReadToEndAsync(token);
+        try
+        {
+            await using var pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            await pipe.ConnectAsync(token);
+            using var reader = new StreamReader(pipe, leaveOpen: true);
+            var json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+            async Task<JsonElement> Send<T>(T value)
+            {
+                await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value, json) + "\n"), token);
+                var line = await reader.ReadLineAsync(token) ?? throw new InvalidOperationException("The CLI fixture pipe closed.");
+                using var doc = JsonDocument.Parse(line);
+                return doc.RootElement.Clone();
+            }
+            var ready = await Send(new { schemaVersion = schema, operation = "open", request = open });
+            check(ready.GetProperty("status").GetString() == "accepted", "published CLI opens its exact selected local prepared line");
+            var pushed = await Send(new { schemaVersion = schema, operation = "push-audio", ticket, sequence = 0, position = "0", frames = 4 });
+            var stoppedLine = await Send(new { schemaVersion = schema, operation = "cancel", ticket });
+            check(pushed.GetProperty("status").GetString() == "accepted" && stoppedLine.GetProperty("status").GetString() == "accepted",
+                "published CLI receives exact local pipe commands and cancels the selected generation");
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0) throw new InvalidOperationException("The protected stream CLI failed: " + await stderr);
+            using var output = JsonDocument.Parse(await stdout);
+            var value = output.RootElement;
+            var data = value.GetProperty("data");
+            var evidence = data.GetProperty("evidence");
+            using var persisted = JsonDocument.Parse(File.ReadAllBytes(workspace.Resolve(evidence.GetProperty("path").GetString()!)));
+            check(value.GetProperty("schemaVersion").GetString() == "bubo-execution-result/v1" && data.GetProperty("terminal").GetString() == "canceled"
+                && persisted.RootElement.GetProperty("outcome").GetProperty("progress").GetProperty("queued").GetString() == "4",
+                "stream CLI preserves a machine result and exact private closure evidence");
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+        }
     }
 
     static async Task PipeChecks(Workspace workspace, FileIdentity request, BufferedPerformanceTicket ticket,

@@ -209,6 +209,16 @@
         "playableEnd": { "$ref": "#/$defs/position" }
       }
     },
+    "stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["optIn", "open", "endpoint"],
+      "properties": {
+        "optIn": { "const": true },
+        "open": { "$ref": "#/$defs/identity" },
+        "endpoint": { "type": "string", "pattern": "^bubo-buffered-performance-[0-9a-fA-F]{32}$" }
+      }
+    },
     "request": {
       "type": "object",
       "additionalProperties": false,
@@ -216,7 +226,7 @@
       "properties": {
         "schemaVersion": { "const": "bubo-performance-request/v1" },
         "requestId": { "$ref": "#/$defs/id" },
-        "operation": { "enum": ["doctor", "setup", "init", "inspect", "status", "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech"] },
+        "operation": { "enum": ["doctor", "setup", "init", "inspect", "status", "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech", "stream"] },
         "recipe": { "$ref": "#/$defs/identity" },
         "output": { "$ref": "#/$defs/path" },
         "manifest": { "$ref": "#/$defs/identity" },
@@ -228,7 +238,8 @@
         "rigReview": { "$ref": "#/$defs/identity" },
         "bakeReceipt": { "$ref": "#/$defs/identity" },
         "audio": { "$ref": "#/$defs/audio" },
-        "speech": { "$ref": "#/$defs/speech" }
+        "speech": { "$ref": "#/$defs/speech" },
+        "stream": { "$ref": "#/$defs/stream" }
       },
       "allOf": [
         {
@@ -237,7 +248,7 @@
           "else": { "not": { "anyOf": [{ "required": ["recipe"] }, { "required": ["output"] }, { "required": ["parentManifest"] }] } }
         },
         {
-          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "init", "speech"] } } },
+          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "init", "speech", "stream"] } } },
           "then": { "not": { "required": ["manifest"] } },
           "else": { "required": ["manifest"] }
         },
@@ -263,6 +274,11 @@
         {
           "if": { "properties": { "operation": { "enum": ["bake", "export", "verify-package", "validate", "status"] } } },
           "else": { "not": { "required": ["bakeReceipt"] } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "stream" } } },
+          "then": { "required": ["stream"] },
+          "else": { "not": { "required": ["stream"] } }
         }
       ]
     },

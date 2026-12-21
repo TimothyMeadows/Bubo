@@ -27,7 +27,7 @@ try
 {
     if (args is ["model-to-performance", "--help"] or ["model-to-performance", "help"])
     {
-        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, init, inspect, status, prepare-rig, speech, poses, capture, compose, bake, export, validate, verify-package. Setup is metadata-only. Composing uses explicit authored or authorized canonical tracks.");
+        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, init, inspect, status, prepare-rig, speech, poses, capture, compose, bake, export, validate, verify-package, stream. Setup is metadata-only. Stream uses an explicitly admitted prepared take over a local named pipe.");
         return 0;
     }
     if (args.Length == 0 || args is ["--help"] or ["help"])
