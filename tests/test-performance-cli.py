@@ -118,6 +118,8 @@ def main():
         invoke("poses", expected="operation-inapplicable fields")
         invoke("poses", gnm=gnm, speech=no_local, expected="operation-inapplicable fields")
         invoke("setup", gnm=gnm, expected="operation-inapplicable fields")
+        invoke("setup", gnm=None, expected="no explicitly null fields")
+        invoke("setup", stream=None, expected="no explicitly null fields")
         invoke("capture", gnm=gnm, extra=("--execute",), expected="Unknown or inapplicable option")
         invoke("init", recipe=recipe, output=version.replace("/fixture/", "/another/"), expected="actual task")
         assert not (project / version).exists()

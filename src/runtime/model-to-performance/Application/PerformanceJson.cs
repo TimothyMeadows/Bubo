@@ -32,7 +32,8 @@ internal static class PerformanceJson
         return result;
     }
 
-    internal static Packet<T> Load<T>(Workspace workspace, string path, int maximum = MaximumBytes)
+    internal static Packet<T> Load<T>(Workspace workspace, string path, int maximum = MaximumBytes,
+        Action<JsonElement>? validateShape = null)
     {
         ValidatePath(path);
         using var stream = File.OpenRead(workspace.Resolve(path));
@@ -40,13 +41,14 @@ internal static class PerformanceJson
         var bytes = new byte[checked((int)stream.Length)];
         stream.ReadExactly(bytes);
         if (stream.ReadByte() != -1) throw new InvalidOperationException("Performance input changed while being read.");
-        return new Packet<T>(new FileIdentity(path, Hash(bytes)), Decode<T>(bytes));
+        return new Packet<T>(new FileIdentity(path, Hash(bytes)), Decode<T>(bytes, validateShape));
     }
 
-    internal static T Decode<T>(byte[] bytes)
+    internal static T Decode<T>(byte[] bytes, Action<JsonElement>? validateShape = null)
     {
         using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
         RejectDuplicates(document.RootElement);
+        validateShape?.Invoke(document.RootElement);
         return document.RootElement.Deserialize<T>(Options)
             ?? throw new InvalidOperationException("Performance JSON is empty.");
     }

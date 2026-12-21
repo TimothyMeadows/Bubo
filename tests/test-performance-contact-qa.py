@@ -107,13 +107,13 @@ def native(blender, evidence_parent):
     rig = json.loads((root / "inspect/inspection.json").read_bytes())["rigFingerprint"]
     results = {}
 
-    def curves(seal, intrude):
+    def curves(seal, intrude, fingerprint=rig):
         channels = []
         for id_, name, peak in [("lip.seal", "Seal", seal), ("lip.intrude", "Intrude", intrude)]:
             channels.append({"id": id_, "target": {"kind": "shapeKeyWeight", "object": "LowerLip", "name": name}, "neutral": 0,
                              "keys": [{"tick": str(at), "value": value} for at, value in
                                       [(0, 0), (23700, 0), (23800, peak), (24200, peak), (24300, 0), (48000, 0)]]})
-        return {"schemaVersion": "bubo-performance-curves/v1", "rigFingerprint": rig, "clock": CLOCK, "channels": channels}
+        return {"schemaVersion": "bubo-performance-curves/v1", "rigFingerprint": fingerprint, "clock": CLOCK, "channels": channels}
 
     for name, seal, intrude in [("closure", 1, 0), ("lost-contact", .2, 0), ("penetration", 1, 1)]:
         curve = ref(new_json(name + "-curves.json", curves(seal, intrude)))
@@ -141,9 +141,24 @@ def native(blender, evidence_parent):
     assert not lost["passed"] and lost["worst"]["probe"] == "seal" and lost["worst"]["value"] > .015, lost
     penetration = next(row for row in inside["observations"] if row["probe"] == "teeth" and not row["passed"])
     assert not inside["passed"] and penetration["value"] < -.005, inside
+    flattened = root / "flattened-tooth.blend"
+    run(RESOURCES / "fixtures/rigs/create_contact_actor.py", "create-flat", "--output", flattened, "--flat-tooth")
+    flat_source = ref(flattened)
+    run(script, "flat-inspect", "--job", job("inspect", "flat-inspect", flat_source))
+    flat_rig = json.loads((root / "flat-inspect/inspection.json").read_bytes())["rigFingerprint"]
+    flat_curve = ref(new_json("flat-curves.json", curves(1, 0, flat_rig)))
+    run(script, "flat-bake", "--job", job("bake", "flat-bake", flat_source, curves=flat_curve))
+    flat_glb = root / "flat-bake/performance.glb"
+    flat_document, _ = read_glb(flat_glb)
+    flat_nodes = {node["name"]: index for index, node in enumerate(flat_document["nodes"])}
+    flat_probes = ref(new_json("flat-probes.json", probe_spec(ref(flat_glb), flat_nodes)))
+    run(script, "flat-contact", "--job", job("contact-qa", "flat-contact", ref(flat_glb), curves=flat_curve,
+                                           authored=ref(flat_glb.with_name("bindings.json")), probes=flat_probes), success=False)
+    assert "Tooth surface must enclose a nonzero volume" in (root / "flat-contact.log").read_text(encoding="utf-8")
+    assert not (root / "flat-contact/contact-qa.json").exists()
     new_json("summary.json", {"fixture": "original synthetic contact actor", "blenderSha256": digest(blender),
-                              "source": original, "cases": results})
-    print(f"PASS: Blender geometric contact, lost contact and signed tooth penetration. Evidence {root / 'summary.json'}")
+                              "source": original, "cases": results, "rejectedFlatSurface": True})
+    print(f"PASS: Blender geometric contact, lost contact, signed tooth penetration, and rejected flat surfaces. Evidence {root / 'summary.json'}")
 
 
 if __name__ == "__main__":

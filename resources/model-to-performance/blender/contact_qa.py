@@ -12,7 +12,7 @@ MAX_WINDOWS = 48
 MAX_TICKS = 240
 MAX_OBSERVATIONS = 1024
 MAX_VERTEX_EVALUATIONS = 4_000_000
-MAX_SURFACE_TRIANGLES = 8192
+MAX_SURFACE_TRIANGLES = 1024
 MAX_WINDING_TRIANGLES = 2_000_000
 ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 TICK = re.compile(r"0|[1-9][0-9]{0,18}")
@@ -157,17 +157,26 @@ def point_for(point, meshes):
 def tooth_surface(vertices, triangles):
     from mathutils.bvhtree import BVHTree
 
-    require(len(triangles) <= MAX_SURFACE_TRIANGLES, "Tooth surface triangle budget exceeded")
-    edges, neighbors = Counter(), defaultdict(set)
+    require(4 <= len(triangles) <= MAX_SURFACE_TRIANGLES, "Tooth surface triangle budget exceeded or surface is incomplete")
+    edges, neighbors, links, opposite = Counter(), defaultdict(set), defaultdict(dict), {}
     for i, j, k in triangles:
         a, b, c = vertices[i], vertices[j], vertices[k]
         require((b - a).cross(c - a).length_squared > 1e-24, "Tooth surface contains degenerate geometry")
-        for start, end in ((i, j), (j, k), (k, i)):
+        for start, end, third in ((i, j, k), (j, k, i), (k, i, j)):
             edges[start, end] += 1
             neighbors[start].add(end)
             neighbors[end].add(start)
+            opposite[start, end] = third
+            links[start][end] = third
     require(all(count == 1 and edges[end, start] == 1 for (start, end), count in edges.items()),
             "Signed tooth clearance requires a closed consistently wound surface")
+    for link in links.values():
+        first = current = next(iter(link))
+        for steps in range(1, len(link) + 1):
+            current = link[current]
+            if current == first:
+                break
+        require(steps == len(link) and current == first, "Tooth surface has a non-manifold vertex")
     pending, visited = [next(iter(neighbors))], set()
     while pending:
         index = pending.pop()
@@ -175,7 +184,43 @@ def tooth_surface(vertices, triangles):
             visited.add(index)
             pending.extend(neighbors[index] - visited)
     require(len(visited) == len(neighbors), "Select one connected tooth surface per clearance probe")
-    return BVHTree.FromPolygons(vertices, triangles, all_triangles=True), vertices, triangles
+    positions = [vertices[index] for index in visited]
+    require(len({tuple(vertex) for vertex in positions}) == len(positions),
+            "Tooth surface contains coincident vertices")
+    origin = positions[0]
+    extent = max(max(vertex[axis] for vertex in positions) - min(vertex[axis] for vertex in positions) for axis in range(3))
+    volume6 = math.fsum((vertices[i] - origin).dot((vertices[j] - origin).cross(vertices[k] - origin))
+                        for i, j, k in triangles)
+    require(abs(volume6) > max(1e-24, extent ** 3 * 1e-9), "Tooth surface must enclose a nonzero volume")
+
+    for (start, end), third in opposite.items():
+        if start >= end:
+            continue
+        origin = vertices[start]
+        edge = vertices[end] - origin
+        first = edge.cross(vertices[third] - origin)
+        second = edge.cross(vertices[opposite[end, start]] - origin)
+        require(first.dot(second) <= 0 or first.cross(second).length > first.length * second.length * 1e-6,
+                "Tooth surface contains overlapping adjacent faces")
+
+    tree = BVHTree.FromPolygons(vertices, triangles, all_triangles=True)
+    for left, right in tree.overlap(tree):
+        if left >= right:
+            continue
+        shared = set(triangles[left]).intersection(triangles[right])
+        require(shared and len(shared) < 3, "Tooth surface contains intersecting faces")
+        if len(shared) == 1:
+            center = next(iter(shared))
+
+            def trimmed(face):
+                origin = vertices[center]
+                first, second = [vertices[index] for index in face if index != center]
+                points = [origin.lerp(first, 1e-5), first, second, origin.lerp(second, 1e-5)]
+                return BVHTree.FromPolygons(points, [(0, 1, 2, 3)])
+
+            require(not trimmed(triangles[left]).overlap(trimmed(triangles[right])),
+                    "Tooth surface contains intersecting faces near a shared vertex")
+    return tree, vertices, triangles
 
 
 def signed_clearance(point, surface):

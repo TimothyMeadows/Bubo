@@ -68,7 +68,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
                 throw new InvalidOperationException("Performance requires a current resolved engine " + field + ".");
         cancellation.ThrowIfCancellationRequested();
         var registered = context.HashReference(requestPath, "input");
-        var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestPath, 65_536);
+        var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestPath, 65_536, PerformanceRequests.ValidateShape);
         if (request.Identity.Sha256 != registered)
             throw new InvalidOperationException("Performance dispatch request changed after protected admission.");
         PerformanceRequests.Validate(request.Value, operation);

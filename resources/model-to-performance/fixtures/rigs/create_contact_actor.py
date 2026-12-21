@@ -16,7 +16,7 @@ def mesh(name, vertices, faces):
     return actor
 
 
-def create(destination):
+def create(destination, flat_tooth):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.scene.render.fps = 30
     bpy.context.scene.render.fps_base = 1.001
@@ -28,9 +28,13 @@ def create(destination):
         shape = lower.shape_key_add(name=name)
         for point in shape.data:
             point.co.z += offset
-    tooth = mesh("UpperTooth", [(-.025, -.025, .030), (.025, -.025, .030), (.025, .025, .030), (-.025, .025, .030),
+    if flat_tooth:
+        tooth = mesh("UpperTooth", [(-.025, -.025, .030), (.025, -.025, .030), (.025, .025, .030), (-.025, .025, .030)],
+                     [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+    else:
+        tooth = mesh("UpperTooth", [(-.025, -.025, .030), (.025, -.025, .030), (.025, .025, .030), (-.025, .025, .030),
                                 (-.025, -.025, .050), (.025, -.025, .050), (.025, .025, .050), (-.025, .025, .050)],
-                 [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)])
+                     [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)])
     for face in tooth.data.polygons:
         face.use_smooth = True
     if destination.exists():
@@ -42,4 +46,6 @@ def create(destination):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True, type=Path)
-    create(parser.parse_args(sys.argv[sys.argv.index("--") + 1:]).output)
+    parser.add_argument("--flat-tooth", action="store_true")
+    arguments = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
+    create(arguments.output, arguments.flat_tooth)

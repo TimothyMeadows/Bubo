@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Bubo.Performance.Domain;
 
@@ -29,6 +30,15 @@ internal static partial class PerformanceRequests
 
     [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}\\z", RegexOptions.CultureInvariant)]
     internal static partial Regex Id();
+
+    internal static void ValidateShape(JsonElement request)
+    {
+        // Omission is the only representation of an inapplicable request field.
+        // Canonical track keys separately allow explicit null for missing samples.
+        if (request.ValueKind != JsonValueKind.Object
+            || request.EnumerateObject().Any(property => property.Value.ValueKind == JsonValueKind.Null))
+            throw new InvalidOperationException("Performance requests require an object with no explicitly null fields.");
+    }
 
     internal static void Validate(PerformanceRequest request, string operation)
     {
