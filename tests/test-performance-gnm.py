@@ -4,6 +4,7 @@
 from fractions import Fraction
 from hashlib import sha256
 import json
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -177,6 +178,32 @@ class GnmTrackFixtures(unittest.TestCase):
 
 
 class GnmWorkerFixtures(unittest.TestCase):
+    def test_isolated_bootstrap_does_not_process_site_hooks_and_denies_network(self):
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            package_dir = folder / "packages"
+            package_dir.mkdir()
+            (package_dir / "should_not_run.pth").write_text("import pathlib; pathlib.Path('site-ran').touch()", encoding="utf-8")
+            fake_worker = folder / "synthetic.py"
+            fake_worker.write_text(
+                "import socket, sys\nfrom pathlib import Path\n"
+                "assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode\n"
+                "try:\n    socket.socket()\nexcept PermissionError:\n    Path(sys.argv[2]).write_text('network denied')\n"
+                "else:\n    raise RuntimeError('network guard did not run')\n",
+                encoding="utf-8")
+            bootstrap = Path(worker.__file__).with_name("bootstrap.py")
+            version = ".".join(str(value) for value in sys.version_info[:3])
+            track = folder / "track.json"
+            label = [str(bootstrap), version, sys.base_prefix, str(package_dir), str(fake_worker), "fixture-request", str(track), "fixture-evidence"]
+            command = [sys.executable, "-I", "-B", "-S", *label]
+            outcome = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=15)
+            self.assertEqual(outcome.returncode, 0, outcome.stderr)
+            self.assertEqual(track.read_text(encoding="utf-8"), "network denied")
+            self.assertFalse((folder / "site-ran").exists())
+            command[5] = "3.12.not-current"
+            wrong_version = subprocess.run(command, cwd=folder, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(wrong_version.returncode, 0)
+
     def test_pose_worker_has_a_private_exact_output_and_explicit_seed(self):
         with fixture_directory() as temporary:
             folder = Path(temporary)

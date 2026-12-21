@@ -37,9 +37,9 @@ def main():
     capability = run("capabilities", "--api-version", "2")
     assert "model-to-performance" in capability["workflows"]
     assert capability["apiVersions"] == [2] and "media" in capability["workflows"]
-    assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression"}
-    assert not any(backend["qualified"] or backend["installed"] for backend in capability["performance"]["backends"])
-    assert {"compose", "speech"} <= set(capability["performance"]["operations"])
+    assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression", "gnm-head", "gnm-prediction"}
+    assert not any(backend[key] for backend in capability["performance"]["backends"] for key in ("qualified", "installed", "verified", "smokeTested"))
+    assert {"compose", "speech", "poses", "capture"} <= set(capability["performance"]["operations"])
     assert run("capabilities", "--api-version", "1", expected="Explicit --api-version 2")["apiVersion"] == 2
 
     parent = ROOT / ".bubo/performance-cli"
@@ -112,6 +112,13 @@ def main():
                     "map": track, "clock": clock, "playableStart": "0", "playableEnd": "24000"}
         invoke("speech", speech=no_local, expected="explicit full-art LOCAL media policy")
         invoke("setup", speech=no_local, expected="operation-inapplicable fields")
+        gnm = {"backend": "gnm-head", "source": track, "installation": track, "authorization": track, "terms": track}
+        invoke("poses", gnm=gnm, expected="full-art LOCAL media policy")
+        invoke("capture", gnm=gnm, expected="full-art LOCAL media policy")
+        invoke("poses", expected="operation-inapplicable fields")
+        invoke("poses", gnm=gnm, speech=no_local, expected="operation-inapplicable fields")
+        invoke("setup", gnm=gnm, expected="operation-inapplicable fields")
+        invoke("capture", gnm=gnm, extra=("--execute",), expected="Unknown or inapplicable option")
         invoke("init", recipe=recipe, output=version.replace("/fixture/", "/another/"), expected="actual task")
         assert not (project / version).exists()
         init = invoke("init", recipe=recipe, output=version)

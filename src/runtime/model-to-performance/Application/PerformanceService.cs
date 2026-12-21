@@ -7,7 +7,7 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
-    IPerformanceAuthoring authoring, IPerformanceSpeech speech)
+    IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm)
 {
     const string ManifestName = "manifest.json";
     const string CompositionDirectory = "composition";
@@ -24,7 +24,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["request"] = "bubo-performance-request/v1", ["recipe"] = "bubo-performance-recipe/v1",
             ["manifest"] = ManifestSchema, ["rig"] = "bubo-face-rig/v1", ["track"] = "bubo-face-track/v1",
-            ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema
+            ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["backends"] = new JsonArray(new JsonObject
@@ -32,7 +32,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["id"] = "audio2face-3d-regression", ["operation"] = "speech", ["installed"] = false,
             ["verified"] = false, ["smokeTested"] = false, ["qualified"] = false,
             ["requires"] = "Explicit local installation and terms, selected auditable WAV, CUDA 12.8–12.9 and TensorRT 10.13–10.x."
-        }),
+        }, GnmCapability("gnm-head", "poses"), GnmCapability("gnm-prediction", "capture")),
         ["importedTrackModes"] = new JsonArray(Mixer.Modes.Select(static mode => (JsonNode?)JsonValue.Create(mode)).ToArray()),
         ["requiredFeatures"] = new JsonArray("full-art-host-context", "immutable-performance-inputs", "signed-decimal-ticks"),
         ["platformLimits"] = new JsonObject
@@ -42,6 +42,13 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["blenderMaxDurationSeconds"] = NativeDurationSeconds, ["blenderMaxCurveKeys"] = NativeCurveKeyLimit,
             ["portableMaxBindings"] = PortableBindingLimit
         }
+    };
+
+    static JsonObject GnmCapability(string backend, string operation) => new()
+    {
+        ["id"] = backend, ["operation"] = operation, ["installed"] = false, ["verified"] = false, ["smokeTested"] = false,
+        ["qualified"] = false, ["sourceRevision"] = GnmSourceRevision, ["target"] = "win-x64", ["sharedMediaState"] = GnmSharedState,
+        ["requires"] = "Exact local Python 3.12 and model closure, current source authority and terms, shared state and owned native memory limits."
     };
 
     public async Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation)
@@ -63,6 +70,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             "doctor" or "setup" => Diagnostics(operation),
             "speech" => await GenerateSpeech(request.Value, cancellation),
+            "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
             "init" => Initialize(request.Value, cancellation),
             "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" =>
                 await ExecuteStage(request.Value, cancellation),

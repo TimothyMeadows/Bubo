@@ -1,4 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>Bubo.Performance.Tests</AssemblyName></PropertyGroup>
-  <ItemGroup><ProjectReference Include="../Application/Performance.Application.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../Infrastructure/Performance.Infrastructure.csproj" /></ItemGroup>
 </Project>

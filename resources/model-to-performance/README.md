@@ -21,6 +21,7 @@ The host registers the request and each source identity in an art context with t
 | `prepare-rig` | Inspect the exact registered editable source with Blender. The report supplies the `rig/<inspection SHA-256>` review subject. |
 | `compose` | Resolve ownership and compose the protected normalized tracks to exact target curves. |
 | `speech` | Optionally produce a normalized speech track before initializing the recipe. This requires an independently verified local Audio2Face installation and exact take authorization. |
+| `poses`, `capture` | Optionally produce a normalized GNM authored or capture track before initialization. These routes require a registered Windows x64 Python/model closure, current terms, explicit source authority and the shared native owner. |
 | `bake` | Bind the exact prepared rig and independent model decision, save Blender and GLB, and verify with another Blender process. |
 | `export`, `verify-package` | Reread the completed package, inventory, exact source and bake receipts and bindings without changing the candidate or launching Blender. |
 | `validate` | Validate the exact current recipe, composition, or baked package at its available stage. |

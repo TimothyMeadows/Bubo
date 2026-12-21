@@ -7,7 +7,8 @@ public sealed record PerformanceRequest(string SchemaVersion, string RequestId, 
     FileIdentity? Recipe = null, string? Output = null, FileIdentity? Manifest = null,
     FileIdentity? ParentManifest = null, FileIdentity? Source = null, string? Blender = null,
     string? BodyClip = null, FileIdentity? Authorization = null, FileIdentity? RigReview = null,
-    AudioInterval? Audio = null, SpeechRequest? Speech = null, FileIdentity? BakeReceipt = null);
+    AudioInterval? Audio = null, SpeechRequest? Speech = null, FileIdentity? BakeReceipt = null,
+    GnmRequest? Gnm = null);
 
 public sealed record AudioInterval(string AssetId, Tick PlayableStart, Tick PlayableEnd);
 
@@ -22,7 +23,7 @@ public sealed record PerformanceExecution<T>(string RequestId, string RequestSha
 internal static partial class PerformanceRequests
 {
     internal static readonly string[] Operations = ["doctor", "setup", "init", "inspect", "status",
-        "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech"];
+        "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech", "poses", "capture"];
 
     [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}\\z", RegexOptions.CultureInvariant)]
     internal static partial Regex Id();
@@ -33,7 +34,8 @@ internal static partial class PerformanceRequests
             || request.RequestId is null || !Id().IsMatch(request.RequestId) || !Operations.Contains(operation))
             throw new InvalidOperationException("Performance request schema, operation or request identity differs.");
         var init = operation == "init";
-        var stage = !init && operation is not ("doctor" or "setup" or "speech");
+        var gnm = operation is "poses" or "capture";
+        var stage = !init && !gnm && operation is not ("doctor" or "setup" or "speech");
         var native = operation is "prepare-rig" or "bake";
         var bake = operation == "bake";
         if (stage != (request.Manifest is not null) || init != (request.Recipe is not null)
@@ -43,7 +45,7 @@ internal static partial class PerformanceRequests
             || !bake && (request.BodyClip is not null || request.Audio is not null)
             || request.BakeReceipt is not null && operation is not ("bake" or "export" or "verify-package" or "validate" or "status")
             || request.BakeReceipt is null && operation is ("export" or "verify-package")
-            || (operation == "speech") != (request.Speech is not null))
+            || (operation == "speech") != (request.Speech is not null) || gnm != (request.Gnm is not null))
             throw new InvalidOperationException("Performance request has missing or operation-inapplicable fields.");
         if (request.Blender is { } blender && !Path.IsPathFullyQualified(blender))
             throw new InvalidOperationException("Performance Blender selection must be an exact absolute executable.");

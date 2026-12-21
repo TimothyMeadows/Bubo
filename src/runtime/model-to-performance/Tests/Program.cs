@@ -175,7 +175,8 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400
 
 PerformanceLiveTests.Run(Check, Reject);
 RigPublicationTests.Run(Check, Reject);
-Console.WriteLine($"PASS: {assertions} model-to-performance CPU domain assertions.");
+await GnmDispatchFixtures.Run(Check);
+Console.WriteLine($"PASS: {assertions} model-to-performance CPU assertions.");
 
 static MemoryStream CreateWave((float Left, float Right)[] samples)
 {
