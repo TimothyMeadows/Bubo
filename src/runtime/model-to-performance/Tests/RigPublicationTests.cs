@@ -22,7 +22,7 @@ internal static class RigPublicationTests
         }
         FileIdentity Save<T>(string path, T value, string kind = "input")
         {
-            fixture.Save(path, value);
+            File.WriteAllBytes(fixture.ResolveWrite(path), PerformanceJson.Encode(value));
             return Register(Identity(path), kind);
         }
 

@@ -312,7 +312,7 @@ internal static class GnmDispatchFixtures
     {
         var file = Path.Combine(root, relative);
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        File.WriteAllBytes(file, JsonSerializer.SerializeToUtf8Bytes(value, Workspace.Json));
+        File.WriteAllBytes(file, PerformanceJson.Encode(value));
         return new FileIdentity(relative, Workspace.Hash(file));
     }
 

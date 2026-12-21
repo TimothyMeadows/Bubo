@@ -16,7 +16,7 @@ internal static class BufferedPerformanceTests
         var fixture = new Workspace(root);
         FileIdentity Save<T>(string file, T value)
         {
-            File.WriteAllBytes(fixture.Resolve(file), JsonSerializer.SerializeToUtf8Bytes(value, Workspace.Json));
+            File.WriteAllBytes(fixture.Resolve(file), PerformanceJson.Encode(value));
             return new FileIdentity(file, fixture.HashProjectFile(file));
         }
 
