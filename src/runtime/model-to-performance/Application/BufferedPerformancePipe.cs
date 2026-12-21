@@ -48,46 +48,68 @@ public static class BufferedPerformancePipe
             : new NamedPipeServerStream(endpoint, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 4096, 4096);
         await pipe.WaitForConnectionAsync(overall.Token);
+        return await ServeConnected(workspace, pipe, time, overall.Token, expectedOpen, retainProgress);
+    }
+
+    internal static async Task<BufferedPipeOutcome> ServeConnected(Workspace workspace, Stream pipe, TimeProvider? time,
+        CancellationToken overall, FileIdentity? expectedOpen, Action<BufferedPerformanceProgress>? retainProgress)
+    {
         var input = new CommandReader();
-        var packet = await input.Read(pipe, overall.Token);
+        var packet = await input.Read(pipe, overall);
         if (packet is null) return new BufferedPipeOutcome("disconnected", null, null);
-        var open = PerformanceJson.Decode<Command>(packet);
+        var open = DecodeCommand(packet);
         if (open.SchemaVersion != RequestSchema || open.Operation != "open" || open.Request is null
             || open.Ticket is not null || open.Sequence is not null || open.Position is not null || open.Frames is not null
             || expectedOpen is not null && open.Request != expectedOpen)
             throw new InvalidOperationException("The first local command must be an exact buffered open request.");
-        using var transport = BufferedPerformanceTransport.Open(workspace, open.Request, time, overall.Token);
-        try { return await RunSession(pipe, input, transport, overall.Token); }
-        finally { retainProgress?.Invoke(transport.Progress()); }
+        using var transport = BufferedPerformanceTransport.Open(workspace, open.Request, time, overall);
+        return await RunSession(pipe, input, transport, overall, retainProgress);
     }
 
     static async Task<BufferedPipeOutcome> RunSession(Stream pipe, CommandReader input, BufferedPerformanceTransport transport,
-        CancellationToken overall)
+        CancellationToken overall, Action<BufferedPerformanceProgress>? retainProgress)
     {
-        if (transport.Info.Ticket.Generation > MaximumPortableGeneration)
-            throw new InvalidOperationException("The buffered pipe actor generation exceeds its portable integer range.");
-        using var session = CancellationTokenSource.CreateLinkedTokenSource(overall);
-        session.CancelAfter(transport.Info.Lifetime);
-        var token = session.Token;
-        var maximumBlock = Math.Min(MaximumWireFrames, transport.Info.MaximumBlock);
-        await Send(pipe, new Reply(ResponseSchema, "open", "accepted", new { transport.Info, maximumWireFrames = maximumBlock }), token);
+        long delivered = 0;
+        BufferedPerformanceProgress Progress() => transport.Progress() with { HandedToPlayback = new Tick(delivered) };
 
-        while (await input.Read(pipe, token) is { } packet)
+        try
         {
-            var command = PerformanceJson.Decode<Command>(packet);
-            Reply result;
-            try { result = Execute(transport, command, maximumBlock); }
-            catch (Exception error) when (error is InvalidOperationException or ArgumentException)
+            if (transport.Info.Ticket.Generation > MaximumPortableGeneration)
+                throw new InvalidOperationException("The buffered pipe actor generation exceeds its portable integer range.");
+            using var session = CancellationTokenSource.CreateLinkedTokenSource(overall);
+            session.CancelAfter(transport.Info.Lifetime);
+            var token = session.Token;
+            var maximumBlock = Math.Min(MaximumWireFrames, transport.Info.MaximumBlock);
+            await Send(pipe, new Reply(ResponseSchema, "open", "accepted", new { transport.Info, maximumWireFrames = maximumBlock }), token);
+
+            while (await input.Read(pipe, token) is { } packet)
             {
-                result = new Reply(ResponseSchema, command.Operation, "rejected", Error: "invalid-command-or-state");
+                var command = DecodeCommand(packet);
+                Reply result;
+                int audioFrames;
+                try { result = Execute(transport, command, maximumBlock, out audioFrames); }
+                catch (Exception error) when (error is InvalidOperationException or ArgumentException)
+                {
+                    audioFrames = 0;
+                    result = new Reply(ResponseSchema, command.Operation, "rejected", Error: "invalid-command-or-state");
+                }
+                await Send(pipe, result, token);
+                delivered += audioFrames;
+                if (result.Status == "accepted" && result.Operation is ("cancel" or "close"))
+                    return new BufferedPipeOutcome(result.Operation == "close" ? "closed" : "canceled",
+                        transport.Info.Ticket, Progress());
             }
-            await Send(pipe, result, token);
-            if (result.Status == "accepted" && result.Operation is ("cancel" or "close"))
-                return new BufferedPipeOutcome(result.Operation == "close" ? "closed" : "canceled",
-                    transport.Info.Ticket, transport.Progress());
+            return new BufferedPipeOutcome("disconnected", transport.Info.Ticket, Progress());
         }
-        return new BufferedPipeOutcome("disconnected", transport.Info.Ticket, transport.Progress());
+        finally { retainProgress?.Invoke(Progress()); }
     }
+
+    static Command DecodeCommand(byte[] packet) => PerformanceJson.Decode<Command>(packet, fields =>
+    {
+        if (fields.ValueKind != JsonValueKind.Object
+            || fields.EnumerateObject().Any(field => field.Value.ValueKind == JsonValueKind.Null))
+            throw new JsonException("Buffered pipe commands require an object with no explicitly null fields.");
+    });
 
     internal static void ValidateEndpoint(string endpoint)
     {
@@ -101,8 +123,9 @@ public static class BufferedPerformancePipe
     static int UnixSocketPathBytes(string temporaryRoot, string endpoint) =>
         Encoding.UTF8.GetByteCount(Path.Combine(temporaryRoot, "CoreFxPipe_" + endpoint));
 
-    static Reply Execute(BufferedPerformanceTransport transport, Command command, int maximumBlock)
+    static Reply Execute(BufferedPerformanceTransport transport, Command command, int maximumBlock, out int audioFrames)
     {
+        audioFrames = 0;
         if (command.SchemaVersion != RequestSchema || command.Request is not null || command.Ticket is not { } ticket
             || ticket.Session == Guid.Empty || ticket.Generation is < 1 or > MaximumPortableGeneration)
             throw new InvalidOperationException("Invalid buffered session command identity.");
@@ -126,8 +149,8 @@ public static class BufferedPerformancePipe
             case "read-audio" when command is { Sequence: null, Position: null, Frames: { } requested }
                 && requested is > 0 && requested <= maximumBlock:
                 var samples = new float[requested];
-                var count = transport.ReadForPlayback(ticket, samples);
-                result = new { ticket, frames = count, samples = samples[..count] };
+                audioFrames = transport.ReadForPlayback(ticket, samples);
+                result = new { ticket, frames = audioFrames, samples = samples[..audioFrames] };
                 break;
             case "present" when command is { Sequence: null, Position: { } position, Frames: null }:
                 var face = new float[transport.Info.Channels.Count];

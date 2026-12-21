@@ -194,6 +194,8 @@ internal static class BufferedPerformanceTests
         var pipeApproval = Save("inputs/pipe-admission.json", Admit(wav, face));
         var pipeInputs = Prepare(request with { Ticket = pipeTicket, Admission = pipeApproval });
         PipeChecks(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, samples, clock, check).GetAwaiter().GetResult();
+        ReplyWriteFailure(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, clock, check).GetAwaiter().GetResult();
+        CloseAndNullFields(pipeInputs.Workspace, pipeInputs.Request, pipeTicket, clock, check).GetAwaiter().GetResult();
 
         var terminalApproval = Save("inputs/terminal-admission.json", Admit(wav, face) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2) });
         foreach (var terminal in new[] {"malformed", "interrupted", "disconnected", "timeout", "profile"})
@@ -408,6 +410,107 @@ internal static class BufferedPerformanceTests
         try { await invalidServer.WaitAsync(cancellation); }
         catch (JsonException error) { bounded = error.Message.Contains("byte bound", StringComparison.Ordinal); }
         check(bounded, "pipe rejects a command exceeding its byte ceiling before opening any take");
+    }
+
+    static async Task ReplyWriteFailure(Workspace workspace, FileIdentity request, BufferedPerformanceTicket ticket,
+        TimeProvider time, Action<bool, string> check)
+    {
+        const string schema = "bubo-buffered-live-command/v1";
+        object[] commands = [
+            new {schemaVersion = schema, operation = "open", request},
+            new {schemaVersion = schema, operation = "push-audio", ticket, sequence = 0, position = "0", frames = 4},
+            new {schemaVersion = schema, operation = "read-audio", ticket, frames = 2},
+            new {schemaVersion = schema, operation = "present", ticket, position = "1"},
+            new {schemaVersion = schema, operation = "read-audio", ticket, frames = 2}
+        ];
+        var encoded = commands.SelectMany(command => PerformanceJson.Encode(command, indented: false).Append((byte)'\n')).ToArray();
+        using var stream = new FailingReplyStream(encoded);
+        BufferedPerformanceProgress? progress = null;
+        var failed = false;
+        try { _ = await BufferedPerformancePipe.ServeConnected(workspace, stream, time, CancellationToken.None, request,
+            value => progress = value); }
+        catch (IOException error) when (error.Message == FailingReplyStream.Failure) { failed = true; }
+        check(failed && progress == new BufferedPerformanceProgress(new Tick(4), new Tick(2), new Tick(1)),
+            "an interrupted second PCM reply retains the first delivered samples and excludes the unsent frames");
+    }
+
+    static async Task CloseAndNullFields(Workspace workspace, FileIdentity request, BufferedPerformanceTicket ticket,
+        TestTime time, Action<bool, string> check)
+    {
+        const string schema = "bubo-buffered-live-command/v1";
+        using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var cancellation = stopped.Token;
+        var json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        async Task Send(Stream pipe, object command) =>
+            await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(command, json) + "\n"), cancellation);
+
+        foreach (var operation in new[] {"open", "cancel"})
+        {
+            var endpoint = BufferedPerformancePipe.CreateEndpoint();
+            var serving = BufferedPerformancePipe.ServeOnce(workspace, endpoint, time, cancellation, request);
+            await using var pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            await pipe.ConnectAsync(cancellation);
+            if (operation == "open") await Send(pipe, new {schemaVersion = schema, operation, request, frames = (object?)null});
+            else
+            {
+                using var reader = new StreamReader(pipe, leaveOpen: true);
+                await Send(pipe, new {schemaVersion = schema, operation = "open", request});
+                if (await reader.ReadLineAsync(cancellation) is null) throw new InvalidOperationException("The strict-wire fixture could not open.");
+                await Send(pipe, new {schemaVersion = schema, operation, ticket, sequence = (object?)null});
+            }
+            var rejected = false;
+            try { _ = await serving.WaitAsync(cancellation); }
+            catch (JsonException error) { rejected = error.Message.Contains("no explicitly null fields", StringComparison.Ordinal); }
+            check(rejected, "the actual pipe rejects explicit null fields for " + operation);
+        }
+
+        var closingEndpoint = BufferedPerformancePipe.CreateEndpoint();
+        var closingServer = BufferedPerformancePipe.ServeOnce(workspace, closingEndpoint, time, cancellation, request);
+        await using (var closing = new NamedPipeClientStream(".", closingEndpoint, PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
+        {
+            await closing.ConnectAsync(cancellation);
+            using var reader = new StreamReader(closing, leaveOpen: true);
+            await Send(closing, new {schemaVersion = schema, operation = "open", request});
+            if (await reader.ReadLineAsync(cancellation) is null) throw new InvalidOperationException("The expired-close fixture could not open.");
+            time.Advance(TimeSpan.FromSeconds(9));
+            await Send(closing, new {schemaVersion = schema, operation = "close", ticket});
+            using var response = JsonDocument.Parse(await reader.ReadLineAsync(cancellation) ?? "null");
+            check(response.RootElement.GetProperty("status").GetString() == "stale",
+                "the actual pipe refuses to close a line whose matching ticket has expired");
+        }
+        check((await closingServer.WaitAsync(cancellation)).Terminal == "disconnected",
+            "a matching but expired ticket cannot produce a successful closed outcome");
+    }
+
+    sealed class FailingReplyStream(byte[] commands) : Stream
+    {
+        internal const string Failure = "Fixture disconnects during the second read-audio response.";
+        readonly MemoryStream input = new(commands, writable: false);
+        int audioReplies;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => input.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) => input.ReadAsync(buffer, token);
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+        {
+            if (!buffer.Span.SequenceEqual("\n"u8))
+            {
+                using var reply = JsonDocument.Parse(buffer);
+                if (reply.RootElement.GetProperty("operation").GetString() == "read-audio") audioReplies++;
+            }
+            return ValueTask.CompletedTask;
+        }
+        public override void Flush() { if (audioReplies == 2) throw new IOException(Failure); }
+        public override Task FlushAsync(CancellationToken token) { Flush(); return Task.CompletedTask; }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { if (disposing) input.Dispose(); base.Dispose(disposing); }
     }
 
     static byte[] WriteWave(float[] samples, ushort channels)

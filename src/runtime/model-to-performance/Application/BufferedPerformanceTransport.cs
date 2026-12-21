@@ -41,7 +41,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
     readonly BufferedFaceFrame[] frames;
     long nextSequence, written, read, presented;
     int nextFace, poseSegment;
-    bool flushed, retired;
+    bool flushed, retired, closed;
 
     BufferedPerformanceTransport(BufferedPerformanceOpen request, BufferedPerformanceAdmission admission,
         BufferedFaceTake take, float[] pcm, TimeProvider time)
@@ -242,10 +242,10 @@ public sealed class BufferedPerformanceTransport : IDisposable
         lock (gate)
         {
             if (active != ticket) return false;
-            if (!Current(active)) return true;
-            _ = session.Close(ticket.Session, ticket.Generation);
+            if (!Current(active)) return closed;
+            closed = session.Close(ticket.Session, ticket.Generation);
             Retire();
-            return true;
+            return closed;
         }
     }
 

@@ -23,7 +23,7 @@ public sealed class PerformanceLiveSession
     readonly long openedAt;
     Face? held;
     long position, written, solverRead, playbackRead, lastFace = -1, sequence;
-    bool started, flushed, retired;
+    bool started, flushed, retired, closed;
 
     public PerformanceLiveSession(Guid session, long generation, LivePerformanceLimits limits,
         ReadOnlySpan<float> neutral, TimeProvider? clock = null)
@@ -192,8 +192,10 @@ public sealed class PerformanceLiveSession
         lock (sync)
         {
             if (session != Session || generation != Generation) return false;
-            if (Active(session, generation) && (!flushed || position != written))
+            if (!Active(session, generation)) return closed;
+            if (!flushed || position != written)
                 throw new InvalidOperationException("Flush and drain the live line before closing, or cancel it.");
+            closed = true;
             Retire();
             return true;
         }
