@@ -5,6 +5,7 @@ from fractions import Fraction
 from contextlib import ExitStack
 from hashlib import sha256
 import json
+from math import prod
 import os
 import subprocess
 import sys
@@ -17,7 +18,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "resources/model-to-performance/providers/gnm"))
-from native import CaptureFrame, fitter_device, source_rois, verified_checkpoint
+sys.path.insert(0, str(ROOT / "tests/fixtures"))
+from gnm_window_fitter import POSE_SHAPES, RecordingGnm, frame_pose
+from native import (CaptureFrame, FitBoundary, MAX_WINDOW_FRAMES, OVERLAP_FRAMES, WindowFit,
+                    create_window_fitter, fit_overlapping_windows, fitter_device, overlap_seed_indices, source_rois,
+                    verified_checkpoint)
 from track import Binding, Observation, authored_pose_track, capture_track, master_ticks
 import worker
 
@@ -53,6 +58,134 @@ def fixture_directory():
 
 
 class GnmTrackFixtures(unittest.TestCase):
+    def test_long_shot_fits_bounded_exact_frames_within_existing_capture_budget(self):
+        frames = [CaptureFrame(index * 23, "long", (0, 0, 2, 2)) for index in range(6000)]
+        calibration = object()
+        calls = []
+
+        def provider(start, stop, prior, boundary):
+            self.assertEqual(stop - start, min(MAX_WINDOW_FRAMES, len(frames) - start))
+            self.assertIs(prior, calibration if calls else None)
+            if calls:
+                self.assertEqual(calls[-1][1] - start, OVERLAP_FRAMES)
+                self.assertEqual(boundary, tuple(frame.pts for frame in frames[start:start + OVERLAP_FRAMES]))
+            else:
+                self.assertIsNone(boundary)
+            calls.append((start, stop))
+            result = [fitted(frame.pts, shot="long") for frame in frames[start:stop]]
+            return WindowFit(result, [729] * len(result), calibration,
+                             tuple(row.pts for row in result[-OVERLAP_FRAMES:]), OVERLAP_FRAMES if start else 0)
+
+        rows, counts, evidence = fit_overlapping_windows(frames, NAMES, provider)
+        self.assertEqual(len(calls), 28)
+        self.assertEqual(sum(stop - start for start, stop in calls), 6000 + 27 * OVERLAP_FRAMES)
+        self.assertEqual([row.pts for row in rows], [frame.pts for frame in frames])
+        self.assertEqual(counts, [729] * 6000)
+        self.assertEqual([window["retainedCalibration"] for window in evidence["windows"]], [False] + [True] * 27)
+        self.assertTrue(all(seam["maxWeightDelta"] == 0 for seam in evidence["seams"]))
+
+    def test_seam_blends_on_vfr_pts_and_preserves_actual_eye_and_loss_masks(self):
+        times = [0, 10, 20, 30, 40, 45, 75, 90, 115, 140]
+        frames = [CaptureFrame(pts, "line", (0, 0, 2, 2)) for pts in times]
+        previous = [fitted(pts, left=0.2, eyes=False) for pts in times[:8]]
+        incoming = [fitted(pts, left=0.8, eyes=True) for pts in times[4:]]
+        previous[7] = loss(90)
+        incoming[2] = loss(75)
+        incoming[3] = loss(90)
+
+        def provider(start, stop, prior, boundary):
+            samples, count = (incoming, 410) if start else (previous, 600)
+            return WindowFit(samples, [count if row.weights is not None else 0 for row in samples])
+
+        rows, counts, evidence = fit_overlapping_windows(frames, NAMES, provider, window_frames=8, overlap=4)
+        track, _ = capture(rows, length=160, gap_ms=0)
+        self.assertAlmostEqual(channel(track, "blink-left")[45], 0.26)
+        self.assertEqual(channel(track, "blink-right")[45], 0.1)
+        self.assertEqual(channel(track, "gaze-right-left-eye")[45], 0.2)
+        self.assertIsNone(channel(track, "gaze-right-left-eye")[75])
+        self.assertIsNone(channel(track, "blink-left")[90])
+        self.assertEqual(counts[4:9], [600, 600, 600, 0, 410])
+        seam, = evidence["seams"]
+        self.assertEqual((seam["firstPts"], seam["lastPts"]), ("40", "90"))
+        self.assertEqual((seam["bothFitted"], seam["singleFitted"], seam["neitherFitted"]), (2, 1, 1))
+        self.assertEqual(seam["comparedWeights"], 6)
+        self.assertAlmostEqual(seam["maxWeightDelta"], 0.6)
+        self.assertAlmostEqual(seam["meanAbsoluteWeightDelta"], 0.2)
+
+    def test_cut_restarts_fitter_and_only_reliable_shared_pose_is_seeded(self):
+        frames = [CaptureFrame(index * 19, "first" if index < 6 else "next", None) for index in range(12)]
+        prior_values = object()
+        calls = []
+
+        def provider(shot):
+            def fit(start, stop, prior, boundary):
+                calls.append((shot[0].shot, start, prior, boundary))
+                seeded = overlap_seed_indices(boundary, [True, False, True])
+                self.assertEqual(seeded, [0] if start else [])
+                return WindowFit([loss(frame.pts, frame.shot) for frame in shot[start:stop]], [0] * (stop - start),
+                                 prior_values, FitBoundary((True, True, False), ()), len(seeded))
+            return fit
+
+        for shot in (frames[:6], frames[6:]):
+            _, _, report = fit_overlapping_windows(shot, NAMES, provider(shot), window_frames=5, overlap=2)
+            self.assertEqual([window["seededFrames"] for window in report["windows"]], [0, 1])
+            self.assertIsNone(report["seams"][0]["maxWeightDelta"])
+        self.assertEqual(calls[0], ("first", 0, None, None))
+        self.assertEqual(calls[2], ("next", 0, None, None))
+        with self.assertRaisesRegex(ValueError, "one shot"):
+            fit_overlapping_windows(frames, NAMES, provider(frames))
+
+    def test_native_window_adapter_supplies_reliable_pose_and_frozen_calibration(self):
+        first_frames = list(range(MAX_WINDOW_FRAMES))
+        final_start = MAX_WINDOW_FRAMES - OVERLAP_FRAMES
+        final_frames = list(range(final_start, MAX_WINDOW_FRAMES + 2))
+        previous_missing, next_missing = final_start + 1, final_start + 3
+        recording = RecordingGnm()
+
+        def run(fit, frames, missing, calibration=None, boundary=None):
+            return fit(frames, [(0, 0, 2, 2)] * len(frames), [frame != missing for frame in frames],
+                       calibration, boundary, 500)
+
+        with mock.patch.dict(sys.modules, recording.modules()):
+            fit = create_window_fitter(recording.head, object(), object())
+            _, _, _, calibration, boundary, seeded = run(fit, first_frames, previous_missing)
+            self.assertEqual(seeded, 0)
+            identity, camera = calibration
+            self.assertFalse(identity.optimize)
+            self.assertFalse(camera.focal_length.optimize)
+            self.assertEqual(identity.value.values, (0.25, 0.75))
+            self.assertEqual(camera.focal_length.value.values, (216.0, 217.0))
+            self.assertEqual(len(boundary.reliable), OVERLAP_FRAMES)
+            self.assertFalse(boundary.reliable[1])
+
+            expression, rotations, counts, returned_calibration, _, seeded = run(
+                fit, final_frames, next_missing, calibration, boundary)
+            self.assertEqual(seeded, OVERLAP_FRAMES - 2)
+            self.assertEqual(expression.shape, (len(final_frames), 383))
+            self.assertEqual(rotations.shape, (len(final_frames), 3, 3))
+            self.assertEqual(counts.shape, (len(final_frames),))
+            self.assertEqual(returned_calibration, calibration)
+            self.assertIs(recording.gmr_cameras[1], camera)
+            self.assertIs(recording.pnp_identities[1], identity)
+            stages, frames, initial = recording.calls[1]
+            self.assertEqual(recording.calls[0][0], ("calibration", "temporal_fitting"))
+            self.assertEqual(stages, ("temporal_fitting",))
+            self.assertEqual(frames, tuple(final_frames))
+            self.assertIs(initial.gnm.identity, identity)
+            self.assertIs(initial.camera, camera)
+
+            for index, frame in enumerate(final_frames):
+                expected_bases = (10, 30, 50) if frame < MAX_WINDOW_FRAMES and frame not in (
+                    previous_missing, next_missing) else (-500, -600, -900)
+                for (name, shape), base in zip(POSE_SHAPES.items(), expected_bases, strict=True):
+                    expected = tuple(base + frame + component / 10 for component in range(prod(shape)))
+                    self.assertEqual(frame_pose(initial, name, index), expected, (name, frame))
+
+            for drift in ("identity", "focal"):
+                with self.subTest(drift=drift), self.assertRaisesRegex(ValueError, "changed the frozen shot"):
+                    recording.drift = drift
+                    run(fit, final_frames, next_missing, calibration, boundary)
+
     def test_preset_requires_matching_checkpoint_and_explicit_fitter_device(self):
         with fixture_directory() as directory:
             temporary = Path(directory)

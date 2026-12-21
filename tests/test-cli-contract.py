@@ -42,8 +42,9 @@ def main():
     check('media' in capabilities['workflows'] and all(b['maximumBatch']==4 for b in capabilities['mediaBackends']),'media workflow advertises finite backend batches')
     performance = capabilities['performance']
     check('model-to-performance' in capabilities['workflows']
-          and {'compose', 'prepare-rig', 'bake', 'verify-package'} <= set(performance['operations'])
-          and performance['schemaVersions']['package'] == 'hephaera-performance-package/v1',
+          and {'compose', 'prepare-rig', 'calibrate', 'bake', 'verify-package'} <= set(performance['operations'])
+          and performance['schemaVersions']['package'] == 'hephaera-performance-package/v1'
+          and performance['schemaVersions']['calibration'] == 'bubo-performance-calibration-plan/v1',
           'additive performance operations and package identity')
     check({'Bubo.Performance.Domain.dll', 'Bubo.Performance.Application.dll', 'Bubo.Performance.Infrastructure.dll'}
           <= set(capabilities['build']['assemblies']), 'performance assemblies have exact build identities')

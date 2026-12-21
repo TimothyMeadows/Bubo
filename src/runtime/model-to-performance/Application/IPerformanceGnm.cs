@@ -37,6 +37,9 @@ public sealed record GnmWorkerResult(FileIdentity Track, FileIdentity Evidence, 
 
 public interface IPerformanceGnm
 {
+    void VerifyExistingInstallation(GnmInstallation installation, string operation, CancellationToken cancellation) =>
+        throw new InvalidOperationException("Offline GNM installation registration is unavailable.");
+
     Task<GnmWorkerResult> Generate(GnmNativeInput input, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation);
 }

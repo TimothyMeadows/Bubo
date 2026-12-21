@@ -21,16 +21,7 @@ public sealed partial class PerformanceService
         var grant = ReadAuthorization(selection.Authorization, selection.Wav);
         if (grant.Scope != "speech-analysis" || context.HashReference(selection.Wav.Path, "input") != selection.Wav.Sha256)
             throw new InvalidOperationException("Audio2Face requires current speech-analysis rights for the exact WAV take.");
-        var install = Registered<SpeechInstallation>(selection.Installation, "input", 1_048_576);
-        if (install.SchemaVersion != "bubo-audio2face-installation/v1" || install.SdkRevision != SdkRevision
-            || install.Profile != "regression" || !PerformanceRequests.Id().IsMatch(install.ModelId)
-            || install.SamplingRate is < 8000 or > 96000)
-            throw new InvalidOperationException("Select an explicitly registered exact pinned regression installation.");
-        var terms = Registered<SpeechTerms>(selection.Terms, "rights", 65_536);
-        if (terms.SchemaVersion != "bubo-audio2face-terms/v1" || terms.Installation != selection.Installation
-            || terms.Task != context.TaskId || terms.ModelId != install.ModelId || !terms.Authorized
-            || terms.Purpose != "local-audio2face-inference" || terms.MaximumAttempts is < 1 or > 16)
-            throw new InvalidOperationException("Current model and SDK terms must cover the exact selection and finite attempt budget.");
+        var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms);
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
         void Fresh()
@@ -72,7 +63,7 @@ public sealed partial class PerformanceService
         var track = PerformanceJson.Write(workspace, attempt + "/speech-track.json", projection.Track);
         var evidence = PerformanceJson.Write(workspace, attempt + "/receipt.json", new
         {
-            schemaVersion = "bubo-performance-speech/v1", backend = "audio2face-3d-regression", installation = selection.Installation,
+            schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
             model = install.Model, sdkRevision = install.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
             authorization = selection.Authorization, terms = selection.Terms,
             selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.ProviderRate,
@@ -81,5 +72,21 @@ public sealed partial class PerformanceService
             filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
         });
         return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
+    }
+
+    (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef)
+    {
+        var install = Registered<SpeechInstallation>(installation, "input", 1_048_576);
+        if (install.SchemaVersion != "bubo-audio2face-installation/v1" || install.SdkRevision != SdkRevision
+            || install.Profile != "regression" || !PerformanceRequests.Id().IsMatch(install.ModelId)
+            || install.SamplingRate is < 8000 or > 96000)
+            throw new InvalidOperationException("Select an explicitly registered exact pinned regression installation.");
+        var terms = Registered<SpeechTerms>(termsRef, "rights", 65_536);
+        if (terms.SchemaVersion != "bubo-audio2face-terms/v1" || terms.Installation != installation
+            || terms.Task != context.TaskId || terms.ModelId != install.ModelId || !terms.Authorized
+            || terms.Purpose != "local-audio2face-inference" || terms.MaximumAttempts is < 1 or > 16
+            || terms.ExpiresAt <= DateTimeOffset.UtcNow)
+            throw new InvalidOperationException("Current model and SDK terms must cover the exact selection and finite attempt budget.");
+        return (install, terms);
     }
 }

@@ -104,6 +104,9 @@ def main():
                 return result["data"]
 
         assert invoke("setup")["provisioning"] is False
+        assert capability["performance"]["providerRegistration"]["mode"] == "verify-existing-local"
+        invoke("provision", expected="operation-inapplicable fields")
+        invoke("provision", extra=("--execute",), expected="operation-inapplicable fields")
         invoke("setup", extra=("--execute",), expected="Unknown or inapplicable option")
         invoke("setup", extra=("--blender", "unregistered"), expected="Unknown or inapplicable option")
         invoke("setup", raw='{"schemaVersion":"bubo-performance-request/v1","operation":"setup","operation":"setup","requestId":"fixture-setup"}',
@@ -140,6 +143,8 @@ def main():
         assert curves["channels"][0]["keys"][-1] == {"tick": "24000", "value": 0.15}
         assert invoke("validate", manifest=manifest) == composed
         probes = admit(save("inputs/contact-probes.json", {}))
+        invoke("calibrate", manifest=manifest, expected="missing or operation-inapplicable fields")
+        invoke("status", manifest=manifest, calibration=probes, expected="operation-inapplicable fields")
         invoke("contact-qa", manifest=manifest, expected="missing or operation-inapplicable fields")
         invoke("contact-qa", manifest=manifest, contactProbes=probes, expected="missing or operation-inapplicable fields")
         invoke("contact-qa", manifest=manifest, contactProbes=probes, bakeReceipt=probes, expected="exact original bake receipt")
@@ -216,13 +221,15 @@ def gnm_producer_admission(project, context, policy, clock, admit, save, invoke)
                    policy={**context["policy"], "pipeline": "LOCAL", "media": policy},
                    budgets={**context["budgets"], "maxPrivateBytes": 268435456})
     try:
+        invoke("setup", registration={"backend": "gnm-head", "installation": original, "terms": terms, "notices": None},
+               expected="must omit the request notices field")
         selected = selection("eyes_closed_l")
         invoke("poses", gnm={**selected, "installation": replacement}, expected="terms must bind the exact installation")
         invoke("poses", gnm=selection("unknown_face_control"), expected="exact controls from the authorized OpenXR mapper")
         save(metadata["path"], {**layout, "output_expression_names": output_names[::-1]})
         invoke("poses", gnm=selection("eyes_closed_l"), expected="reference digest changed")
         assert not (project / state / "gnm").exists(), "Rejected producer substitutions must never start a native attempt."
-        print("PASS: protected GNM CLI rejects compatible mapper and channel-order substitutions before native inference.")
+        print("PASS: protected GNM CLI rejects explicit null registration notices and mapper or channel-order substitutions.")
     finally:
         context.update(original_context)
 
@@ -257,6 +264,8 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
         "channels": [
             {"id": "blink.left", "region": "upper-face", "target": {"kind": "shapeKeyWeight", "object": "SmithFace", "name": "BlinkLeft"},
              "neutral": .075, "minimum": 0, "maximum": 1},
+            {"id": "blink.right", "region": "upper-face", "target": {"kind": "shapeKeyWeight", "object": "SmithFace", "name": "BlinkRight"},
+             "neutral": 0, "minimum": 0, "maximum": 1},
             {"id": "jaw.open", "region": "articulation", "target": {"kind": "boneRotation", "object": "SmithRig", "name": "Jaw", "axis": [1, 0, 0]},
              "neutral": 0, "minimum": 0, "maximum": 1},
         ]}))
@@ -282,6 +291,33 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     assert prepared == invoke("prepare-rig", **args)
     assert prepared["rigFingerprint"] == inspection["rigFingerprint"] and prepared["stage"] == "rig-inspected"
     assert invoke("status", manifest=manifest)["stage"] == "rig-inspected"
+    calibration_plan = {"schemaVersion": "bubo-performance-calibration-plan/v1", "rigReceipt": admit(prepared["rigReceipt"]),
+                        "inspection": admit(prepared["inspection"]), "peaks": [{"channel": "blink.left", "value": .65},
+                        {"channel": "jaw.open", "value": .35}], "pairs": [{"id": "blink-and-jaw", "channels": ["blink.left", "jaw.open"]}]}
+    plan = admit(save(prefix + "/calibration-plan.json", calibration_plan))
+    stale_plan = admit(save(prefix + "/stale-calibration.json", dict(calibration_plan, inspection=manifest)))
+    invoke("calibrate", manifest=manifest, calibration=stale_plan, expected="exact prepared rig receipt and inspection")
+    bad_peak_plan = admit(save(prefix + "/bad-calibration.json", dict(calibration_plan, peaks=[{"channel": "jaw.open", "value": 1.01}])))
+    invoke("calibrate", manifest=manifest, calibration=bad_peak_plan, expected="within the inspected range")
+    calibrated = invoke("calibrate", manifest=manifest, calibration=plan)
+    assert calibrated["stage"] == "rig-calibration-verified" and calibrated["calibration"] == plan
+    assert calibrated["rigReceipt"] == prepared["rigReceipt"] and calibrated["inspection"] == prepared["inspection"]
+    assert {control["id"]: control["status"] for control in calibrated["controlCoverage"]} == {
+        "blink.left": "neutral-and-peak-verified", "blink.right": "inspection-only", "jaw.open": "neutral-and-peak-verified"}
+    assert [pose["kind"] for pose in calibrated["poses"]] == ["neutral", "isolated-peak", "isolated-peak", "pair"]
+    artifacts = ["blend", "diagnosticGlb", "bindings", "curves", "verification", "evidence"]
+    assert all(ref(calibrated[key]["path"]) == calibrated[key] for key in artifacts)
+    calibration_receipt = json.loads((project / calibrated["evidence"]["path"]).read_bytes())
+    assert calibration_receipt["schemaVersion"] == "bubo-performance-calibration-receipt/v1"
+    assert calibration_receipt["result"] == {key: value for key, value in calibrated.items() if key != "evidence"}
+    measured = json.loads((project / calibrated["verification"]["path"]).read_bytes())
+    assert measured["freshImport"] and measured["glb"] == calibrated["diagnosticGlb"] and measured["curves"] == calibrated["curves"]
+    assert "package" not in calibrated and "review" not in calibrated and not (project / state / "bake-receipt.json").exists()
+    assert ref(source_path) == source and invoke("status", manifest=manifest)["stage"] == "rig-inspected"
+    references.pop(prepared["rigReceipt"]["path"])
+    invoke("calibrate", manifest=manifest, calibration=plan, expected="matching registered host reference")
+    references.pop(prepared["inspection"]["path"])
+    print("PASS: protected Blender calibration verifies neutral, isolated control peaks and declared pairs before rig approval.")
     inspection_file = project / prepared["inspection"]["path"]
     original_inspection = inspection_file.read_bytes()
     inspection_file.write_bytes(original_inspection + b"\n")
@@ -338,9 +374,23 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     receipt_path = project / baked["bakeReceipt"]["path"]
     original_verification = verification_path.read_bytes()
     original_receipt = receipt_path.read_bytes()
+    receipt = json.loads(original_receipt)
+    assert receipt["bodyClip"] == "ForgeIdle"
+    original_artifacts = [baked[key] for key in ("blend", "package", "verification", "bakeReceipt")]
+    original_artifacts.extend(receipt[key] for key in ("authoredGlb", "authoredBindings"))
+    original_portable = {file.name: ref(file.relative_to(project).as_posix()) for file in package_path.parent.iterdir()}
+    admit(prepared["rigReceipt"])
+    admit(prepared["inspection"])
+    post_bake_calibration = invoke("calibrate", manifest=manifest, calibration=plan)
+    assert post_bake_calibration["stage"] == "rig-calibration-verified"
+    assert post_bake_calibration["poses"] == calibrated["poses"]
+    assert post_bake_calibration["evidence"] != calibrated["evidence"]
+    assert all(ref(artifact["path"]) == artifact for artifact in original_artifacts)
+    assert original_portable == {file.name: ref(file.relative_to(project).as_posix()) for file in package_path.parent.iterdir()}
+    assert invoke("verify-package", **exact_bake) == baked
+    print("PASS: fresh protected calibration preserves the existing ForgeIdle bake, receipt and portable package.")
     verification["curves"]["sha256"] = "0" * 64
     changed_verification = save(baked["verification"]["path"], verification)
-    receipt = json.loads(original_receipt)
     changed_bake = save(baked["bakeReceipt"]["path"], dict(receipt, verification=changed_verification))
     invoke("verify-package", **exact_bake, expected="Host reference hash changed")
     # A trusted host must keep the original receipt. Even if a new reference is

@@ -23,9 +23,8 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
         if (host.MaxPrivateBytes is null || !runner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("GNM requires a finite enforceable committed-memory ceiling.");
         var install = input.Installation;
-        var toolRoot = Canonical(install.ToolRoot);
-        if (!host.ToolRoots.Any(root => Within(toolRoot, root)) || new[] { input.Attempt, host.StateRoot, host.StagingRoot, host.MediaStateRoot }
-                .Any(root => Within(root, toolRoot) || Within(toolRoot, root))
+        var toolRoot = VerifyToolRoot(install);
+        if (Within(input.Attempt, toolRoot) || Within(toolRoot, input.Attempt)
             || input.References.Any(reference => Within(reference.Path, toolRoot) || Within(reference.Path, input.Attempt)))
             throw new InvalidOperationException("GNM installation and exact inputs must be separate from mutable attempt and media roots.");
         var installation = VerifyInstallation(install, input.Operation, cancellation);
@@ -77,6 +76,21 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
             if (resources.Hash(Bundle + name) != expected.Sha256)
                 throw new InvalidOperationException("The audited GNM worker bundle changed during execution.");
         return new GnmWorkerResult(Output(track, 64 * 1024 * 1024), Output(evidence, 2 * 1024 * 1024), requestIdentity);
+    }
+
+    public void VerifyExistingInstallation(GnmInstallation installation, string operation, CancellationToken cancellation)
+    {
+        VerifyToolRoot(installation);
+        _ = VerifyInstallation(installation, operation, cancellation);
+    }
+
+    string VerifyToolRoot(GnmInstallation installation)
+    {
+        var root = Canonical(installation.ToolRoot);
+        if (!host.ToolRoots.Any(tool => Within(root, tool)) || new[] { host.StateRoot, host.StagingRoot, host.MediaStateRoot }
+                .Any(working => Within(working, root) || Within(root, working)))
+            throw new InvalidOperationException("GNM installation must be inside its declared tool store and separate from mutable roots.");
+        return root;
     }
 
     internal FileIdentity[] VerifyInstallation(GnmInstallation install, string operation, CancellationToken cancellation)

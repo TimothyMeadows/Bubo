@@ -44,19 +44,9 @@ public sealed partial class PerformanceService
         if (grant.Original != capture?.Original || grant.Performer != capture?.Performer)
             throw new InvalidOperationException("GNM capture authority differs from the original or the selected performer.");
 
-        var installation = Registered<GnmInstallation>(selection.Installation, "input", 8_388_608);
-        if (installation.SchemaVersion != "bubo-gnm-installation/v1" || installation.SourceRevision != GnmSourceRevision
-            || installation.Backend != backend || installation.Target != "win-x64" || !PerformanceRequests.Id().IsMatch(installation.ModelId)
-            || installation.GlrPreset != capture?.Preset
-            || !Version.TryParse(installation.PythonVersion, out var version) || version.Major != 3 || version.Minor != 12
-            || version.Build < 0 || version.Revision != -1 || version.ToString() != installation.PythonVersion)
-            throw new InvalidOperationException("Register the exact pinned GNM model and Windows x64 Python 3.12 installation.");
-        var terms = Registered<GnmTerms>(selection.Terms, "rights", 65_536);
-        if (terms.SchemaVersion != "bubo-gnm-terms/v1" || terms.Purpose != "local-gnm-inference" || terms.Task != context.TaskId
-            || terms.Backend != backend || terms.ModelId != installation.ModelId || terms.Installation != selection.Installation
-            || terms.SharedState != context.MediaStateRoot || !terms.Authorized || terms.ExpiresAt <= DateTimeOffset.UtcNow
-            || terms.MaximumAttempts is < 1 or > 16)
-            throw new InvalidOperationException("Current GNM model terms must bind the exact installation, shared state and finite attempt allowance.");
+        var (installation, terms) = ReadGnmInstallation(backend, selection.Installation, selection.Terms);
+        if (installation.GlrPreset != capture?.Preset)
+            throw new InvalidOperationException("The pinned GNM installation must match the selected GLR preset.");
 
         var expires = terms.ExpiresAt < grant.ExpiresAt ? terms.ExpiresAt : grant.ExpiresAt;
         using var authority = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -205,6 +195,24 @@ public sealed partial class PerformanceService
             || source.Bindings.Any(binding => !names.Contains(binding.ProviderName, StringComparer.Ordinal)))
             throw new InvalidOperationException("GNM source bindings must name exact controls from the authorized OpenXR mapper.");
         return new GnmProducer("bubo-gnm-producer/v1", attempt, install.SourceRevision, install.ModelId, selection, files, names);
+    }
+
+    (GnmInstallation Installation, GnmTerms Terms) ReadGnmInstallation(string backend, FileIdentity installationRef, FileIdentity termsRef)
+    {
+        var installation = Registered<GnmInstallation>(installationRef, "input", 8_388_608);
+        if (installation.SchemaVersion != "bubo-gnm-installation/v1" || installation.SourceRevision != GnmSourceRevision
+            || installation.Backend != backend || installation.Target != "win-x64" || !PerformanceRequests.Id().IsMatch(installation.ModelId)
+            || (backend == "gnm-head" ? installation.GlrPreset is not null : installation.GlrPreset is not ("edge_xxs" or "vit_large"))
+            || !Version.TryParse(installation.PythonVersion, out var version) || version.Major != 3 || version.Minor != 12
+            || version.Build < 0 || version.Revision != -1 || version.ToString() != installation.PythonVersion)
+            throw new InvalidOperationException("Register the exact pinned GNM model and Windows x64 Python 3.12 installation.");
+        var terms = Registered<GnmTerms>(termsRef, "rights", 65_536);
+        if (terms.SchemaVersion != "bubo-gnm-terms/v1" || terms.Purpose != "local-gnm-inference" || terms.Task != context.TaskId
+            || terms.Backend != backend || terms.ModelId != installation.ModelId || terms.Installation != installationRef
+            || terms.SharedState != context.MediaStateRoot || !terms.Authorized || terms.ExpiresAt <= DateTimeOffset.UtcNow
+            || terms.MaximumAttempts is < 1 or > 16)
+            throw new InvalidOperationException("Current GNM model terms must bind the exact installation, shared state and finite attempt allowance.");
+        return (installation, terms);
     }
 
     void GnmInputFile(FileIdentity reference, long maximum, params string[] extensions)

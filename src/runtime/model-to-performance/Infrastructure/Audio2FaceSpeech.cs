@@ -22,8 +22,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         if (host.MaxPrivateBytes is not null && !runner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("Selected Audio2Face memory ceiling cannot be enforced on this host.");
         var closure = AdmitInstallation(install, cancellation);
-        foreach (var path in new[] { input.Attempt, host.MediaStateRoot, host.StagingRoot })
-            if (Overlap(path, install.ToolRoot)) throw new InvalidOperationException("Audio2Face work roots overlap the selected installation.");
+        if (Overlap(input.Attempt, install.ToolRoot))
+            throw new InvalidOperationException("The private Audio2Face attempt overlaps the selected installation.");
         if (Overlap(input.Wav.Path, install.ToolRoot) || Overlap(input.Wav.Path, input.Attempt))
             throw new InvalidOperationException("Authorized audio overlaps the worker installation or attempt.");
         var directory = workspace.ResolveWrite(input.Attempt);
@@ -81,15 +81,21 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         return Audio2FaceTrack.Decode(stream, input.Clock, install.SamplingRate, pcm.Length, input.Mapping, cancellation);
     }
 
-    FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true)
+    public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
+        _ = AdmitInstallation(installation, cancellation, requireMatchingPlatform: false);
+
+    FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true,
+        bool requireMatchingPlatform = true)
     {
         var platform = OperatingSystem.IsWindows() ? "win-x64" : OperatingSystem.IsLinux() ? "linux-x64" : "";
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || platform == "" || install.Target != platform)
+        if (install.Target is not ("win-x64" or "linux-x64") || requireMatchingPlatform
+            && (RuntimeInformation.ProcessArchitecture != Architecture.X64 || install.Target != platform))
             throw new PlatformNotSupportedException("Audio2Face regression supports an explicitly installed matching Windows or Linux x64 worker.");
         var toolRoot = workspace.Relative(install.ToolRoot);
         if (toolRoot != install.ToolRoot || !host.ToolRoots.Any(root => toolRoot.Equals(root, Comparison)
-                || toolRoot.StartsWith(root + "/", Comparison)))
-            throw new InvalidOperationException("Audio2Face installation must be inside the exact declared project tool store.");
+                || toolRoot.StartsWith(root + "/", Comparison))
+            || new[] { host.StateRoot, host.StagingRoot, host.MediaStateRoot }.Any(root => Overlap(root, toolRoot)))
+            throw new InvalidOperationException("Audio2Face installation must be inside its exact declared tool store and separate from mutable roots.");
         if (install.Files is null || install.Files.Length is < 4 or > 256)
             throw new InvalidOperationException("Audio2Face installation needs a complete finite dependency inventory.");
         var closure = new Dictionary<string, FileIdentity>(Comparer);
@@ -111,7 +117,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         if (!closure.TryGetValue(install.Worker.Path, out var worker) || worker != install.Worker
             || !closure.TryGetValue(install.Model.Path, out var model) || model != install.Model
             || !install.Model.Path.EndsWith("/model.json", StringComparison.Ordinal)
-            || Path.GetFileName(worker.Path) != (OperatingSystem.IsWindows() ? "bubo-audio2face.exe" : "bubo-audio2face")
+            || Path.GetFileName(worker.Path) != (install.Target == "win-x64" ? "bubo-audio2face.exe" : "bubo-audio2face")
             || host.HashToolFile(workspace.Resolve(worker.Path)) != worker.Sha256)
             throw new InvalidOperationException("The registered worker executable or model configuration is missing from the exact installation.");
 
@@ -122,7 +128,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             if (!directories.Contains(relative) && !closure.ContainsKey(relative))
                 throw new InvalidOperationException("Unexpected file or directory in the Audio2Face installation: " + relative);
         }
-        var sdkName = OperatingSystem.IsWindows() ? "audio2x.dll" : "libaudio2x.so";
+        var sdkName = install.Target == "win-x64" ? "audio2x.dll" : "libaudio2x.so";
         var workerFolder = Path.GetDirectoryName(worker.Path)!.Replace('\\', '/');
         if (!closure.ContainsKey(workerFolder + "/" + sdkName))
             throw new InvalidOperationException("The pinned SDK library must be inventoried next to the worker executable.");
