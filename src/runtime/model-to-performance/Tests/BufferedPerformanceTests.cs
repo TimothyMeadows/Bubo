@@ -43,7 +43,7 @@ internal static class BufferedPerformanceTests
             approval, new Tick(2), new Tick(14), limits);
 
         (Workspace Workspace, FileIdentity Request, FileIdentity? Launch) Prepare(BufferedPerformanceOpen selection,
-            bool includeAdmission = true, string? endpoint = null)
+            bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null)
         {
             var requestRef = Save("inputs/open.json", selection);
             var refs = new List<object>
@@ -62,6 +62,8 @@ internal static class BufferedPerformanceTests
                 refs.Add(new { launch.Path, launch.Sha256, kind = "input" });
             }
             const string contextPath = "host.json";
+            var budgets = new Dictionary<string, long> { ["timeoutSeconds"] = 30, ["maxLogBytes"] = 65536 };
+            if (maxPrivateBytes is { } memory) budgets["maxPrivateBytes"] = memory;
             _ = Save(contextPath, new
             {
                 schemaVersion = "bubo-host-context/v1", projectRoot = root, task = "fixture",
@@ -71,22 +73,24 @@ internal static class BufferedPerformanceTests
                     pipeline = "BLENDER", styleSha256 = style.Sha256, libraries = Array.Empty<string>(),
                     engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = new string('b', 64), registrySha256 = new string('c', 64) }
                 },
-                references = refs, tools = Array.Empty<string>(), budgets = new { timeoutSeconds = 30, maxLogBytes = 65536 },
+                references = refs, tools = Array.Empty<string>(), budgets,
                 permissions = new { promotion = false, provisioning = false }
             });
             var workspace = new Workspace(root, HostExecutionContext.Load(root, contextPath));
             return (workspace, requestRef, launch);
         }
 
-        BufferedPerformanceTransport Open(BufferedPerformanceOpen selection, bool includeAdmission = true)
+        BufferedPerformanceTransport Open(BufferedPerformanceOpen selection, bool includeAdmission = true, long? maxPrivateBytes = null)
         {
-            var inputs = Prepare(selection, includeAdmission);
+            var inputs = Prepare(selection, includeAdmission, maxPrivateBytes: maxPrivateBytes);
             return BufferedPerformanceTransport.Open(inputs.Workspace, inputs.Request, clock);
         }
 
         reject(() => Open(request with { OptIn = false }), "prepared transport requires explicit opt-in");
         reject(() => Open(request, includeAdmission: false), "prepared transport needs the exact host admission");
         reject(() => Open(request with { PlayableStart = new Tick(1) }), "a revised playable offset needs its own exact authorization");
+        RejectsMemory(request, 512 * 1024, "registered JSON packet");
+        RejectsMemory(request with { Limits = limits with { Capacity = 72_000 } }, 700_000, "decoded PCM and playback queues");
         var mismatched = Save("inputs/wrong-clock.json", take with { Clock = new Clock(16_000, new Tick(12)) });
         var mismatchAdmission = Save("inputs/wrong-clock-admission.json", Admit(wav, mismatched));
         reject(() => Open(request with { Face = mismatched, Admission = mismatchAdmission }), "prepared transport rejects different face and audio clocks");
@@ -95,6 +99,19 @@ internal static class BufferedPerformanceTests
         reject(() => Open(request with { Face = sparse, Admission = sparseAdmission }), "prepared sparse take cannot deadlock during negotiated startup");
         var alteredApproval = Save("inputs/expired.json", Admit(wav, face) with { ExpiresAt = clock.GetUtcNow() });
         reject(() => Open(request with { Admission = alteredApproval }), "expired prepared voice/face authorization blocks receiving");
+
+        var sparseAfterStart = Save("inputs/sparse-after-start.json", take with { Frames = [take.Frames[0], take.Frames[1], take.Frames[^1]] });
+        var sparseAfterStartAdmission = Save("inputs/sparse-after-start-admission.json", Admit(wav, sparseAfterStart));
+        using (var wideGap = Open(request with { Face = sparseAfterStart, Admission = sparseAfterStartAdmission }))
+        {
+            var beginning = new float[4];
+            var gapPose = new float[1];
+            check(wideGap.PushAudio(ticket, 0, new Tick(0), 4).Status == LiveInputResult.Accepted
+                && wideGap.ReadForPlayback(ticket, beginning) == 4 && beginning.SequenceEqual(samples[..4])
+                && wideGap.Present(ticket, new Tick(3), gapPose) == LivePoseResult.Applied
+                && Math.Abs(gapPose[0] - .37f) < 1e-6f,
+                "sparse prepared interpolation uses a right key beyond the PCM write cursor");
+        }
 
         using var live = Open(request);
         var audio = new[] { 1f, 1f, 1f, 1f };
@@ -145,6 +162,17 @@ internal static class BufferedPerformanceTests
             var cliApproval = Save("inputs/cli-admission.json", Admit(wav, face) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1) });
             var cli = Prepare(request with { Ticket = cliTicket, Admission = cliApproval }, endpoint: endpoint);
             CliCheck(streamCli, cli.Workspace, cli.Request, cli.Launch!, cliTicket, endpoint, check).GetAwaiter().GetResult();
+        }
+
+        void RejectsMemory(BufferedPerformanceOpen selection, long maximum, string use)
+        {
+            var rejected = false;
+            try { using var unused = Open(selection, maxPrivateBytes: maximum); }
+            catch (InvalidOperationException error)
+            {
+                rejected = error.Message.Contains("host memory budget for " + use, StringComparison.Ordinal);
+            }
+            check(rejected, "prepared playback enforces the host memory budget for " + use);
         }
     }
 
@@ -214,10 +242,18 @@ internal static class BufferedPerformanceTests
         using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var cancellation = stopped.Token;
         var endpoint = BufferedPerformancePipe.CreateEndpoint();
+        check(PerformanceService.Capabilities()["bufferedPlayback"]?["endpointPrefix"]?.GetValue<string>() == BufferedPerformancePipe.EndpointPrefix
+            && Encoding.UTF8.GetByteCount("/home/runner/work/Bubo/Bubo/.bubo/test-temp/CoreFxPipe_" + endpoint) <= 107,
+            "the generated pipe fits Linux socket paths from the standard repository-local fixture root");
         var server = BufferedPerformancePipe.ServeOnce(workspace, endpoint, time, cancellation);
         await using var pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut,
             PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        await pipe.ConnectAsync(cancellation);
+        try { await pipe.ConnectAsync(cancellation); }
+        catch (OperationCanceledException) when (server.IsFaulted)
+        {
+            await server;
+            throw;
+        }
         using var reader = new StreamReader(pipe, leaveOpen: true);
 
         async Task<JsonElement> Send<T>(T value)

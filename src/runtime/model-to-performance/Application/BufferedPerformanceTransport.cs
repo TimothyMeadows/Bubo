@@ -40,7 +40,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
     readonly float[] pcm, scratch, neutral;
     readonly BufferedFaceFrame[] frames;
     long nextSequence, written, read, presented;
-    int nextFace;
+    int nextFace, poseSegment;
     bool flushed, retired;
 
     BufferedPerformanceTransport(BufferedPerformanceOpen request, BufferedPerformanceAdmission admission,
@@ -71,23 +71,26 @@ public sealed class BufferedPerformanceTransport : IDisposable
             throw new InvalidOperationException("Buffered playback requires the full art host context.");
         time ??= TimeProvider.System;
         cancellation.ThrowIfCancellationRequested();
-        var request = ReadRegistered<BufferedPerformanceOpen>(workspace, requestRef, "input", 65_536);
+        var memory = new WorkingMemory(context.MaxPrivateBytes);
+        var request = ReadRegistered<BufferedPerformanceOpen>(workspace, requestRef, "input", 65_536, memory);
         if (request.SchemaVersion != "bubo-buffered-live-open/v1" || !request.OptIn
             || request.Ticket.Session == Guid.Empty || request.Ticket.Generation < 1
             || request.Limits.AudioChannels != 1 || request.PlayableStart.Value < 0
             || request.PlayableEnd.Value <= request.PlayableStart.Value)
             throw new InvalidOperationException("Select an explicit buffered live session with an exact mono playable interval.");
-        var admission = ReadRegistered<BufferedPerformanceAdmission>(workspace, request.Admission, "rights", 65_536);
+        var admission = ReadRegistered<BufferedPerformanceAdmission>(workspace, request.Admission, "rights", 65_536, memory);
         if (admission.SchemaVersion != "bubo-buffered-live-admission/v1" || admission.Task != context.TaskId
             || admission.Purpose != Purpose || !admission.Authorized || admission.ExpiresAt <= time.GetUtcNow()
             || admission.Wav != request.Wav || admission.Face != request.Face
             || admission.PlayableStart != request.PlayableStart || admission.PlayableEnd != request.PlayableEnd)
             throw new InvalidOperationException("Buffered playback is missing a current decision for the exact prepared take and PCM interval.");
 
-        var take = ReadRegistered<BufferedFaceTake>(workspace, request.Face, "input", 16 * 1024 * 1024);
+        var take = ReadRegistered<BufferedFaceTake>(workspace, request.Face, "input", 16 * 1024 * 1024, memory);
         var length = request.PlayableEnd.Value - request.PlayableStart.Value;
         PerformanceLiveSession.ValidateProfile(request.Ticket.Session, request.Ticket.Generation, request.Limits, take.Neutral);
         CheckTake(take, request.Limits, length);
+        memory.Reserve((length + request.Limits.Capacity + request.Limits.MaximumBlock) * sizeof(float)
+            + (request.Limits.FacialCapacity + 1L) * (128 + (long)take.Channels.Length * sizeof(float)), "decoded PCM and playback queues");
         PerformanceJson.ValidateIdentity(request.Wav);
         if (!request.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
             || context.HashReference(request.Wav.Path, "input") != request.Wav.Sha256)
@@ -174,16 +177,25 @@ public sealed class BufferedPerformanceTransport : IDisposable
                 neutral.AsSpan().CopyTo(pose);
                 return LivePoseResult.Stale;
             }
-            LivePoseResult result;
-            int queued;
-            do
-            {
-                queued = nextFace;
-                result = session.Present(ticket.Session, ticket.Generation, played.Value, pose);
-                PumpFace();
-            } while (nextFace > queued);
+            var result = session.Present(ticket.Session, ticket.Generation, played.Value, pose);
+            PumpFace();
             if (result != LivePoseResult.Stale) presented = played.Value;
-            return result;
+            if (result is LivePoseResult.Waiting or LivePoseResult.Stale or LivePoseResult.Ended) return result;
+
+            // The complete authorized take is already available. A sparse face interval
+            // can outlast the PCM queue without losing its right interpolation endpoint.
+            while (poseSegment + 1 < frames.Length && frames[poseSegment + 1].At.Value <= played.Value) poseSegment++;
+            var earlier = frames[poseSegment];
+            if (poseSegment + 1 == frames.Length || earlier.At == played)
+                earlier.Values.AsSpan().CopyTo(pose);
+            else
+            {
+                var later = frames[poseSegment + 1];
+                var phase = (double)(played.Value - earlier.At.Value) / (later.At.Value - earlier.At.Value);
+                for (var channel = 0; channel < pose.Length; channel++)
+                    pose[channel] = (float)(earlier.Values[channel] + (later.Values[channel] - earlier.Values[channel]) * phase);
+            }
+            return LivePoseResult.Applied;
         }
     }
 
@@ -294,12 +306,35 @@ public sealed class BufferedPerformanceTransport : IDisposable
 
     static bool Normalized(float value) => float.IsFinite(value) && value is >= -1 and <= 1;
 
-    static T ReadRegistered<T>(Workspace workspace, FileIdentity reference, string kind, int limit)
+    static T ReadRegistered<T>(Workspace workspace, FileIdentity reference, string kind, int limit, WorkingMemory memory)
     {
         PerformanceJson.ValidateIdentity(reference);
         if (workspace.HostContext!.HashReference(reference.Path, kind) != reference.Sha256)
             throw new InvalidOperationException("A buffered live identity differs from its exact registered host reference.");
-        return PerformanceJson.Load<T>(workspace, reference, limit).Value;
+        var bytes = new FileInfo(workspace.Resolve(reference.Path)).Length;
+        if (bytes is < 1 || bytes > limit)
+            throw new InvalidOperationException("The buffered live JSON packet exceeds its declared file bound.");
+        memory.Reserve(bytes * 16, "registered JSON packet");
+        return PerformanceJson.Load<T>(workspace, reference, (int)bytes).Value;
+    }
+
+    sealed class WorkingMemory
+    {
+        readonly long limit;
+        long reserved;
+
+        internal WorkingMemory(long? limit)
+        {
+            this.limit = limit ?? long.MaxValue;
+            Reserve(512 * 1024, "session framing and fixed buffers");
+        }
+
+        internal void Reserve(long bytes, string use)
+        {
+            if (bytes > limit - reserved)
+                throw new InvalidOperationException("Buffered playback exceeds the host memory budget for " + use + ".");
+            reserved += bytes;
+        }
     }
 
     static void CheckWave(Stream stream, string digest)

@@ -16,6 +16,8 @@ All sample positions are decimal strings. The WAV is an original approved mono P
 
 `limits` uses the fields of `LivePerformanceLimits`. Supply the PCM sample rate in `rate`, one `audioChannels`, PCM `capacity` and `maximumBlock` in audio samples, `facialCapacity` in queued poses, and the `minimumFaceInterval`, `lookAhead`, `hold`, `release`, and `maximumFrames` limits in audio samples. Supply an invariant .NET time span in `lifetime`. The effective lifetime ends at the admission expiry if it is earlier. The underrun values are 0 for hold then release and 1 for pause. The port checks that the prepared face schedule can reach the startup watermark with both negotiated buffers. It supports audio from 8 to 96 kHz up to 100 seconds per authorized recording. The session releases its private PCM storage on close, cancel, expiry detected by a call, or disposal.
 
+If the host supplies `maxPrivateBytes`, the port checks a per-session allocation budget before decoding audio or allocating playback queues. It reserves 512 KiB of framing and fixed overhead, sixteen times each registered JSON file's byte length, four bytes per sample in the selected PCM interval, ring and scratch block, and storage for each queued face vector. The source WAV is validated and decoded from a bounded stream. This accounting covers the port's owned buffers. A process-wide working-set limit and device memory measurements remain separate.
+
 ## Use the managed port
 
 ```csharp
@@ -32,7 +34,7 @@ After submitting all audio, call `Flush`, drain it through the device, and wait 
 
 ## Use the local pipe
 
-Call `BufferedPerformancePipe.CreateEndpoint()` and run `BufferedPerformancePipe.ServeOnce(workspace, endpoint, cancellation: token)` on the authorized host. Connect using a local .NET `NamedPipeClientStream` in byte mode. The server creates a single-connection, current-user-only endpoint and applies the context's timeout and session lifetime. Pass the endpoint only to the intended game-side audio port. A disconnect, timeout, or cancellation retires the session.
+Call `BufferedPerformancePipe.CreateEndpoint()` and run `BufferedPerformancePipe.ServeOnce(workspace, endpoint, cancellation: token)` on the authorized host. Connect using a local .NET `NamedPipeClientStream` in byte mode. The server creates a single-connection, current-user-only endpoint and applies the context's timeout and session lifetime. Windows rejects remote named-pipe clients at creation. Linux uses the runtime's Unix socket under the process's temporary directory. Set an owned repository-local `TMPDIR` short enough for its socket path. Pass the endpoint only to the intended game-side audio port. A disconnect, timeout, or cancellation retires the session.
 
 Send newline-delimited UTF-8 JSON objects using `schemaVersion: "bubo-buffered-live-command/v1"`. The server replies with one JSON object per line using `bubo-buffered-live-response/v1` and `operation`, `status`, and optional `data` or `error`.
 
@@ -54,7 +56,7 @@ bubo model-to-performance stream --api-version 2 --root PROJECT \
   --host-context PROJECT_CONTEXT_JSON --request PROJECT_LAUNCH_JSON
 ```
 
-The host registers the launch request as an input and supplies `operation: "stream"` in the existing `bubo-performance-request/v1` envelope. Its `stream` object contains `optIn: true`, the exact registered `open` request identity and a fresh `endpoint` from `BufferedPerformancePipe.CreateEndpoint()`. The host starts Bubo and connects the audio port while the command is running. The first pipe command must select that exact open request. The CLI returns its ordinary machine-readable execution result after the session terminates. The private attempt receipt records the actual queued, handed-over, and presented sample counts and how the pipe closed. It contains no samples, transcript, or face arrays.
+The host registers the launch request as an input and supplies `operation: "stream"` in the existing `bubo-performance-request/v1` envelope. Its `stream` object contains `optIn: true`, the exact registered `open` request identity and a fresh `bubo-face-` endpoint from `BufferedPerformancePipe.CreateEndpoint()`. The host starts Bubo and connects the audio port while the command is running. The first pipe command must select that exact open request. The CLI returns its ordinary machine-readable execution result after the session terminates. The private attempt receipt records the actual queued, handed-over, and presented sample counts and how the pipe closed. It contains no samples, transcript, or face arrays.
 
 Capability discovery reports this as `bufferedPlayback` with a local pipe and prepared mono PCM. The optional operation has no native inference or playback device qualification.
 

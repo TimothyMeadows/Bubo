@@ -216,7 +216,7 @@
       "properties": {
         "optIn": { "const": true },
         "open": { "$ref": "#/$defs/identity" },
-        "endpoint": { "type": "string", "pattern": "^bubo-buffered-performance-[0-9a-fA-F]{32}$" }
+        "endpoint": { "type": "string", "pattern": "^bubo-face-[0-9a-fA-F]{32}$" }
       }
     },
     "request": {

@@ -31,7 +31,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         ["bufferedPlayback"] = new JsonObject
         {
             ["operation"] = "stream", ["profile"] = "prepared-mono-pcm", ["transport"] = "local-named-pipe",
-            ["providerInference"] = false
+            ["endpointPrefix"] = BufferedPerformancePipe.EndpointPrefix, ["providerInference"] = false
         },
         ["backends"] = new JsonArray(new JsonObject
         {

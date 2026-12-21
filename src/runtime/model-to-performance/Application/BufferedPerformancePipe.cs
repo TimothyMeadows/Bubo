@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
 using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
@@ -12,7 +13,7 @@ public sealed record BufferedPipeOutcome(string Terminal, BufferedPerformanceTic
 /// <summary>One opt-in prepared line over a current-user-only, local, bounded named pipe.</summary>
 public static class BufferedPerformancePipe
 {
-    const string Prefix = "bubo-buffered-performance-";
+    public const string EndpointPrefix = "bubo-face-";
     const string RequestSchema = "bubo-buffered-live-command/v1";
     const string ResponseSchema = "bubo-buffered-live-response/v1";
     const int MaximumCommandBytes = 8192;
@@ -26,7 +27,7 @@ public static class BufferedPerformancePipe
 
     sealed record Reply(string SchemaVersion, string Operation, string Status, object? Data = null, string? Error = null);
 
-    public static string CreateEndpoint() => Prefix + Guid.NewGuid().ToString("N");
+    public static string CreateEndpoint() => EndpointPrefix + Guid.NewGuid().ToString("N");
 
     public static async Task<BufferedPipeOutcome> ServeOnce(Workspace workspace, string endpoint,
         TimeProvider? time = null, CancellationToken cancellation = default, FileIdentity? expectedOpen = null)
@@ -37,8 +38,10 @@ public static class BufferedPerformancePipe
             throw new InvalidOperationException("The local port requires full art host context.");
         using var overall = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         overall.CancelAfter(TimeSpan.FromSeconds(Math.Min(context.TimeoutSeconds, TimeSpan.FromMinutes(15).TotalSeconds)));
-        await using var pipe = new NamedPipeServerStream(endpoint, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 4096, 4096);
+        await using var pipe = OperatingSystem.IsWindows()
+            ? WindowsBufferedPipe.Create(endpoint)
+            : new NamedPipeServerStream(endpoint, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 4096, 4096);
         await pipe.WaitForConnectionAsync(overall.Token);
         var input = new CommandReader();
         var packet = await input.Read(pipe, overall.Token);
@@ -76,10 +79,15 @@ public static class BufferedPerformancePipe
 
     internal static void ValidateEndpoint(string endpoint)
     {
-        if (endpoint is null || !endpoint.StartsWith(Prefix, StringComparison.Ordinal)
-            || !Guid.TryParseExact(endpoint[Prefix.Length..], "N", out var id) || id == Guid.Empty)
+        if (endpoint is null || !endpoint.StartsWith(EndpointPrefix, StringComparison.Ordinal)
+            || !Guid.TryParseExact(endpoint[EndpointPrefix.Length..], "N", out var id) || id == Guid.Empty)
             throw new InvalidOperationException("Use a fresh local buffered performance endpoint.");
+        if (OperatingSystem.IsLinux() && UnixSocketPathBytes(Path.GetTempPath(), endpoint) > 107)
+            throw new InvalidOperationException("Select a shorter owned temporary directory for the local Linux pipe.");
     }
+
+    static int UnixSocketPathBytes(string temporaryRoot, string endpoint) =>
+        Encoding.UTF8.GetByteCount(Path.Combine(temporaryRoot, "CoreFxPipe_" + endpoint));
 
     static Reply Execute(BufferedPerformanceTransport transport, Command command, int maximumBlock)
     {
