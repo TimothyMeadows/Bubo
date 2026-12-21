@@ -1,0 +1,354 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bubo.tools/schemas/model-to-performance/contracts.v1.json",
+  "title": "Bubo API 2 facial performance contracts",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/rig" },
+    { "$ref": "#/$defs/track" },
+    { "$ref": "#/$defs/recipe" },
+    { "$ref": "#/$defs/manifest" },
+    { "$ref": "#/$defs/curves" },
+    { "$ref": "#/$defs/authorization" },
+    { "$ref": "#/$defs/package" }
+  ],
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "tick": {
+      "type": "string",
+      "pattern": "^(0|-?[1-9][0-9]{0,18})$",
+      "description": "Canonical signed 64-bit decimal. The reader checks numeric bounds after decoding."
+    },
+    "position": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$" },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)(?!.*[\\\\:\\u0000-\\u001f])[^/]+(?:/[^/]+)*$",
+      "description": "Project-relative slash-separated path. The runtime also checks reparse points, identity, roots, and applicable access."
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "$ref": "#/$defs/path" },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$" },
+    "semanticId": { "type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9]*(?:[-._][a-z0-9]+)*$" },
+    "mode": { "enum": ["directed", "generated", "captured", "hybrid"] },
+    "clock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rate", "length"],
+      "properties": {
+        "rate": { "type": "integer", "minimum": 1, "maximum": 1000000000 },
+        "length": { "type": "string", "pattern": "^[1-9][0-9]{0,18}$" }
+      }
+    },
+    "frameRate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["numerator", "denominator"],
+      "properties": {
+        "numerator": { "type": "integer", "minimum": 1, "maximum": 240000 },
+        "denominator": { "type": "integer", "minimum": 1, "maximum": 1001 }
+      }
+    },
+    "axis": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number", "minimum": -1, "maximum": 1 }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "object", "name"],
+      "properties": {
+        "kind": { "enum": ["shapeKeyWeight", "boneRotation"] },
+        "object": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "axis": { "$ref": "#/$defs/axis" }
+      },
+      "if": { "properties": { "kind": { "const": "boneRotation" } } },
+      "then": { "required": ["axis"] },
+      "else": { "not": { "required": ["axis"] } }
+    },
+    "rig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "rigFingerprint", "channels"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-face-rig/v1" },
+        "rigFingerprint": { "$ref": "#/$defs/sha256" },
+        "channels": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "region", "target", "neutral", "minimum", "maximum"],
+            "properties": {
+              "id": { "$ref": "#/$defs/semanticId" },
+              "region": { "enum": ["articulation", "expression", "upper-face", "gaze", "head"] },
+              "target": { "$ref": "#/$defs/target" },
+              "neutral": { "type": "number", "minimum": -10, "maximum": 10 },
+              "minimum": { "type": "number", "minimum": -10 },
+              "maximum": { "type": "number", "maximum": 10 },
+              "gain": { "type": "number", "minimum": -16, "maximum": 16, "default": 1 }
+            }
+          }
+        }
+      }
+    },
+    "normalized": { "type": "number", "minimum": -1, "maximum": 1 },
+    "track": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "kind", "clock", "channels"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-face-track/v1" },
+        "kind": { "enum": ["authored", "speech", "capture"] },
+        "clock": { "$ref": "#/$defs/clock" },
+        "channels": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "neutral", "keys"],
+            "properties": {
+              "id": { "$ref": "#/$defs/semanticId" },
+              "neutral": { "$ref": "#/$defs/normalized" },
+              "keys": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 600000,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["tick", "value"],
+                  "properties": {
+                    "tick": { "$ref": "#/$defs/tick" },
+                    "value": { "oneOf": [{ "$ref": "#/$defs/normalized" }, { "type": "null" }] }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "mode", "rig", "clock", "frameRate", "sources"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-recipe/v1" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "rig": { "$ref": "#/$defs/identity" },
+        "clock": { "$ref": "#/$defs/clock" },
+        "frameRate": { "$ref": "#/$defs/frameRate" },
+        "sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["track"],
+            "properties": {
+              "track": { "$ref": "#/$defs/identity" },
+              "authorization": { "$ref": "#/$defs/identity" },
+              "timeMap": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 4096,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["destinationTick", "sourceTick"],
+                  "properties": {
+                    "destinationTick": { "$ref": "#/$defs/position" },
+                    "sourceTick": { "$ref": "#/$defs/position" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assetId", "playableStart", "playableEnd"],
+      "properties": {
+        "assetId": { "$ref": "#/$defs/id" },
+        "playableStart": { "$ref": "#/$defs/position" },
+        "playableEnd": { "$ref": "#/$defs/position" }
+      }
+    },
+    "speech": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wav", "authorization", "installation", "terms", "map", "clock", "playableStart", "playableEnd"],
+      "properties": {
+        "wav": { "$ref": "#/$defs/identity" },
+        "authorization": { "$ref": "#/$defs/identity" },
+        "installation": { "$ref": "#/$defs/identity" },
+        "terms": { "$ref": "#/$defs/identity" },
+        "map": { "$ref": "#/$defs/identity" },
+        "clock": { "$ref": "#/$defs/clock" },
+        "playableStart": { "$ref": "#/$defs/position" },
+        "playableEnd": { "$ref": "#/$defs/position" }
+      }
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "requestId", "operation"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-request/v1" },
+        "requestId": { "$ref": "#/$defs/id" },
+        "operation": { "enum": ["doctor", "setup", "init", "inspect", "status", "prepare-rig", "compose", "bake", "export", "validate", "verify-package", "speech"] },
+        "recipe": { "$ref": "#/$defs/identity" },
+        "output": { "$ref": "#/$defs/path" },
+        "manifest": { "$ref": "#/$defs/identity" },
+        "parentManifest": { "$ref": "#/$defs/identity" },
+        "source": { "$ref": "#/$defs/identity" },
+        "authorization": { "$ref": "#/$defs/identity" },
+        "blender": { "type": "string", "minLength": 1 },
+        "bodyClip": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "rigReview": { "$ref": "#/$defs/identity" },
+        "audio": { "$ref": "#/$defs/audio" },
+        "speech": { "$ref": "#/$defs/speech" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "operation": { "const": "init" } } },
+          "then": { "required": ["recipe", "output"] },
+          "else": { "not": { "anyOf": [{ "required": ["recipe"] }, { "required": ["output"] }, { "required": ["parentManifest"] }] } }
+        },
+        {
+          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "init", "speech"] } } },
+          "then": { "not": { "required": ["manifest"] } },
+          "else": { "required": ["manifest"] }
+        },
+        {
+          "if": { "properties": { "operation": { "enum": ["prepare-rig", "bake"] } } },
+          "then": { "required": ["source", "blender", "authorization"] },
+          "else": { "not": { "anyOf": [{ "required": ["source"] }, { "required": ["blender"] }, { "required": ["authorization"] }] } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "bake" } } },
+          "then": { "required": ["rigReview"] },
+          "else": { "not": { "anyOf": [{ "required": ["bodyClip"] }, { "required": ["rigReview"] }, { "required": ["audio"] }] } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "speech" } } },
+          "then": { "required": ["speech"] },
+          "else": { "not": { "required": ["speech"] } }
+        }
+      ]
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "task", "directory", "mode", "hostPolicySha256", "runtimeBuildSha256", "recipe"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-manifest/v1" },
+        "task": { "$ref": "#/$defs/id" },
+        "directory": { "$ref": "#/$defs/path" },
+        "mode": { "$ref": "#/$defs/mode" },
+        "hostPolicySha256": { "$ref": "#/$defs/sha256" },
+        "runtimeBuildSha256": { "$ref": "#/$defs/sha256" },
+        "recipe": { "$ref": "#/$defs/identity" },
+        "parentManifest": { "$ref": "#/$defs/identity" }
+      }
+    },
+    "curves": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "rigFingerprint", "clock", "channels"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-curves/v1" },
+        "rigFingerprint": { "$ref": "#/$defs/sha256" },
+        "clock": { "$ref": "#/$defs/clock" },
+        "channels": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "target", "neutral", "keys"],
+            "properties": {
+              "id": { "$ref": "#/$defs/semanticId" },
+              "target": { "$ref": "#/$defs/target" },
+              "neutral": { "type": "number" },
+              "keys": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 600000,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["tick", "value"],
+                  "properties": {
+                    "tick": { "$ref": "#/$defs/position" },
+                    "value": { "type": "number" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "task", "purpose", "scope", "source", "expiresAt", "authorized"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-input-authorization/v1" },
+        "task": { "$ref": "#/$defs/id" },
+        "purpose": { "const": "model-to-performance" },
+        "scope": { "enum": ["speech-animation", "speech-analysis", "capture-retarget", "rig-authoring"] },
+        "source": { "$ref": "#/$defs/identity" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "authorized": { "const": true }
+      }
+    },
+    "packageFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "bytes"],
+      "properties": {
+        "path": { "enum": ["performance.glb", "bindings.json"] },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 1, "maximum": 536870912 }
+      }
+    },
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "rigFingerprint", "clip", "clock", "channels", "glb", "bindings"],
+      "properties": {
+        "schemaVersion": { "const": "hephaera-performance-package/v1" },
+        "rigFingerprint": { "$ref": "#/$defs/sha256" },
+        "clip": { "const": "PerformanceFace" },
+        "clock": { "$ref": "#/$defs/clock" },
+        "channels": { "type": "array", "minItems": 1, "maxItems": 512, "items": { "type": "object" } },
+        "glb": { "allOf": [{ "$ref": "#/$defs/packageFile" }, { "properties": { "path": { "const": "performance.glb" } } }] },
+        "bindings": { "allOf": [{ "$ref": "#/$defs/packageFile" }, { "properties": { "path": { "const": "bindings.json" } } }] },
+        "audio": { "$ref": "#/$defs/audio" }
+      }
+    }
+  }
+}

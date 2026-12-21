@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><AssemblyName>Bubo.Performance.Infrastructure</AssemblyName></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Application/Performance.Application.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,266 @@
+"""Exercise protected CPU dispatch and optional native Blender using synthetic fixtures."""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cli", type=Path, default=ROOT / "artifacts/bubo/bubo.dll")
+    parser.add_argument("--blender", type=Path, help="Run the protected synthetic fixture on an exact Blender 4.5 LTS executable.")
+    options = parser.parse_args()
+    cli = options.cli.resolve()
+    command = ["dotnet", str(cli)] if cli.suffix == ".dll" else [str(cli)]
+    assert cli.is_file(), "Build the CLI explicitly first."
+
+    def run(*args, expected=None):
+        proc = subprocess.run([*command, *args], cwd=ROOT, capture_output=True, text=True,
+                              encoding="utf-8", timeout=150)
+        value = json.loads(proc.stdout)
+        if expected:
+            assert proc.returncode != 0 and value["status"] == "failed" and expected in value["error"], value
+        else:
+            assert proc.returncode == 0, proc.stderr
+        return value
+
+    help_result = subprocess.run([*command, "model-to-performance", "--help"], cwd=ROOT,
+                                 capture_output=True, text=True, encoding="utf-8", timeout=45)
+    assert help_result.returncode == 0 and "compose" in help_result.stdout
+    capability = run("capabilities", "--api-version", "2")
+    assert "model-to-performance" in capability["workflows"]
+    assert capability["apiVersions"] == [2] and "media" in capability["workflows"]
+    assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression"}
+    assert not any(backend["qualified"] or backend["installed"] for backend in capability["performance"]["backends"])
+    assert {"compose", "speech"} <= set(capability["performance"]["operations"])
+    assert run("capabilities", "--api-version", "1", expected="Explicit --api-version 2")["apiVersion"] == 2
+
+    parent = ROOT / ".bubo/performance-cli"
+    parent.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=parent, prefix="cpu-") as temp:
+        project = Path(temp).resolve()
+        version = ".hephaera/.cache/tasks/fixture/model-to-performance/actor/take"
+        references = {}
+
+        def save(path, value):
+            file = project / path
+            file.parent.mkdir(exist_ok=True, parents=True)
+            file.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            return ref(path)
+
+        def ref(path):
+            return {"path": path, "sha256": hashlib.sha256((project / path).read_bytes()).hexdigest()}
+
+        def admit(identity, kind="input"):
+            references[identity["path"]] = dict(identity, kind=kind)
+            return identity
+
+        clock = {"rate": 24000, "length": "24000"}
+        rig = admit(save("inputs/rig.json", {
+            "schemaVersion": "bubo-face-rig/v1", "rigFingerprint": "c" * 64,
+            "channels": [{"id": "lid-left", "region": "upper-face", "neutral": 0.15, "minimum": 0, "maximum": 1,
+                          "target": {"kind": "shapeKeyWeight", "object": "Face", "name": "Wink_L"}}]}))
+        track = admit(save("inputs/track.json", {
+            "schemaVersion": "bubo-face-track/v1", "kind": "authored", "clock": clock,
+            "channels": [{"id": "lid-left", "neutral": 0, "keys": [
+                {"tick": "6000", "value": 0}, {"tick": "6001", "value": 0.65}, {"tick": "10000", "value": 0}]}]}))
+        recipe_value = {"schemaVersion": "bubo-performance-recipe/v1", "mode": "directed",
+                        "clock": clock, "frameRate": {"numerator": 60, "denominator": 1},
+                        "rig": rig, "sources": [{"track": track}]}
+        recipe = admit(save("inputs/recipe.json", recipe_value))
+        policy = admit(save("inputs/style.json", {"fixture": True}), "policy")
+        context = {
+            "schemaVersion": "bubo-host-context/v1", "projectRoot": str(project), "task": "fixture",
+            "roots": {"state": version, "staging": "stage", "tools": [], "inputs": ["inputs"], "outputs": []},
+            "policy": {"pipeline": "BLENDER", "styleSha256": policy["sha256"],
+                       "engine": {"effectiveEngine": "THREEJS", "selectionSource": "default",
+                                  "contractSha256": None, "definitionSha256": "a" * 64, "registrySha256": "b" * 64},
+                       "libraries": []},
+            "tools": [], "budgets": {"timeoutSeconds": 30, "maxLogBytes": 1048576},
+            "permissions": {"promotion": False, "provisioning": False},
+        }
+
+        def invoke(operation, *, expected=None, extra=(), raw=None, **kwargs):
+            identity = save("inputs/request.json", dict(schemaVersion="bubo-performance-request/v1",
+                                                        operation=operation, requestId="fixture-" + operation, **kwargs))
+            if raw is not None:
+                (project / identity["path"]).write_text(raw, encoding="utf-8")
+                identity = ref(identity["path"])
+            admit(identity)
+            host = save("context.json", dict(context, references=list(references.values())))
+            result = run("model-to-performance", operation, "--api-version", "2", "--root", str(project),
+                         "--host-context", host["path"], "--request", identity["path"], *extra, expected=expected)
+            if not expected:
+                assert result["operation"] == operation and result["workflow"] == "model-to-performance"
+                assert result["hostContextSha256"] == host["sha256"] and result["requestSha256"] == identity["sha256"]
+                assert result["requestId"] == "fixture-" + operation
+                return result["data"]
+
+        assert invoke("setup")["provisioning"] is False
+        invoke("setup", extra=("--execute",), expected="Unknown or inapplicable option")
+        invoke("setup", extra=("--blender", "unregistered"), expected="Unknown or inapplicable option")
+        invoke("setup", raw='{"schemaVersion":"bubo-performance-request/v1","operation":"setup","operation":"setup","requestId":"fixture-setup"}',
+               expected="Duplicate performance JSON property")
+        no_local = {"wav": track, "authorization": track, "installation": track, "terms": track,
+                    "map": track, "clock": clock, "playableStart": "0", "playableEnd": "24000"}
+        invoke("speech", speech=no_local, expected="explicit full-art LOCAL media policy")
+        invoke("setup", speech=no_local, expected="operation-inapplicable fields")
+        invoke("init", recipe=recipe, output=version.replace("/fixture/", "/another/"), expected="actual task")
+        assert not (project / version).exists()
+        init = invoke("init", recipe=recipe, output=version)
+        manifest = admit(init["manifest"])
+        invoke("init", recipe=recipe, output=version, expected="immutable performance version already exists")
+        assert invoke("status", manifest=manifest)["stage"] == "initialized"
+        assert invoke("validate", manifest=manifest)["valid"]
+        assert invoke("inspect", manifest=manifest)["declaredCoverage"] == {"upper-face": ["lid-left"]}
+        composed = invoke("compose", manifest=manifest)
+        assert invoke("compose", manifest=manifest) == composed
+        assert ref(manifest["path"]) == manifest and ref(composed["curves"]["path"]) == composed["curves"]
+        curves_file = project / composed["curves"]["path"]
+        curves = json.loads(curves_file.read_bytes())
+        assert curves["schemaVersion"] == "bubo-performance-curves/v1"
+        assert any(key["tick"] == "6001" and key["value"] == 0.8 for key in curves["channels"][0]["keys"])
+        assert curves["channels"][0]["keys"][-1] == {"tick": "24000", "value": 0.15}
+        assert invoke("validate", manifest=manifest) == composed
+        initial_curves = curves_file.read_bytes()
+        curves_file.write_bytes(initial_curves + b"\n")
+        invoke("validate", manifest=manifest, expected="saved performance composition differs")
+        curves_file.write_bytes(initial_curves)
+        unexpected = curves_file.parent / "unexpected.json"
+        unexpected.write_text("{}")
+        invoke("validate", manifest=manifest, expected="Unexpected composition directory inventory")
+        unexpected.unlink()
+        context["policy"]["engine"]["effectiveEngine"] = "BABYLONJS"
+        invoke("status", manifest=manifest, expected="host policy or build changed")
+        context["policy"]["engine"]["effectiveEngine"] = "THREEJS"
+        context["roots"]["state"] = version.rsplit("/", 1)[0]
+        altered = dict(recipe, sha256="0" * 64)
+        invoke("init", recipe=altered, output=version + "-2", expected="Performance reference digest changed")
+        assert not (project / (version + "-2")).exists()
+        successor = invoke("init", recipe=recipe, output=version + "-2", parentManifest=manifest)
+        assert successor["manifest"] != manifest and ref(manifest["path"]) == manifest
+        long_clock = {"rate": 24000, "length": str(24000 * 601)}
+        original_track = json.loads((project / track["path"]).read_bytes())
+        long_track = admit(save("inputs/long-track.json", {**original_track, "clock": long_clock}))
+        long_recipe = admit(save("inputs/long-recipe.json", {**recipe_value, "clock": long_clock, "sources": [{"track": long_track}]}))
+        long_manifest = admit(invoke("init", recipe=long_recipe, output=version + "-long")["manifest"])
+        invoke("bake", manifest=long_manifest, source=track, blender=str(cli), authorization=track,
+               rigReview=track, expected="Blender performance profile permits at most 600 seconds")
+        assert not (project / "stage").exists(), "An oversized CPU-only recipe must not start a Blender attempt."
+        print("PASS: protected performance CLI, immutable directed composition, and revision identity.")
+
+        if options.blender is not None:
+            native_fixture(options.blender.resolve(), project, context, references, admit, save, ref, invoke)
+        else:
+            print("NOT RUN: protected Blender 4.5 production path requires --blender with an exact local executable.")
+
+
+def native_fixture(blender, project, context, references, admit, save, ref, invoke):
+    assert blender.is_file(), "An exact local Blender 4.5 LTS executable is required."
+    prefix = "native-inputs"
+    state = ".hephaera/.cache/tasks/fixture/model-to-performance/smith/line"
+    source_path = prefix + "/smith.blend"
+    references.clear()
+    context["roots"]["state"] = state
+    context["roots"]["staging"] = "native-staging"
+    context["roots"]["inputs"] = ["inputs", prefix]
+    context["budgets"]["timeoutSeconds"] = 120
+    context["tools"] = [{"path": str(blender), "sha256": hashlib.sha256(blender.read_bytes()).hexdigest(), "kind": "blender"}]
+    _ = admit(ref("inputs/style.json"), "policy")
+    (project / prefix).mkdir()
+
+    def execute(script, *args):
+        subprocess.run([str(blender), "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
+                        "--python-exit-code", "1", "--python", str(ROOT / "resources/model-to-performance" / script),
+                        "--", *map(str, args)], cwd=project, check=True, capture_output=True, timeout=120)
+
+    execute("fixtures/rigs/create_actor.py", "--output", project / source_path)
+    source = admit(ref(source_path))
+    calibration = save(prefix + "/calibration-job.json", {"schemaVersion": "bubo-performance-blender-job/v1",
+                       "operation": "inspect", "root": str(project), "input": source, "outputDir": prefix + "/calibration"})
+    execute("blender/performance.py", "--job", project / calibration["path"])
+    inspection = json.loads((project / prefix / "calibration/inspection.json").read_bytes())
+    rig = admit(save(prefix + "/rig.json", {
+        "schemaVersion": "bubo-face-rig/v1", "rigFingerprint": inspection["rigFingerprint"],
+        "channels": [
+            {"id": "blink.left", "region": "upper-face", "target": {"kind": "shapeKeyWeight", "object": "SmithFace", "name": "BlinkLeft"},
+             "neutral": .075, "minimum": 0, "maximum": 1},
+            {"id": "jaw.open", "region": "articulation", "target": {"kind": "boneRotation", "object": "SmithRig", "name": "Jaw", "axis": [1, 0, 0]},
+             "neutral": 0, "minimum": 0, "maximum": 1},
+        ]}))
+    clock = {"rate": 24000, "length": "48000"}
+    track = admit(save(prefix + "/track.json", {
+        "schemaVersion": "bubo-face-track/v1", "kind": "authored", "clock": clock,
+        "channels": [{"id": channel, "neutral": 0,
+                      "keys": [{"tick": tick, "value": value} for tick, value in zip(("0", "24000", "48000"), (0, peak, 0))]}
+                     for channel, peak in (("blink.left", .7), ("jaw.open", .3))]}))
+    recipe = admit(save(prefix + "/recipe.json", {
+        "schemaVersion": "bubo-performance-recipe/v1", "mode": "directed", "clock": clock,
+        "frameRate": {"numerator": 60, "denominator": 1}, "rig": rig, "sources": [{"track": track}]}))
+    grant = {"schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture",
+             "purpose": "model-to-performance", "scope": "rig-authoring", "source": source, "authorized": True,
+             "expiresAt": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}
+    authorized = admit(save(prefix + "/rights.json", grant), "rights")
+    expired = admit(save(prefix + "/expired.json", {**grant, "expiresAt": "2000-01-01T00:00:00Z"}), "rights")
+    manifest = admit(invoke("init", recipe=recipe, output=state)["manifest"])
+    args = {"manifest": manifest, "source": source, "blender": str(blender), "authorization": authorized}
+    invoke("prepare-rig", **{**args, "authorization": expired}, expected="authorization expired")
+    assert not (project / "native-staging").exists()
+    prepared = invoke("prepare-rig", **args)
+    assert prepared == invoke("prepare-rig", **args)
+    assert prepared["rigFingerprint"] == inspection["rigFingerprint"] and prepared["stage"] == "rig-inspected"
+    assert invoke("status", manifest=manifest)["stage"] == "rig-inspected"
+    subject = prepared["review"]["subject"]
+    # Synthetic receipt exercises validation; this context has no production promotion permission.
+    review = {"kind": "rig", "human": False, "decision": "approved", "reviewer": "fixture-independent",
+              "fingerprint": prepared["inspection"]["sha256"], "reason": "Synthetic envelope validation fixture.",
+              "modelReview": {"schemaVersion": "hephaera-model-review/v1", "subject": subject, "summary": "Fixture.",
+                              "reviewer": {"id": "fixture-independent", "mode": "higher-effort", "model": "fixture", "effort": "high"},
+                              "workers": [{"id": "fixture-author", "model": "fixture", "effort": "medium"}],
+                              "verdict": "pass", "findings": []}}
+    accepted = admit(save(prefix + "/review.json", review), "review")
+    human = admit(save(prefix + "/human.json", {**review, "human": True}), "review")
+    invoke("bake", **args, rigReview=human, expected="independent model rig decision")
+    invoke("compose", manifest=manifest)
+    baked = invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle")
+    assert baked["stage"] == "baked" and baked["valid"]
+    assert baked == invoke("export", manifest=manifest) == invoke("verify-package", manifest=manifest)
+    assert ref(source_path) == source and ref(manifest["path"]) == manifest
+    package_path = project / baked["package"]["path"]
+    package = json.loads(package_path.read_bytes())
+    assert package["schemaVersion"] == "hephaera-performance-package/v1" and package["clock"] == clock
+    assert "audio" not in package and package["rigFingerprint"] == inspection["rigFingerprint"]
+    assert {entry["primitive"] for entry in package["channels"] if entry["id"] == "blink.left"} == {0, 1}
+    verification = json.loads((project / baked["verification"]["path"]).read_bytes())
+    assert verification["freshImport"] and verification["metrics"]["bodyPreserved"] and "curves" in verification
+    verification_path = project / baked["verification"]["path"]
+    receipt_path = project / baked["bakeReceipt"]["path"]
+    original_verification = verification_path.read_bytes()
+    original_receipt = receipt_path.read_bytes()
+    verification["curves"]["sha256"] = "0" * 64
+    changed_verification = save(baked["verification"]["path"], verification)
+    receipt = json.loads(original_receipt)
+    save(baked["bakeReceipt"]["path"], dict(receipt, verification=changed_verification))
+    invoke("verify-package", manifest=manifest, expected="candidate, bindings and composition")
+    verification_path.write_bytes(original_verification)
+    receipt_path.write_bytes(original_receipt)
+    surprise = package_path.parent / "private.wav"
+    surprise.write_bytes(b"unapproved content")
+    invoke("verify-package", manifest=manifest, expected="inventory contains")
+    surprise.unlink()
+    glb = package_path.parent / package["glb"]["path"]
+    with glb.open("ab") as stream:
+        stream.write(b"tamper")
+    invoke("verify-package", manifest=manifest, expected="Performance artifact changed")
+    print("PASS: protected Blender 4.5 inspect/bake/re-import, preserved body, and independently reverified portable output.")
+
+
+if __name__ == "__main__":
+    main()

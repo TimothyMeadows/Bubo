@@ -12,6 +12,8 @@ using MotionApplication = Hephaera.ModelAnimation.Application;
 using MotionInfrastructure = Hephaera.ModelAnimation.Infrastructure;
 using ActionApplication = Hephaera.ModelAction.Application;
 using ActionInfrastructure = Hephaera.ModelAction.Infrastructure;
+using Bubo.Performance.Application;
+using Bubo.Performance.Infrastructure;
 
 var resultOutput = Console.Out;
 var workflow = args.Length > 0 ? args[0] : "help";
@@ -23,9 +25,15 @@ if(workflow=="gpu-guardian" && operation=="run")
 }
 try
 {
+    if (args is ["model-to-performance", "--help"] or ["model-to-performance", "help"])
+    {
+        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, init, inspect, status, prepare-rig, speech, compose, bake, export, validate, verify-package. Setup is metadata-only. Composing uses explicit authored or authorized canonical tracks.");
+        return 0;
+    }
     if (args.Length == 0 || args is ["--help"] or ["help"])
     {
         resultOutput.WriteLine("bubo <proof-to-model|model-to-animation|model-to-action|blender-inspection|media|floor-plan-to-model|schematic-to-model|vfx-assets|image-to-splat> <operation> --api-version 2 --root ROOT --host-context PROJECT_JSON [--manifest PROJECT_JSON] [operation options]\nbubo capabilities --api-version 2\nimage-to-splat: inspect|validate --request JSON; setup [--request REGISTRATION_JSON --execute]; provision --request SETUP_JSON [--execute]; generate --request GENERATION_JSON; verify-package --request PACKAGE_JSON. Native Windows profile requires explicit setup, rights, generation/GPU approval and current installed closure; native qualification remains separate.\nvfx-assets: validate|inspect --package JSON; prepare --request JSON --output STAGING_DIRECTORY; verify-preparation --manifest PREPARATION_JSON. Fixed lossless PNG sheet/sequence/math masks only; no video, rendering, generation or acceptance. media: inspect [--load true], generate, setup [--execute]. Schematic: init --design JSON, doctor, preview, validate, record, build-parts, assemble, prove-motion, export --author NAME, review, status. Native steps use --blender ABSOLUTE_EXE. Assembly and export require approved explicit v2 design and current independent parts/readiness. Model-to-animation mechanical-assembly init additionally requires --handoff JSON. Explicit build/setup precedes production. Host context supplies policy, permitted roots, rights/consent, tool hashes, budgets and reviews. Results are JSON on stdout; logs use stderr. No host instruction loading, implicit installation, provider fallback or automatic asset acceptance.");
+        resultOutput.WriteLine("bubo model-to-performance --help");
         return 0;
     }
     var capability = workflow == "capabilities";
@@ -49,6 +57,30 @@ try
         throw new InvalidOperationException("Local-media context cannot execute an asset workflow or inspection");
     if (options.TryGetValue("task", out var requestedTask) && requestedTask != context.TaskId)
         throw new InvalidOperationException("Task conflicts with host context");
+    if (workflow == "model-to-performance")
+    {
+        using var performanceCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(context.TimeoutSeconds));
+        ConsoleCancelEventHandler cancelPerformance = (_, eventArgs) => { eventArgs.Cancel = true; performanceCancellation.Cancel(); };
+        Console.CancelKeyPress += cancelPerformance;
+        try
+        {
+            var runtimeBuild = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(capabilities["build"]!.ToJsonString())));
+            var performanceWorkspace = new Workspace(context.Root, context);
+            var performance = new PerformanceService(performanceWorkspace, context, runtimeBuild,
+                new BlenderPerformanceAuthoring(performanceWorkspace, context, new AuditedResources(AppContext.BaseDirectory, RuntimeCatalog.ExpectedSha256)),
+                new Audio2FaceSpeech(performanceWorkspace, context));
+            var performanceResult = await performance.Execute(operation,
+                options.GetValueOrDefault("request") ?? throw new InvalidOperationException("Explicit --request required"),
+                performanceCancellation.Token);
+            resultOutput.WriteLine(JsonSerializer.Serialize(new
+            {
+                schemaVersion = "bubo-execution-result/v1", apiVersion = 2, status = "succeeded", workflow, operation,
+                hostContextSha256 = context.ContextSha256, performanceResult.RequestId, performanceResult.RequestSha256, performanceResult.Data
+            }, Workspace.Json));
+            return 0;
+        }
+        finally { Console.CancelKeyPress -= cancelPerformance; }
+    }
     if (workflow == "image-to-splat")
     {
         using var inspectionCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(context.TimeoutSeconds));
@@ -279,9 +311,10 @@ static Dictionary<string,string> ParseOptions(string[] arguments, int start)
 static void ValidateOperation(string workflow, string operation, Dictionary<string,string> options)
 {
     var common = new HashSet<string>(["api-version", "root", "host-context", "manifest"], StringComparer.Ordinal);
-    if (workflow is "vfx-assets" or "image-to-splat") common.Remove("manifest");
+    if (workflow is "vfx-assets" or "image-to-splat" or "model-to-performance") common.Remove("manifest");
     string[] specific = (workflow,operation) switch
     {
+        ("model-to-performance", _) when PerformanceService.Supports(operation) => ["request"],
         ("image-to-splat", "inspect" or "validate" or "generate" or "verify-package") => ["request"],
         ("image-to-splat", "provision") => ["request","execute"],
         ("image-to-splat", "setup") => ["request","execute"],
@@ -347,7 +380,8 @@ static JsonObject Capabilities()
     return new JsonObject
     {
         ["schemaVersion"] = "bubo-capabilities/v1", ["apiVersions"] = new JsonArray(2),
-        ["workflows"] = new JsonArray("proof-to-model","model-to-animation","model-to-action","blender-inspection","media","floor-plan-to-model","schematic-to-model","vfx-assets","image-to-splat"),
+        ["workflows"] = new JsonArray("proof-to-model","model-to-animation","model-to-action","blender-inspection","media","floor-plan-to-model","schematic-to-model","vfx-assets","image-to-splat","model-to-performance"),
+        ["performance"] = PerformanceService.Capabilities(),
         ["splats"] = new JsonObject { ["phase"] = "bounded-generation-native-qualification-pending", ["pipeline"] = "LOCAL", ["backend"] = "triposplat", ["operations"] = new JsonArray("inspect","validate","setup","provision","generate","verify-package"), ["requestSchema"] = "bubo-splat-request/v1", ["artifactSchema"] = "bubo-splat-artifact/v1", ["inspectionSchema"] = "bubo-splat-inspection/v1", ["profiles"] = new JsonArray("triposplat-ply-sh0/v1"), ["generationAvailable"] = true, ["provisioningExecutionAvailable"] = true, ["requiresVerifiedInstallation"] = true, ["nativeReadinessVerified"] = false, ["supportedNativePlatforms"] = new JsonArray("win-amd64"), ["generatedPackageVerificationAvailable"] = true, ["artifactAncestryVerificationAvailable"] = false, ["renderingAvailable"] = false, ["runtimeAcceptanceAvailable"] = false },
         ["actions"] = new JsonObject { ["recipeVersions"] = new JsonArray(1,2), ["packageSchemas"] = new JsonArray("hephaera-action-package/v1","hephaera-action-package/v2"), ["effectSubjectInspection"] = true, ["effectSources"] = "complete-native-package-profile-closure", ["effectRuntimeReview"] = "selected-engine-evidence-required", ["mechanicalAssemblyActionsAvailable"] = false },
         ["vfx"] = new JsonObject { ["phase"] = "fixed-input-preparation", ["operations"] = new JsonArray("validate","inspect","prepare","verify-preparation"), ["packageSchema"] = "bubo-vfx-package/v1", ["packageSchemas"] = new JsonArray("bubo-vfx-package/v1","bubo-vfx-package/v2"), ["preparationSchema"] = "bubo-vfx-preparation/v1", ["processingProfiles"] = new JsonArray("sheet","sequence","math-mask"), ["processingAvailable"] = true, ["videoDecodingAvailable"] = false, ["hardProcessingMemoryAvailable"] = false, ["renderingAvailable"] = false, ["runtimeAcceptanceAvailable"] = false },

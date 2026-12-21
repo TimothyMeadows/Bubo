@@ -1,0 +1,329 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {fixtureGlb} from './performance-engine-fixture.mjs';
+import {readFileSync} from 'node:fs';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {bindPerformance, makeThreePerformance, prepareSealedThreePerformance, threeGltfNodeResolver} from '../resources/model-to-performance/engines/threejs-performance.mjs';
+import {createWebAudioPerformanceTransport} from '../resources/model-to-performance/engines/web-audio-performance.mjs';
+import {readPerformancePackage} from '../resources/model-to-performance/engines/performance-package.mjs';
+import {playbackBounds} from '../resources/model-to-performance/engines/performance-clock.mjs';
+
+const dependencies = process.argv[2];
+if (!dependencies) throw new Error('Pass a directory containing the host-locked three package.');
+const threeFile = name => pathToFileURL(path.resolve(dependencies, 'three', name)).href;
+const THREE = await import(threeFile('build/three.module.js'));
+const {GLTFLoader} = await import(threeFile('examples/jsm/loaders/GLTFLoader.js'));
+if (!globalThis.ProgressEvent) {
+  globalThis.ProgressEvent = class extends Event {
+    constructor(type, init) { super(type); Object.assign(this, init); }
+  };
+}
+
+function port() {
+  let playback = {state: 'paused', tick: 0};
+  const input = {
+    prepare(asset) {
+      assert.deepEqual(asset, {assetId: 'local-line', start: 120, length: 24000, rate: 24000});
+      playback = {state: 'scheduled', tick: 0};
+    },
+    play() { playback.state = 'scheduled'; },
+    pause() { playback.state = 'paused'; },
+    seek(value) { playback.tick = value; },
+    setRate(value) { input.speed = value; },
+    stop() { playback = {state: 'paused', tick: 0}; },
+    read() { return playback; },
+    advance(state, tick) { playback = {state, tick}; }
+  };
+  return input;
+}
+
+const sha = 'a'.repeat(64);
+const manifest = {
+  schemaVersion: 'bubo-performance-blender-bindings/v1',
+  rigFingerprint: sha,
+  clip: 'PerformanceFace',
+  clock: {rate: 24000, length: '24000'},
+  frameRate: {numerator: 60, denominator: 1},
+  channels: [0, 1].map(primitive => ({
+    id: 'left-wink', kind: 'shapeKeyWeight', node: 0, primitive,
+    targetIndex: 0, name: 'wink.L', neutral: 0.1, min: 0, max: 1, reduced: true
+  }))
+};
+const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} differs from ${expected}`);
+near(playbackBounds({...manifest, frameRate: 30000 / 1001}).frameDuration, 1001 / 30000);
+assert.equal(playbackBounds({...manifest, frameRate: {numerator: 30000, denominator: 1001}}).frameDuration, 1001 / 30000);
+assert.throws(() => playbackBounds({...manifest, frameRate: 240.5}), /frame duration/);
+assert.throws(() => playbackBounds({...manifest, frameRate: {numerator: 30000, denominator: 0}}), /frame duration/);
+
+async function actorFixture(audio, options = {}) {
+  const imported = await new GLTFLoader().parseAsync(fixtureGlb(), '');
+  const actor = imported.scene;
+  const face = actor.getObjectByName('Face');
+  const resolveNode = (node, primitive) => {
+    assert.equal(node, 0);
+    const object = face.children[primitive];
+    assert.equal(imported.parser.associations.get(object).primitives, primitive);
+    return object;
+  };
+  const performance = makeThreePerformance(manifest, audio ? {assetId: 'local-line', start: 120} : null, resolveNode);
+  const clip = imported.animations.find(item => item.name === 'PerformanceFace');
+  const bodyClip = imported.animations.find(item => item.name === 'BodyIdle');
+  const body = new THREE.AnimationMixer(actor);
+  body.clipAction(bodyClip).play();
+  body.setTime(0.25);
+  for (const node of face.children) node.morphTargetInfluences[1] = 0.45;
+  const args = {THREE, actor, performance, clip, rigFingerprint: sha, resolveNode, audio, ...options};
+  const controller = bindPerformance(args);
+  return {controller, actor, face, args};
+}
+
+let time = 100;
+const source = port();
+const first = await actorFixture(source, {now: () => time});
+const second = await actorFixture(null, {now: () => time});
+const a = first.controller, b = second.controller;
+const expectActor = (fixture, expected) => {
+  for (const node of fixture.face.children) {
+    near(node.morphTargetInfluences[0], expected);
+    near(node.morphTargetInfluences[1], 0.45);
+  }
+  near(fixture.actor.getObjectByName('Body').position.x, 0.1);
+};
+await a.prepare();
+await b.prepare();
+await a.play();
+a.present();
+expectActor(first, 0.1);
+source.advance('playing', 12000);
+a.present();
+expectActor(first, 0.9);
+expectActor(second, 0.1);
+await b.play();
+time += 250;
+b.present('reduced');
+expectActor(second, 0.5);
+await a.pause();
+await a.seek(6000);
+a.present();
+expectActor(first, 0.5);
+await a.setRate(1.5);
+assert.equal(source.speed, 1.5);
+await a.resume();
+source.advance('playing', 12000);
+a.present('culled');
+expectActor(first, 0.1);
+a.present();
+expectActor(first, 0.9);
+source.advance('ended', 24000);
+a.present();
+assert.equal(a.inspect().state, 'ended');
+await a.seek(6000);
+assert.deepEqual(source.read(), {state: 'paused', tick: 6000});
+a.present();
+assert.equal(a.inspect().state, 'paused');
+expectActor(first, 0.5);
+await a.resume();
+source.advance('playing', 12000);
+a.present();
+expectActor(first, 0.9);
+await a.interrupt();
+time += 50;
+a.present();
+expectActor(first, 0.5);
+time += 50;
+a.present();
+expectActor(first, 0.1);
+time += 1000;
+b.present();
+assert.equal(b.inspect().state, 'ended');
+await b.seek(6000);
+time += 400;
+b.present();
+assert.equal(b.inspect().state, 'paused');
+assert.equal(b.inspect().tick, 6000);
+expectActor(second, 0.5);
+await b.resume();
+time += 250;
+b.present();
+assert.equal(b.inspect().tick, 12000);
+expectActor(second, 0.9);
+assert.throws(() => bindPerformance(first.args), /free actor/);
+await a.dispose();
+await a.dispose();
+await b.reset();
+assert.equal(b.inspect().state, 'bound');
+await b.dispose();
+
+const delayed = port();
+let entered;
+const starting = new Promise(resolve => { entered = resolve; });
+let cancelled = false;
+delayed.play = ({signal}) => new Promise((resolve, reject) => {
+  entered();
+  signal.addEventListener('abort', () => {
+    cancelled = true;
+    reject(signal.reason);
+  }, {once: true});
+});
+const racing = await actorFixture(delayed);
+await racing.controller.prepare();
+const inFlight = assert.rejects(racing.controller.play(), /generation retired/);
+await starting;
+await racing.controller.dispose();
+await inFlight;
+assert.equal(cancelled, true);
+assert.equal(racing.controller.inspect().state, 'disposed');
+expectActor(racing, 0.1);
+assert.throws(() => bindPerformance({...racing.args, rigFingerprint: 'b'.repeat(64)}), /actor rig or clip/);
+const badMask = structuredClone(racing.args.performance);
+badMask.bindings[0].targets[0].index = 1;
+assert.throws(() => bindPerformance({...racing.args, performance: badMask}), /name or order/);
+
+let heardAt = 0;
+const audioCalls = [];
+const context = {
+  currentTime: 1,
+  state: 'running',
+  getOutputTimestamp() { return {contextTime: heardAt}; },
+  createBufferSource() {
+    return {playbackRate: {value: 1},
+      connect() {},
+      start(...args) { audioCalls.push(['start', this.playbackRate.value, ...args]); },
+      stop() { audioCalls.push(['stop']); },
+      disconnect() { audioCalls.push(['disconnect']); }
+    };
+  }
+};
+context.destination = {context};
+const audioBridge = createWebAudioPerformanceTransport({context, leadSeconds: 0, resolveBuffer: async id => {
+  assert.equal(id, 'verified');
+  return {length: 36000, sampleRate: 24000};
+}});
+const operation = {signal: new AbortController().signal};
+await audioBridge.prepare({assetId:'verified', rate:24000, start:6000, length:24000}, operation);
+audioBridge.play(operation);
+assert.deepEqual(audioCalls[0], ['start', 1, 1, 0.25, 1]);
+assert.deepEqual(audioBridge.read(), {state:'scheduled', tick:0});
+heardAt = 1.25;
+assert.deepEqual(audioBridge.read(), {state:'playing', tick:6000});
+context.currentTime = 1.5;
+audioBridge.setRate(2, operation);
+assert.deepEqual(audioCalls.at(-1), ['start', 2, 1.5, 0.5, 0.75]);
+heardAt = 1.75;
+assert.deepEqual(audioBridge.read(), {state:'playing', tick:18000});
+audioBridge.pause(operation);
+assert.deepEqual(audioBridge.read(), {state:'paused', tick:18000});
+audioBridge.seek(12000, operation);
+assert.deepEqual(audioBridge.read(), {state:'paused', tick:12000});
+audioBridge.play(operation);
+context.state = 'suspended';
+assert.equal(audioBridge.read().state, 'lost');
+audioBridge.dispose();
+assert.deepEqual(audioCalls.at(-1), ['disconnect']);
+
+const endedBridge = createWebAudioPerformanceTransport({context, leadSeconds: 0, resolveBuffer: async id => {
+  assert.equal(id, 'local-line');
+  return {length: 36000, sampleRate: 24000};
+}});
+const replay = await actorFixture(endedBridge);
+context.state = 'running';
+context.currentTime = heardAt = 10;
+await replay.controller.prepare();
+await replay.controller.play();
+context.currentTime = heardAt = 11;
+replay.controller.present();
+assert.equal(replay.controller.inspect().state, 'ended');
+const starts = () => audioCalls.filter(([event]) => event === 'start').length;
+const startsBeforeSeek = starts();
+await replay.controller.seek(6000);
+context.currentTime = heardAt = 12;
+replay.controller.present();
+assert.equal(replay.controller.inspect().state, 'paused');
+assert.equal(starts(), startsBeforeSeek);
+expectActor(replay, 0.5);
+await replay.controller.resume();
+assert.equal(starts(), startsBeforeSeek + 1);
+assert.deepEqual(audioCalls.at(-1), ['start', 1, 12, 0.255, 0.75]);
+context.currentTime = heardAt = 12.25;
+replay.controller.present();
+expectActor(replay, 0.9);
+context.state = 'suspended';
+replay.controller.present();
+assert.equal(replay.controller.inspect().state, 'ended');
+expectActor(replay, 0.1);
+await replay.controller.seek(6000);
+context.state = 'running';
+assert.equal(starts(), startsBeforeSeek + 1);
+assert.deepEqual(endedBridge.read(), {state: 'paused', tick: 6000});
+await replay.controller.dispose();
+endedBridge.dispose();
+console.log('PASS: real GLTFLoader GLB, split primitive masks, two actors, playback and stale bindings. Web Audio output-timing port exercised with a deterministic context fixture.');
+
+if (process.argv[3] || process.argv[4]) {
+  if (!process.argv[3] || !process.argv[4]) throw new Error('Pass both diagnostic GLB and binding JSON.');
+  const resources = {'bindings.json': readFileSync(process.argv[4]), 'performance.glb': readFileSync(process.argv[3])};
+  const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+  const ref = name => ({path: name, sha256: sha256(resources[name]), bytes: resources[name].byteLength});
+  const metadata = JSON.parse(resources['bindings.json']);
+  resources['package.json'] = Buffer.from(JSON.stringify({
+    schemaVersion:'hephaera-performance-package/v1', clip:metadata.clip, clock:metadata.clock,
+    rigFingerprint:metadata.rigFingerprint, channels:metadata.channels,
+    glb:ref('performance.glb'), bindings:ref('bindings.json')
+  }));
+  const request = {inventory:Object.keys(resources), read:name => resources[name], packageSha256:sha256(resources['package.json'])};
+  const {sealed, bindings:binding, glb} = await readPerformancePackage(request);
+  await assert.rejects(readPerformancePackage({...request, inventory:[...request.inventory, 'private.wav']}), /inventory/);
+  await assert.rejects(readPerformancePackage({...request, packageSha256:'0'.repeat(64)}), /digest/);
+  await assert.rejects(readPerformancePackage({
+    ...request,
+    read(name) {
+      if (name !== 'performance.glb') return resources[name];
+      const changed = Buffer.from(resources[name]);
+      changed[0] = 0;
+      return changed;
+    }
+  }), /digest/);
+  const imported = await new GLTFLoader().parseAsync(glb, '');
+  const resolve = threeGltfNodeResolver(imported);
+  assert.throws(() => prepareSealedThreePerformance({...sealed, clip:'other'}, binding, resolve), /different performances/);
+  assert.throws(() => prepareSealedThreePerformance({...sealed, audio:{assetId:'line', playableStart:1, playableEnd:2}}, binding, resolve),
+    /interval/);
+  const clip = imported.animations.find(item => item.name === binding.clip);
+  const bodyClip = imported.animations.find(item => item.name === binding.bodyClip);
+  const body = new THREE.AnimationMixer(imported.scene);
+  body.clipAction(bodyClip).play();
+  body.setTime(0.25);
+  const bodyNode = imported.scene.getObjectByName('HandR');
+  const bodyPosition = bodyNode.position.toArray();
+  let elapsed = 0;
+  const performance = prepareSealedThreePerformance(sealed, binding, resolve);
+  const player = bindPerformance({
+    THREE, actor:imported.scene, clip, performance, rigFingerprint:binding.rigFingerprint, resolveNode:resolve,
+    now: () => elapsed
+  });
+  await player.prepare();
+  await player.play();
+  const wink = binding.channels.find(channel => channel.name === 'BlinkLeft');
+  const opposite = binding.channels.find(channel => channel.name === 'BlinkRight');
+  const jaw = binding.channels.find(channel => channel.kind === 'boneRotation');
+  const winkMesh = resolve(wink.node, wink.primitive), oppositeMesh = resolve(opposite.node, opposite.primitive);
+  const jawBone = resolve(jaw.node);
+  const rest = new THREE.Quaternion().fromArray(jaw.neutralQuaternion).normalize();
+  let largestWink = 0, asymmetry = 0, jawTravel = 0;
+  for (elapsed = 0; elapsed <= clip.duration * 1000; elapsed += 1000 / 60) {
+    player.present();
+    largestWink = Math.max(largestWink, winkMesh.morphTargetInfluences[wink.targetIndex]);
+    asymmetry = Math.max(asymmetry, winkMesh.morphTargetInfluences[wink.targetIndex] - oppositeMesh.morphTargetInfluences[opposite.targetIndex]);
+    jawTravel = Math.max(jawTravel, rest.angleTo(jawBone.quaternion));
+    assert.deepEqual(bodyNode.position.toArray(), bodyPosition);
+  }
+  assert.ok(asymmetry > 0.3 && largestWink > 0.4 && jawTravel > 0.15,
+    'Imported authored tracks did not preserve the wink and jaw motion.');
+  await player.dispose();
+  near(jawBone.quaternion.angleTo(rest), 0);
+  near(winkMesh.morphTargetInfluences[wink.targetIndex], wink.neutral);
+  body.stopAllAction();
+  body.uncacheRoot(imported.scene);
+  console.log('PASS: Blender GLB retained asymmetric facial weights, local jaw motion, exact neutral and the separately sampled body clip.');
+}

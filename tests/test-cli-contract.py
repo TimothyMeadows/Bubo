@@ -40,6 +40,13 @@ def main():
     capabilities=invoke(['capabilities','--api-version','2'])
     check(capabilities['apiVersions']==[2] and {b['id'] for b in capabilities['mediaBackends']}=={'flux-schnell','stable-audio-open','ace-step-turbo','qwen3-tts-customvoice','qwen3-tts-base'},'API and implemented direct-media capability identities')
     check('media' in capabilities['workflows'] and all(b['maximumBatch']==4 for b in capabilities['mediaBackends']),'media workflow advertises finite backend batches')
+    performance = capabilities['performance']
+    check('model-to-performance' in capabilities['workflows']
+          and {'compose', 'prepare-rig', 'bake', 'verify-package'} <= set(performance['operations'])
+          and performance['schemaVersions']['package'] == 'hephaera-performance-package/v1',
+          'additive performance operations and package identity')
+    check({'Bubo.Performance.Domain.dll', 'Bubo.Performance.Application.dll', 'Bubo.Performance.Infrastructure.dll'}
+          <= set(capabilities['build']['assemblies']), 'performance assemblies have exact build identities')
     check(all(len(value)==64 for value in capabilities['build']['assemblies'].values()),'all shipped assemblies have build identities')
     old_api=invoke(['capabilities','--api-version','1'],'Explicit --api-version 2')
     check(old_api['apiVersion']==2,'API1 rejection identifies current execution API2')

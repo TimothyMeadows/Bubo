@@ -1,0 +1,232 @@
+"""Local-only GNM v4 adapters. The caller owns installation, rights and process limits."""
+
+from dataclasses import dataclass
+from itertools import groupby
+from pathlib import Path
+
+from track import (
+    EXPRESSION_DIMENSION, EXPRESSION_LABELS, LANDMARK_COUNT, MAX_FRAMES, OPENXR_DIMENSION,
+    SOURCE_REVISION, Observation, authored_pose_track, bind_names, capture_track, checked_number,
+    checked_ticks, master_ticks, validate_clock,
+)
+
+
+MAX_SHOT_FRAMES = 240
+MAX_CAPTURE_BYTES = 512 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class CaptureFrame:
+    pts: int
+    shot: str
+    roi: tuple[float, float, float, float] | None
+
+
+def local_file(path, suffix):
+    path = Path(path)
+    if not path.is_absolute() or path.suffix != suffix or path.is_symlink() or not path.is_file():
+        raise ValueError("GNM requires an admitted local model file of the declared type.")
+    return str(path)
+
+
+def checkpoint_dir(path):
+    path = Path(path)
+    if not path.is_absolute() or path.is_symlink() or not path.is_dir():
+        raise ValueError("GNM requires an admitted local checkpoint directory.")
+    local_file(path / "metadata.json", ".json")
+    return str(path)
+
+
+def load_basis_and_mapper(head_basis, mapper_file):
+    from gnm import gnm_specs
+    from gnm.shape import gnm_numpy
+    from gnm.shape.conversion.openxr.pca_to_openxr import expression_mapper
+
+    gnm_head = gnm_numpy.GNM.from_custom_file(local_file(head_basis, ".npz"))
+    model = Path(local_file(mapper_file, ".tflite"))
+    local_file(model.with_name("metadata.json"), ".json")
+    mapper = expression_mapper.ExpressionMapper.from_path(str(model), gnm_version=gnm_specs.GNMMajorVersion.V4)
+    metadata = mapper.metadata
+    if (gnm_head.major_version != gnm_specs.GNMMajorVersion.V4 or gnm_head.variant.name != "HEAD"
+            or mapper.input_dimension != EXPRESSION_DIMENSION or mapper.output_dimension != OPENXR_DIMENSION
+            or metadata is None or metadata.gnm_shape_version.name != "V4_0"
+            or tuple(gnm_head.expression_names) != tuple(metadata.input_expression_names)):
+        raise ValueError("Installed GNM Head and OpenXR mapper must use the same full v4.0 expression basis.")
+    names = tuple(metadata.output_expression_names)
+    if len(names) != OPENXR_DIMENSION or len(set(names)) != OPENXR_DIMENSION:
+        raise ValueError("The OpenXR mapper did not declare all 68 unique output names.")
+    return gnm_head, mapper, names
+
+
+def sample_pose(head_basis, mapper_file, decoder_file, *, label, seed, bindings, cue, rate, length):
+    """Run the semantic decoder once with an explicit seed and build an authored source."""
+    import numpy as np
+    from gnm.shape import semantic_sampler
+
+    validate_clock(rate, length)
+    if label not in EXPRESSION_LABELS or type(seed) is not int or not 0 <= seed < 2**64:
+        raise ValueError("Select a supported GNM semantic pose and an unsigned 64-bit seed.")
+    _, mapper, names = load_basis_and_mapper(head_basis, mapper_file)
+    bind_names(names, bindings)
+    sampler = semantic_sampler.ExpressionSampler.from_custom_file(local_file(decoder_file, ".npz"))
+    labels = tuple(name.upper() for name in sampler.expression_names)
+    if labels != EXPRESSION_LABELS:
+        raise ValueError("The semantic decoder labels differ from the pinned GNM contract.")
+    coefficients = sampler.sample_expression(semantic_sampler.Expression[label], num_samples=1,
+                                             rng=np.random.default_rng(seed))
+    if coefficients.shape != (1, EXPRESSION_DIMENSION) or not np.isfinite(coefficients).all():
+        raise ValueError("GNM semantic output does not match the selected full Head basis.")
+    weights = mapper(coefficients)
+    if weights.shape != (1, OPENXR_DIMENSION):
+        raise ValueError("GNM mapper returned an unexpected output layout.")
+    track = authored_pose_track(names, bindings, tuple(float(weight) for weight in weights[0]), cue,
+                                rate=rate, length=length)
+    return track, {"sourceRevision": SOURCE_REVISION, "label": label, "seed": str(seed),
+                   "basis": "full-head-v4.0", "dimensions": EXPRESSION_DIMENSION,
+                   "coefficients": coefficients[0].tolist(), "eyesObserved": False}
+
+
+def source_rois(frames, width, height, mirrored):
+    """Resolve explicitly selected boxes into the oriented, anatomically unmirrored frame."""
+    if type(mirrored) is not bool:
+        raise ValueError("The capture orientation must explicitly declare mirroring.")
+    boxes, selected = [], []
+    for frame in frames:
+        if frame.roi is None:
+            boxes.append((0.0, 0.0, float(width), float(height)))
+            selected.append(False)
+            continue
+        if len(frame.roi) != 4:
+            raise ValueError("Each frame permits one prepared performer ROI or an explicit loss.")
+        x1, y1, x2, y2 = frame.roi
+        x1, x2 = (checked_number(value, 0, width) for value in (x1, x2))
+        y1, y2 = (checked_number(value, 0, height) for value in (y1, y2))
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            raise ValueError("A selected performer ROI has no usable area.")
+        boxes.append((width - x2, y1, width - x1, y2) if mirrored else (x1, y1, x2, y2))
+        selected.append(True)
+    return boxes, selected
+
+
+def fit_shot(images, boxes, selected, head, landmark_model, gmr_model):
+    import numpy as np
+    from gnm.prediction.fitter import bounding_box, collection, first_order_fitter, forward, parameters
+    from gnm.prediction.fitter.losses import face_losses
+    from gnm.prediction.fitter.processors import box, gmr, image_io, intrinsics, landmark_weights
+    from gnm.prediction.fitter.processors import landmarks, pipeline, pnp_initializer
+    from gnm.prediction.fitter.scenarios import collection_builder, presets, scenario
+    from gnm.shape import gnm_jax
+
+    model = gnm_jax.GNM.from_gnm(head)
+    prepared_boxes = bounding_box.BoundingBox.create(
+        xyxy=np.asarray(boxes, dtype=np.float32), mask=np.asarray(selected, dtype=bool).reshape(1, -1, 1))
+    builder = collection_builder.CollectionBuilder.from_scenario(
+        scenario.Scenario.SINGLE_PERSON_VIDEO, gnm_np=head,
+        image_processor=image_io.ImageProcessor.from_images(list(images)))
+    fitter = first_order_fitter.FirstOrderFitter(
+        stages=presets.video_preset(),
+        forward_fn=lambda parameters, collection: forward.landmark_fitting_forward(
+            gnm_jnp=model, parameters=parameters, collection=collection),
+        losses=face_losses.build_face_loss(gnm_np=head), verbose=False)
+    steps = pipeline.ProcessorPipeline(processors=(
+        builder.processors[0], box.ConstantBoxProcessor.create(prepared_boxes),
+        landmarks.DenseLandmarksProcessor(model=landmark_model, refinement_steps=1),
+        *builder.processors[1:], landmark_weights.OutOfFrameWeightsProcessor(),
+        intrinsics.IntrinsicsFromImageSizeProcessor(), gmr.GMRProcessor(model=gmr_model, gnm_np=head),
+        pnp_initializer.GNMPnPInitializer(gnm_np=head), fitter,
+    ))
+    observed, fitted = steps.process(collection.Collection(), parameters.FittingParameters())
+    valid = np.asarray(observed.landmark_mask)
+    precision = np.asarray(observed.weights)
+    if (valid.shape != (1, len(images), 1, LANDMARK_COUNT) or precision.shape != valid.shape
+            or not np.isfinite(precision).all()):
+        raise ValueError("GNM did not return finite 729-landmark observation weights for this take.")
+    expression = np.asarray(fitted.gnm.expression.value)
+    rotations = np.asarray(fitted.gnm.rotations.value)
+    if (expression.shape != (1, len(images), 1, EXPRESSION_DIMENSION)
+            or rotations.shape != (1, len(images), 1, head.num_joints, 3)):
+        raise ValueError("GNM did not return the expected single-performer Head sample layout.")
+    return expression[0, :, 0], rotations[0, :, 0], (valid & (precision > 0))[0, :, 0].sum(axis=-1)
+
+
+def fit_capture(images, frames, head_basis, mapper_file, glr_checkpoint, gmr_checkpoint, *,
+                bindings, rate, length, timebase, origin, offset, mirrored, accelerator,
+                glr_preset, minimum_landmarks, capture_eyes, maximum_gap_ms=80):
+    """Fit staged RGB frames and selected ROIs. Decoder, scope and model digests are host inputs."""
+    import numpy as np
+    from gnm.prediction import gnm_loader
+    from gnm.prediction.predictors import gmr, landmarks
+    from gnm.shape.conversion.openxr.pca_to_openxr import eye_look_converter
+
+    validate_clock(rate, length)
+    if (not isinstance(images, np.ndarray) or images.dtype != np.uint8 or images.ndim != 4
+            or images.shape[-1] != 3 or images.nbytes > MAX_CAPTURE_BYTES
+            or not 1 <= len(images) == len(frames) <= MAX_FRAMES or min(images.shape[1:3]) < 2):
+        raise ValueError("Expected bounded, prepared source RGB frames without embedded audio.")
+    if (accelerator not in {"cpu", "gpu"} or glr_preset not in {"edge_xxs", "vit_large"}
+            or type(minimum_landmarks) is not int or not LANDMARK_COUNT // 2 <= minimum_landmarks <= LANDMARK_COUNT
+            or type(capture_eyes) is not bool or type(maximum_gap_ms) is not int or not 0 <= maximum_gap_ms <= 80):
+        raise ValueError("Select a valid capture profile with explicit acceleration and visibility limits.")
+    if any(not isinstance(frame, CaptureFrame) for frame in frames):
+        raise ValueError("Capture fitting needs exactly one authorized prepared ROI per frame.")
+    order = sorted(range(len(frames)), key=lambda index: checked_ticks(frames[index].pts))
+    ordered = [frames[index] for index in order]
+    ticks = [master_ticks(frame.pts, origin, timebase, rate, offset) for frame in ordered]
+    if ticks[0] < 0 or ticks[-1] >= length or any(right <= left for left, right in zip(ticks, ticks[1:])):
+        raise ValueError("Capture positions collapse, repeat or fall outside the playable interval.")
+    height, width = images.shape[1:3]
+    boxes, selected = source_rois(ordered, width, height, mirrored)
+    if not any(selected):
+        raise ValueError("No selected performer is visible in the prepared capture.")
+    shots = [(shot, list(indices)) for shot, indices in groupby(range(len(ordered)), lambda index: ordered[index].shot)]
+    if (len({shot for shot, _ in shots}) != len(shots) or any(len(indices) > MAX_SHOT_FRAMES for _, indices in shots)):
+        raise ValueError("A shot must be contiguous and at most 240 frames in the initial fitter profile.")
+
+    head, mapper, names = load_basis_and_mapper(head_basis, mapper_file)
+    bind_names(names, bindings)
+    gnm_loader.register_fitter_vertex_groups(head)
+    landmark_model = landmarks.LandmarkModel.from_custom_dir(checkpoint_dir(glr_checkpoint), accelerator=accelerator)
+    gmr_model = gmr.GMRModel.from_custom_dir(checkpoint_dir(gmr_checkpoint), accelerator=accelerator,
+                                            signature="inference_with_camera_to_image")
+    if landmark_model.num_landmarks != LANDMARK_COUNT:
+        raise ValueError("The selected GLR checkpoint must supply the full 729-landmark layout.")
+    joint_names = tuple(head.joint_names)
+    eyes = (joint_names.index("left_eye"), joint_names.index("right_eye")) if (
+        capture_eyes and joint_names.count("left_eye") == joint_names.count("right_eye") == 1) else None
+    eye_mapper = eye_look_converter.EyeLookConverter(names) if eyes is not None else None
+
+    observations, counts = [], []
+    for shot, indices in shots:
+        sample_frames = [ordered[index] for index in indices]
+        sample_selection = [selected[index] for index in indices]
+        if not any(sample_selection):
+            observations.extend(Observation(frame.pts, shot, None) for frame in sample_frames)
+            counts.extend((frame.pts, 0) for frame in sample_frames)
+            continue
+        inputs = images[[order[index] for index in indices]]
+        if mirrored:
+            inputs = np.ascontiguousarray(inputs[:, :, ::-1])
+        expression, rotations, landmarks_valid = fit_shot(
+            inputs, [boxes[index] for index in indices], sample_selection, head, landmark_model, gmr_model)
+        for index, frame in enumerate(sample_frames):
+            count = int(landmarks_valid[index])
+            counts.append((frame.pts, count))
+            if not sample_selection[index] or count < minimum_landmarks or not np.isfinite(expression[index]).all():
+                observations.append(Observation(frame.pts, shot, None))
+                continue
+            weights = mapper(expression[index])
+            eye_valid = eyes is not None and np.isfinite(rotations[index, list(eyes)]).all()
+            if eye_valid:
+                left, right = eyes
+                weights = eye_mapper(weights, rotations[index, left], rotations[index, right])
+            if weights.shape != (OPENXR_DIMENSION,):
+                raise ValueError("The capture mapper returned an unexpected output layout.")
+            observations.append(Observation(frame.pts, shot, tuple(float(weight) for weight in weights), bool(eye_valid)))
+
+    track, masks = capture_track(observations, names, bindings, rate=rate, length=length, timebase=timebase,
+                                 origin=origin, offset=offset, gap_ms=maximum_gap_ms)
+    return track, {"sourceRevision": SOURCE_REVISION, "preset": glr_preset, "accelerator": accelerator,
+                   "basis": "full-head-v4.0", "camera": "estimated-from-source-frame-size",
+                   "headMotion": "unavailable", "capturesAudio": False, "eyesObserved": any(
+                       frame.observed_eyes for frame in observations), "visibility": masks,
+                   "validLandmarkCounts": [[str(pts), count] for pts, count in counts]}

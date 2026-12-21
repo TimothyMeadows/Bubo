@@ -1,0 +1,286 @@
+using System.Text.Json.Nodes;
+using Bubo.Host;
+using Bubo.Performance.Domain;
+using Hephaera.AssetProduction;
+using HostExecutionContext = Bubo.Host.HostExecutionContext;
+
+namespace Bubo.Performance.Application;
+
+public sealed partial class PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
+    IPerformanceAuthoring authoring, IPerformanceSpeech speech)
+{
+    const string ManifestName = "manifest.json";
+    const string CompositionDirectory = "composition";
+    const string CurvesName = "curves.json";
+    const string CompositionName = "receipt.json";
+    const string ManifestSchema = "bubo-performance-manifest/v1";
+    const string CompositionSchema = "bubo-performance-composition/v1";
+
+    public static bool Supports(string operation) => PerformanceRequests.Operations.Contains(operation);
+
+    public static JsonObject Capabilities() => new()
+    {
+        ["schemaVersions"] = new JsonObject
+        {
+            ["request"] = "bubo-performance-request/v1", ["recipe"] = "bubo-performance-recipe/v1",
+            ["manifest"] = ManifestSchema, ["rig"] = "bubo-face-rig/v1", ["track"] = "bubo-face-track/v1",
+            ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema
+        },
+        ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
+        ["backends"] = new JsonArray(new JsonObject
+        {
+            ["id"] = "audio2face-3d-regression", ["operation"] = "speech", ["installed"] = false,
+            ["verified"] = false, ["smokeTested"] = false, ["qualified"] = false,
+            ["requires"] = "Explicit local installation and terms, selected auditable WAV, CUDA 12.8–12.9 and TensorRT 10.13–10.x."
+        }),
+        ["importedTrackModes"] = new JsonArray(Mixer.Modes.Select(static mode => (JsonNode?)JsonValue.Create(mode)).ToArray()),
+        ["requiredFeatures"] = new JsonArray("full-art-host-context", "immutable-performance-inputs", "signed-decimal-ticks"),
+        ["platformLimits"] = new JsonObject
+        {
+            ["cpuComposition"] = true, ["blenderTool"] = "4.5 LTS", ["blenderQualified"] = false,
+            ["nativeInferenceQualified"] = false, ["liveQualified"] = false,
+            ["blenderMaxDurationSeconds"] = NativeDurationSeconds, ["blenderMaxCurveKeys"] = NativeCurveKeyLimit,
+            ["portableMaxBindings"] = PortableBindingLimit
+        }
+    };
+
+    public async Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation)
+    {
+        if (context.InspectionOnly || context.MediaOnly || !Mixer.IsDigest(buildSha256))
+            throw new InvalidOperationException("Performance requires full art host context and an exact runtime build.");
+        var engine = context.Engine;
+        foreach (var field in new[] { "definitionSha256", "registrySha256" }.Concat(
+            engine["selectionSource"]?.GetValue<string>() == "default" ? [] : ["contractSha256"]))
+            if (engine[field] is not JsonValue value || !value.TryGetValue<string>(out var hash) || !Mixer.IsDigest(hash))
+                throw new InvalidOperationException("Performance requires a current resolved engine " + field + ".");
+        cancellation.ThrowIfCancellationRequested();
+        var registered = context.HashReference(requestPath, "input");
+        var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestPath, 65_536);
+        if (request.Identity.Sha256 != registered)
+            throw new InvalidOperationException("Performance dispatch request changed after protected admission.");
+        PerformanceRequests.Validate(request.Value, operation);
+        var data = operation switch
+        {
+            "doctor" or "setup" => Diagnostics(operation),
+            "speech" => await GenerateSpeech(request.Value, cancellation),
+            "init" => Initialize(request.Value, cancellation),
+            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "bake" or "export" or "verify-package" =>
+                await ExecuteStage(request.Value, cancellation),
+            _ => throw new InvalidOperationException("Unsupported performance operation.")
+        };
+        return new PerformanceExecution<object>(request.Value.RequestId, request.Identity.Sha256, data);
+    }
+
+    object Diagnostics(string operation) => new
+    {
+        operation, task = context.TaskId, status = "available", cpuComposition = true,
+        engine = context.Engine["effectiveEngine"]?.GetValue<string>(), pipeline = context.Pipeline,
+        nativeProviders = new[]
+        {
+            new { id = "gnm-head", qualified = false, requirement = "Verified pinned source, weights, applicable terms and local worker." },
+            new { id = "gnm-prediction", qualified = false, requirement = "Verified pinned source, weights, local worker and authorized single-performer take." },
+            new { id = "audio2face-3d", qualified = false, requirement = "Verified pinned SDK, compatible CUDA/TensorRT installation, model and authorized recording." }
+        },
+        provisioning = false, capabilities = Capabilities()
+    };
+
+    object Initialize(PerformanceRequest request, CancellationToken cancellation)
+    {
+        var directory = request.Output!;
+        var (asset, version) = VersionIdentity(directory);
+        var manifestPath = directory + "/" + ManifestName;
+        if (File.Exists(workspace.Resolve(manifestPath)) || Directory.Exists(workspace.Resolve(directory + "/" + CompositionDirectory)))
+            throw new InvalidOperationException("This immutable performance version already exists or needs recovery.");
+        if (request.ParentManifest is { } parent)
+        {
+            var previous = ReadManifest(parent, requireCurrentBuild: false);
+            var (priorAsset, priorVersion) = VersionIdentity(previous.Directory);
+            if (priorAsset != asset || priorVersion == version)
+                throw new InvalidOperationException("A revision must identify a different version of the same asset and task.");
+        }
+        var inputs = ReadInputs(request.Recipe!);
+        // Admission validates ownership and all curves before creating this version.
+        _ = Mixer.Compose(inputs.Recipe, inputs.Rig, inputs.Sources, cancellation);
+        var manifest = new Manifest(ManifestSchema, context.TaskId, directory, inputs.Recipe.Mode,
+            HostPolicyIdentity.Fingerprint(context), buildSha256, request.Recipe!, request.ParentManifest);
+        Directory.CreateDirectory(workspace.ResolveWrite(directory));
+        var pending = directory + "/.init-" + Guid.NewGuid().ToString("N") + ".json";
+        var identity = PerformanceJson.Write(workspace, pending, manifest);
+        CheckFresh(inputs, cancellation);
+        File.Move(workspace.ResolveWrite(pending), workspace.ResolveWrite(manifestPath));
+        return new { manifest = identity with { Path = manifestPath }, mode = manifest.Mode, stage = "initialized" };
+    }
+
+    async Task<object> ExecuteStage(PerformanceRequest request, CancellationToken cancellation)
+    {
+        var manifestRef = request.Manifest!;
+        var manifest = ReadManifest(manifestRef, requireCurrentBuild: true);
+        var inputs = ReadInputs(manifest.Recipe);
+        if (inputs.Recipe.Mode != manifest.Mode) throw new InvalidOperationException("Performance manifest mode differs from the exact recipe.");
+        var directory = manifest.Directory + "/" + CompositionDirectory;
+        var compositionExists = Directory.Exists(workspace.Resolve(directory));
+        if (request.Operation == "status" && !compositionExists && !File.Exists(workspace.Resolve(RigReceiptPath(manifest))))
+            return new { manifest = manifestRef, mode = manifest.Mode, stage = "initialized", rigFingerprint = inputs.Rig.RigFingerprint };
+        var curves = Mixer.Compose(inputs.Recipe, inputs.Rig, inputs.Sources, cancellation);
+        if (request.Operation == "inspect")
+            return new
+            {
+                manifest = manifestRef, mode = manifest.Mode, stage = compositionExists ? "composed" : "initialized",
+                rigFingerprint = curves.RigFingerprint, clock = curves.Clock,
+                declaredCoverage = inputs.Rig.Channels.GroupBy(channel => channel.Region, StringComparer.Ordinal)
+                    .ToDictionary(group => group.Key, group => group.Select(channel => channel.Id).ToArray(), StringComparer.Ordinal),
+                requestedTargets = curves.Channels.Select(channel => channel.Target).ToArray(), blenderInspected = false
+            };
+        if (request.Operation == "prepare-rig")
+            return await PrepareRig(request, manifest, inputs, cancellation);
+        if (request.Operation == "bake")
+            return await Bake(request, manifest, inputs, curves, cancellation);
+        var packageExists = File.Exists(workspace.Resolve(BakeReceiptPath(manifest)));
+        if (request.Operation is "export" or "verify-package" || packageExists && request.Operation is ("status" or "validate"))
+            return VerifyBaked(manifestRef, manifest, inputs, curves, cancellation);
+        if (!compositionExists && request.Operation == "status")
+            return RigResult(manifestRef, ReadPreparedRig(manifestRef, manifest, inputs.Rig, requireCurrentAdmission: false));
+        if (compositionExists) return VerifyComposition(manifestRef, manifest, curves);
+        if (request.Operation == "validate")
+            return new { manifest = manifestRef, mode = manifest.Mode, stage = "initialized", valid = true, rigFingerprint = curves.RigFingerprint };
+        if (request.Operation != "compose") throw new InvalidOperationException("Unsupported initialized performance operation.");
+
+        var pending = manifest.Directory + "/.compose-" + Guid.NewGuid().ToString("N");
+        Directory.CreateDirectory(workspace.ResolveWrite(pending));
+        var curvePath = directory + "/" + CurvesName;
+        var identity = PerformanceJson.Write(workspace, pending + "/" + CurvesName, curves) with { Path = curvePath };
+        var receipt = new CompositionReceipt(CompositionSchema, manifestRef, identity, curves.RigFingerprint, curves.Channels.Length);
+        var result = PerformanceJson.Write(workspace, pending + "/" + CompositionName, receipt) with { Path = directory + "/" + CompositionName };
+        CheckFresh(inputs, cancellation);
+        Directory.Move(workspace.ResolveWrite(pending), workspace.ResolveWrite(directory));
+        return new { manifest = manifestRef, mode = manifest.Mode, stage = "composed", curves = identity, composition = result, valid = true };
+    }
+
+    object VerifyComposition(FileIdentity manifestRef, Manifest manifest, Curves curves)
+    {
+        var directory = manifest.Directory + "/" + CompositionDirectory;
+        var inventory = Directory.EnumerateFileSystemEntries(workspace.Resolve(directory)).Take(3)
+            .Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray();
+        if (!inventory.SequenceEqual(new[] { CurvesName, CompositionName }, StringComparer.Ordinal))
+            throw new InvalidOperationException("Unexpected composition directory inventory.");
+        var receipt = PerformanceJson.Load<CompositionReceipt>(workspace, directory + "/" + CompositionName, 65_536);
+        var identity = new FileIdentity(directory + "/" + CurvesName, PerformanceJson.Hash(PerformanceJson.Encode(curves)));
+        var expected = new CompositionReceipt(CompositionSchema, manifestRef, identity, curves.RigFingerprint, curves.Channels.Length);
+        if (receipt.Value != expected || workspace.HashProjectFile(identity.Path) != identity.Sha256)
+            throw new InvalidOperationException("The saved performance composition differs from its exact current inputs.");
+        return new { manifest = manifestRef, mode = manifest.Mode, stage = "composed", curves = identity, composition = receipt.Identity, valid = true };
+    }
+
+    Manifest ReadManifest(FileIdentity reference, bool requireCurrentBuild)
+    {
+        PerformanceJson.ValidateIdentity(reference);
+        // Host registers the immutable manifest separately from the native-owned stage directories.
+        if (context.HashReference(reference.Path, "input") != reference.Sha256)
+            throw new InvalidOperationException("Performance manifest differs from its registered host reference.");
+        var manifest = PerformanceJson.Load<Manifest>(workspace, reference, 65_536).Value;
+        _ = VersionIdentity(manifest.Directory);
+        if (manifest.SchemaVersion != ManifestSchema || manifest.Task != context.TaskId
+            || reference.Path != manifest.Directory + "/" + ManifestName
+            || requireCurrentBuild && (manifest.HostPolicySha256 != HostPolicyIdentity.Fingerprint(context) || manifest.RuntimeBuildSha256 != buildSha256))
+            throw new InvalidOperationException("Manifest identity, task, host policy or build changed; initialize a new version with retained ancestry.");
+        return manifest;
+    }
+
+    Inputs ReadInputs(FileIdentity reference)
+    {
+        var recipe = Registered<Recipe>(reference, "input", 262_144);
+        Mixer.ValidateRecipe(recipe);
+        var rig = Registered<Rig>(recipe.Rig, "input", 1_048_576);
+        var sources = new List<LoadedSource>(recipe.Sources.Length);
+        var grants = new List<InputAuthorization>();
+        var declaredTracks = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        foreach (var source in recipe.Sources)
+        {
+            PerformanceJson.ValidateIdentity(source.Track);
+            if (!declaredTracks.Add(source.Track.Path)) throw new InvalidOperationException("Duplicate authorized performance track path.");
+            if (source.Authorization is { } authorization)
+            {
+                // Open only the scoped private authorization before opening its performance source.
+                PerformanceJson.ValidateIdentity(authorization);
+                if (authorization.Path.Equals(source.Track.Path, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Source and authorization must be distinct files.");
+                var grant = ReadAuthorization(authorization, source.Track);
+                var track = Registered<Track>(source.Track, "input");
+                if (grant.Scope != RequiredScope(track.Kind))
+                    throw new InvalidOperationException("Track kind differs from its admitted use scope.");
+                grants.Add(grant);
+                sources.Add(new LoadedSource(track, source.TimeMap));
+            }
+            else
+            {
+                var track = Registered<Track>(source.Track, "input");
+                if (track.Kind != "authored")
+                    throw new InvalidOperationException("Imported speech and capture tracks require current scoped authorization.");
+                sources.Add(new LoadedSource(track, source.TimeMap));
+            }
+        }
+        return new Inputs(recipe, rig, sources, grants);
+    }
+
+    InputAuthorization ReadAuthorization(FileIdentity reference, FileIdentity source)
+    {
+        // Host admission already admits and checks both rights/consent references. Verify the
+        // exact bytes, then require the kind corresponding to the scope before opening the track.
+        PerformanceJson.ValidateIdentity(reference);
+        if (context.HashReference(reference.Path) != reference.Sha256)
+            throw new InvalidOperationException("Performance authorization differs from its registered host reference.");
+        var value = PerformanceJson.Load<InputAuthorization>(workspace, reference, 65_536).Value;
+        if (value.SchemaVersion != "bubo-performance-input-authorization/v1" || value.Task != context.TaskId
+            || value.Purpose != "model-to-performance" || value.Source != source || !value.Authorized)
+            throw new InvalidOperationException("Performance source authorization does not bind the exact task, use and input.");
+        context.RequireReference(reference.Path, value.Scope switch
+        {
+            "capture-retarget" => "consent", "speech-animation" or "speech-analysis" or "rig-authoring" => "rights",
+            _ => throw new InvalidOperationException("Unsupported performance source use scope.")
+        });
+        RequireUnexpired(value);
+        return value;
+    }
+
+    static string RequiredScope(string kind) => kind switch
+    {
+        "capture" => "capture-retarget", "speech" => "speech-animation",
+        _ => throw new InvalidOperationException("Imported source use scopes apply only to capture and speech.")
+    };
+
+    static void RequireUnexpired(InputAuthorization value)
+    {
+        if (value.ExpiresAt <= DateTimeOffset.UtcNow)
+            throw new InvalidOperationException("Performance source authorization expired.");
+    }
+
+    T Registered<T>(FileIdentity reference, string kind, int maximum = PerformanceJson.MaximumBytes)
+    {
+        PerformanceJson.ValidateIdentity(reference);
+        if (context.HashReference(reference.Path, kind) != reference.Sha256)
+            throw new InvalidOperationException("Performance reference digest changed: " + reference.Path);
+        return PerformanceJson.Load<T>(workspace, reference, maximum).Value;
+    }
+
+    void CheckFresh(Inputs inputs, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        context.ValidateFresh();
+        foreach (var grant in inputs.Authorizations) RequireUnexpired(grant);
+        cancellation.ThrowIfCancellationRequested();
+    }
+
+    (string Asset, string Version) VersionIdentity(string directory)
+    {
+        PerformanceJson.ValidatePath(directory);
+        var root = ".hephaera/.cache/tasks/" + context.TaskId + "/model-to-performance/";
+        if (!directory.StartsWith(root, StringComparison.Ordinal))
+            throw new InvalidOperationException("Performance state must be scoped to the actual task.");
+        var parts = directory[root.Length..].Split('/');
+        if (parts.Length != 2 || parts.Any(part => !PerformanceRequests.Id().IsMatch(part)))
+            throw new InvalidOperationException("Performance state requires exactly one named asset and version.");
+        return (parts[0], parts[1]);
+    }
+
+    sealed record Inputs(Recipe Recipe, Rig Rig, IReadOnlyList<LoadedSource> Sources, IReadOnlyList<InputAuthorization> Authorizations);
+}
