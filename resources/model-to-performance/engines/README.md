@@ -40,6 +40,34 @@ python3 resources/model-to-performance/engines/export-native-curves.py \
 
 The converter reads the actual GLB animation samplers and retains glTF node and primitive identities, ordered seconds, weights, and local XYZW quaternions. It rejects animated unowned targets, missing split primitives, changed package bytes and extra files. The converted output needs its own exact verified engine receiving evidence. The host supplies the selected engine's rest-space conversion, audio instance and scene lifecycle.
 
+## Combined cinematic take
+
+Use this receiving option on the exact verified performance package that already contains a named body action and `PerformanceFace`. Supply an independently reviewed marker inventory for that body action. Take the clip name and action fingerprint from `bindings.json`, and match the package clock rate. Copy the approved marker IDs, names and positions from the action handoff into the example below. Express marker positions as ordered decimal master ticks measured from playback time zero. An explicit empty array records a reviewed action with no markers. glTF does not define action marker events, so the cinematic descriptor retains this inventory for the host.
+
+```json
+{
+  "schemaVersion": "bubo-performance-cinematic-markers/v1",
+  "bodyClip": "ForgeIdle",
+  "bodyClipSha256": "BODY_CLIP_SHA256_FROM_BINDINGS",
+  "rate": 24000,
+  "markers": [{"id": "hold-hammer", "name": "Hold Hammer", "tick": "48048"}]
+}
+```
+
+```bash
+python3 resources/model-to-performance/engines/export-native-curves.py \
+  --package VERIFIED_PACKAGE --package-sha256 PACKAGE_SHA256 \
+  --cinematic-policy hold-shorter \
+  --body-markers REVIEWED_MARKERS.json --body-markers-sha256 MARKER_SHA256 \
+  --output NEW_CINEMATIC_STAGING_DIRECTORY
+```
+
+`hold-shorter` preserves both original clip timings and ends at the longer clip's endpoint. glTF holds each channel's final value after its last key. `same-duration` requires the clip endpoints to agree at glTF timestamp precision. Both use one time origin and keep all decoded audio within its original separately approved playable interval. A body tail can outlast the dialogue. There is no stretching, trimming, clip offset or automatic neutral release in this conversion. [glTF 2.0 animation samplers](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#animations)
+
+The new directory contains `cinematic.glb` and `cinematic.json`. The combined `PerformanceCinematic` clip references the existing owned samplers after checking for conflicting target writes. The original clips and binary payload remain intact in the derived GLB. The tool prints the descriptor SHA-256. Repeat the same invocation with `--verify-cinematic-sha256 DESCRIPTOR_SHA256` to verify the existing output against the approved inputs, exact inventory and derived channel assignment. The exact cinematic candidate needs fresh runtime review and its own delivery authorization.
+
+For a Blender editorial copy, import `cinematic.glb` into a new Blender 4.5 LTS scene, select the `PerformanceCinematic` action by its distinct name, and use its imported armature and shape-key action slots together. Mute the separate face and body tracks while previewing the combined action. Use the descriptor's clock to place timeline markers and the approved dialogue. To preserve exact marker ticks at fractional edit frames, keep the descriptor as the timing source and use frame-aligned Blender timeline markers for editing. Save to a fresh `.blend`. Keep the original performance `.blend` as the source for rig, curves and other editable authoring data. The cinematic re-import fixture checks the combined hand, jaw and morph curves in fresh Blender.
+
 ## Qualification
 
 Use `tests/test-performance-engine.mjs THREE_NODE_MODULES [BLENDER_GLB BINDINGS]` for GLTFLoader and the playback ports. Use `tests/test-performance-web-adapters.mjs [BABYLON_NODE_MODULES]` for the Babylon NullEngine import and Phaser sprite port. Use `tests/test-performance-native-curves.py` for sealed byte and curve ownership checks. Renderer, target build/device, acoustic timing and visual acceptance belong to the exact game candidate. A fixture can exercise the mechanism without granting production acceptance.
