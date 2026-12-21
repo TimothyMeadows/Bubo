@@ -10,9 +10,18 @@ internal static class DirectoryMoveTests
 {
     internal static async Task Run(Action<bool, string> check)
     {
-        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         var root = Path.Combine(Environment.CurrentDirectory, ".bubo", "directory-move-fixtures", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        check(PerformanceDirectoryMove.SupportsPlatform(false, true, Architecture.X64)
+            && PerformanceDirectoryMove.SupportsPlatform(false, true, Architecture.Arm64)
+            && !PerformanceDirectoryMove.SupportsPlatform(false, true, Architecture.X86)
+            && !PerformanceDirectoryMove.SupportsPlatform(false, false, Architecture.Arm64),
+            "native directory move capabilities distinguish supported Linux architectures and unavailable hosts");
+        if (!PerformanceDirectoryMove.NativePlatformSupported)
+        {
+            CheckUnavailable(root, check);
+            return;
+        }
         Directory.CreateDirectory(Path.Combine(root, "inputs"));
         var workspace = new Workspace(root);
         const string live = "assets/models/line";
@@ -31,6 +40,11 @@ internal static class DirectoryMoveTests
         {
             await Reject(() => Run(publish, allowed: false), "requires explicit promotion authority");
             await Reject(() => Run(publish, scope: "unrelated"), "writable roots");
+            await Reject(() => Run(publish, scope: "unrelated", staging: "assets/models"), "host-declared output roots");
+            await Reject(() => Run(publish, scope: live, staging: "assets/models"), "host-declared output roots");
+            await Reject(() => Run(publish, scope: staged, staging: "assets/models"), "host-declared output roots");
+            check(Directory.Exists(workspace.Resolve(staged)) && Directory.Exists(workspace.Resolve(live)),
+                "neither endpoint may rely on generic staging write scope to authorize a publication move");
             await Reject(() => Run(publish with { Destination = "assets/private/outside" }), "invalid action, path scope or physical identity");
             var stale = false;
             try { await Run(publish with { Identity = owner with { Inode = occupant.Inode } }); }
@@ -74,6 +88,8 @@ internal static class DirectoryMoveTests
                 check(mover.MoveNoReplace(workspace.Resolve(recovered), workspace.Resolve(live), owner),
                     "Windows parent-handle-relative restoration leaves the withdrawal parent empty for the reparse fixture");
                 CheckWindowsReparseRace(workspace, live, recovered, owner, check);
+                CheckWindowsLookupRace(root, includeChild: true, check);
+                CheckWindowsLookupRace(root, includeChild: false, check);
             }
             else if (OperatingSystem.IsLinux())
             {
@@ -93,11 +109,14 @@ internal static class DirectoryMoveTests
                 check(refused == 2 && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(live)) == owner
                     && !Directory.Exists(Path.Combine(realRoot, "junction-target")),
                     "Linux native source and destination ancestor opens reject actual symbolic links without moving a directory");
+                foreach (var kind in new[] { "regular", "link", "directory" }) CheckLinuxSourceSwap(root, kind, check);
+                foreach (var kind in new[] { "regular", "link" }) CheckLinuxDestinationSwap(root, kind, sourceOccupied: false, check);
+                CheckLinuxDestinationSwap(root, "regular", sourceOccupied: true, check);
             }
         }
         finally { Directory.Delete(root, recursive: true); }
 
-        async Task<string> Run(PerformanceDirectoryMove move, bool allowed = true, string scope = "assets/models")
+        async Task<string> Run(PerformanceDirectoryMove move, bool allowed = true, string scope = "assets/models", string staging = "staging")
         {
             var id = Guid.NewGuid().ToString("N");
             var request = PerformanceJson.Write(workspace, "inputs/" + id + ".json", new PerformanceRequest(
@@ -105,7 +124,7 @@ internal static class DirectoryMoveTests
             var contextPath = PerformanceJson.Write(workspace, "inputs/" + id + "-host.json", new
             {
                 schemaVersion = "bubo-host-context/v1", projectRoot = root, task = "perform-move",
-                roots = new { state = "state", staging = "staging", tools = Array.Empty<string>(), inputs = new[] { "inputs" }, outputs = new[] { scope } },
+                roots = new { state = "state", staging, tools = Array.Empty<string>(), inputs = new[] { "inputs" }, outputs = new[] { scope } },
                 policy = new { pipeline = "BLENDER", styleSha256 = policy.Sha256, libraries = Array.Empty<string>(),
                     engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = new string('a', 64),
                         registrySha256 = new string('b', 64) } },
@@ -119,6 +138,126 @@ internal static class DirectoryMoveTests
             return ((PerformanceDirectoryMoveResult)execution.Data).Status;
         }
     }
+
+    static void CheckUnavailable(string root, Action<bool, string> check)
+    {
+        var source = Path.Combine(root, "source");
+        var destination = Path.Combine(root, "destination");
+        Directory.CreateDirectory(source);
+        var origin = Path.Combine(source, "owned.txt");
+        File.WriteAllText(origin, "unchanged");
+        try
+        {
+            var unsupported = false;
+            try { _ = new NativePerformanceDirectoryMover().MoveNoReplace(source, destination, new("1", "1", "1")); }
+            catch (PlatformNotSupportedException) { unsupported = true; }
+            check(unsupported && File.ReadAllText(origin) == "unchanged" && !Directory.Exists(destination),
+                "an unsupported native platform refuses the move without mutating either path");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    static void CheckWindowsLookupRace(string root, bool includeChild, Action<bool, string> check)
+    {
+        var scope = Path.Combine(root, includeChild ? "ancestor-reparse" : "source-reparse");
+        var verified = Path.Combine(scope, "verified");
+        var child = Path.Combine(verified, "child");
+        var source = includeChild ? Path.Combine(child, "source") : child;
+        var outside = Path.Combine(scope, "outside");
+        var movedChild = Path.Combine(outside, "child");
+        var movedSource = includeChild ? Path.Combine(movedChild, "source") : movedChild;
+        var destination = Path.Combine(scope, "destination");
+        Directory.CreateDirectory(source);
+        Directory.CreateDirectory(outside);
+        var identity = NativePerformanceDirectoryMover.Inspect(source);
+        var attached = false;
+        var redirected = false;
+        var refused = false;
+        var mover = new NativePerformanceDirectoryMover(beforeWindowsChildOpen: path =>
+        {
+            if (attached || !StringComparer.OrdinalIgnoreCase.Equals(path, child)) return;
+            Directory.Move(child, movedChild);
+            SetJunction(verified, outside);
+            attached = true;
+            redirected = Directory.Exists(source);
+        });
+        try { _ = mover.MoveNoReplace(source, destination, identity); }
+        catch (IOException) when (attached) { refused = true; }
+        finally { if (attached) SetJunction(verified, null); }
+        check(refused && redirected && !Directory.Exists(destination) && NativePerformanceDirectoryMover.Inspect(movedSource) == identity,
+            includeChild ? "Windows child lookup rejects a junction inserted after opening its verified parent"
+                : "Windows source lookup rejects a junction inserted after opening its verified parent");
+    }
+
+    static void CheckLinuxSourceSwap(string root, string kind, Action<bool, string> check)
+    {
+        var scope = Path.Combine(root, "before-rename-" + kind);
+        var source = Path.Combine(scope, "source");
+        var destination = Path.Combine(scope, "destination");
+        var displaced = Path.Combine(scope, "original");
+        Directory.CreateDirectory(source);
+        var identity = NativePerformanceDirectoryMover.Inspect(source);
+        var mover = new NativePerformanceDirectoryMover(beforeLinuxRename: () =>
+        {
+            Directory.Move(source, displaced);
+            PlaceLinuxReplacement(kind, source, displaced);
+        });
+        var rejected = false;
+        try { _ = mover.MoveNoReplace(source, destination, identity); }
+        catch (IOException error)
+        {
+            rejected = error.Message.Contains(kind == "directory" ? "reversed its move" : "non-directory entry", StringComparison.Ordinal);
+        }
+        check(rejected && !File.Exists(destination) && !Directory.Exists(destination) && LinuxReplacementPreserved(kind, source)
+            && NativePerformanceDirectoryMover.Inspect(displaced) == identity,
+            "Linux detects and preserves a concurrent " + kind + " replacing the pre-verified move source");
+    }
+
+    static void CheckLinuxDestinationSwap(string root, string kind, bool sourceOccupied, Action<bool, string> check)
+    {
+        var scope = Path.Combine(root, "after-rename-" + kind + (sourceOccupied ? "-occupied" : ""));
+        var source = Path.Combine(scope, "source");
+        var destination = Path.Combine(scope, "destination");
+        var displaced = Path.Combine(scope, "original");
+        Directory.CreateDirectory(source);
+        var identity = NativePerformanceDirectoryMover.Inspect(source);
+        var mover = new NativePerformanceDirectoryMover(afterLinuxRename: () =>
+        {
+            Directory.Move(destination, displaced);
+            PlaceLinuxReplacement(kind, destination, displaced);
+            if (sourceOccupied) File.WriteAllText(source, "new occupant bytes");
+        });
+        var rejected = false;
+        try { _ = mover.MoveNoReplace(source, destination, identity); }
+        catch (IOException error)
+        {
+            rejected = error.Message.Contains(sourceOccupied ? "no publication was confirmed" : "reversed its move", StringComparison.Ordinal);
+        }
+        if (sourceOccupied)
+        {
+            check(rejected && File.ReadAllText(source) == "new occupant bytes" && LinuxReplacementPreserved(kind, destination)
+                && NativePerformanceDirectoryMover.Inspect(displaced) == identity,
+                "Linux refuses to replace a new source occupant when reversing a concurrent change and confirms no publication");
+            return;
+        }
+        check(rejected && !File.Exists(destination) && !Directory.Exists(destination) && LinuxReplacementPreserved(kind, source)
+            && NativePerformanceDirectoryMover.Inspect(displaced) == identity,
+            "Linux reads and reverses a raw " + kind + " found during post-move verification without replacing another entry");
+    }
+
+    static void PlaceLinuxReplacement(string kind, string location, string displaced)
+    {
+        if (kind == "link") Directory.CreateSymbolicLink(location, displaced);
+        else if (kind == "directory") Directory.CreateDirectory(location);
+        else File.WriteAllText(location, "foreign fixture bytes");
+    }
+
+    static bool LinuxReplacementPreserved(string kind, string location) => kind switch
+    {
+        "link" => (File.GetAttributes(location) & FileAttributes.ReparsePoint) != 0,
+        "directory" => Directory.Exists(location),
+        _ => File.ReadAllText(location) == "foreign fixture bytes"
+    };
 
     static void CheckWindowsReparseRace(Workspace workspace, string live, string recovered,
         PerformanceDirectoryIdentity owner, Action<bool, string> check)

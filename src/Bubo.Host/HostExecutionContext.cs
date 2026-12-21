@@ -21,6 +21,7 @@ public sealed class HostExecutionContext
     readonly JsonArray libraries;
     readonly string[] readRoots;
     readonly string[] writeRoots;
+    readonly string[] outputRoots;
     readonly string[] inputRoots;
     readonly string[] toolRoots;
     readonly Dictionary<string, HostFileReference> references;
@@ -83,7 +84,7 @@ public sealed class HostExecutionContext
         StagingRoot = RootPath(Text(roots, "staging"));
         toolRoots = RootArray(roots, "tools");
         inputRoots = RootArray(roots, "inputs");
-        var outputRoots = RootArray(roots, "outputs");
+        outputRoots = RootArray(roots, "outputs");
         HasExplicitMediaStateRoot = roots.ContainsKey("mediaState");
         MediaStateRoot = HasExplicitMediaStateRoot ? RootPath(Text(roots, "mediaState")) : StateRoot + "/media-state";
         writeRoots = [StateRoot, StagingRoot, MediaStateRoot, .. toolRoots, .. outputRoots];
@@ -267,6 +268,14 @@ public sealed class HostExecutionContext
         if (writeRoots.Any(scope => IsWithin(full, Full(Root, scope))))
             return full;
         throw Invalid("Write is outside the host-declared writable roots");
+    }
+
+    /// <summary>Admit a write explicitly scoped by the host's declared output roots.</summary>
+    public string ResolveOutputWritePath(string path)
+    {
+        var full = ResolveWritePath(path);
+        if (outputRoots.Any(scope => IsWithin(full, Full(Root, scope)))) return full;
+        throw Invalid("Publication requires both paths to be inside host-declared output roots");
     }
 
     public void EnsureToolAllowed(string absolutePath) => _ = HashToolFile(absolutePath);

@@ -12,17 +12,29 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
 {
     const long UnixEpochFileTime = 116_444_736_000_000_000;
     readonly Action? beforeWindowsRename;
+    readonly Action<string>? beforeWindowsChildOpen;
+    readonly Action? beforeLinuxRename;
+    readonly Action? afterLinuxRename;
 
     public NativePerformanceDirectoryMover() { }
 
-    internal NativePerformanceDirectoryMover(Action beforeWindowsRename) => this.beforeWindowsRename = beforeWindowsRename;
+    internal NativePerformanceDirectoryMover(Action? beforeWindowsRename = null, Action<string>? beforeWindowsChildOpen = null,
+        Action? beforeLinuxRename = null, Action? afterLinuxRename = null)
+    {
+        this.beforeWindowsRename = beforeWindowsRename;
+        this.beforeWindowsChildOpen = beforeWindowsChildOpen;
+        this.beforeLinuxRename = beforeLinuxRename;
+        this.afterLinuxRename = afterLinuxRename;
+    }
 
     public bool MoveNoReplace(string source, string destination, PerformanceDirectoryIdentity identity)
     {
-        if (OperatingSystem.IsWindows()) return MoveWindows(source, destination, identity, beforeWindowsRename);
+        if (!PerformanceDirectoryMove.NativePlatformSupported)
+            throw new PlatformNotSupportedException("No native no-replace directory move is available on this platform.");
+        if (OperatingSystem.IsWindows()) return MoveWindows(source, destination, identity, beforeWindowsRename, beforeWindowsChildOpen);
         if (OperatingSystem.IsLinux())
         {
-            try { return MoveLinux(source, destination, identity); }
+            try { return MoveLinux(source, destination, identity, beforeLinuxRename, afterLinuxRename); }
             catch (EntryPointNotFoundException error)
             { throw new PlatformNotSupportedException("This Linux runtime lacks statx or atomic renameat2 support.", error); }
         }
@@ -33,7 +45,8 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     {
         if (OperatingSystem.IsWindows())
         {
-            using var handle = OpenWindows(directory, forMove: false);
+            using var parents = new WindowsAncestors(directory, directory, null);
+            using var handle = OpenWindowsChild(parents.Source, Path.GetFileName(directory), forMove: false);
             return IdentityWindows(handle);
         }
         using var parent = OpenLinuxParent(Path.GetDirectoryName(directory)!);
@@ -47,10 +60,12 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             birthtimeUnixNanoseconds.ToString(CultureInfo.InvariantCulture));
     }
 
-    static bool MoveWindows(string source, string destination, PerformanceDirectoryIdentity expected, Action? beforeRename)
+    static bool MoveWindows(string source, string destination, PerformanceDirectoryIdentity expected, Action? beforeRename,
+        Action<string>? beforeChildOpen)
     {
-        using var parents = new WindowsAncestors(source, destination);
-        using var handle = OpenWindows(source, forMove: true);
+        using var parents = new WindowsAncestors(source, destination, beforeChildOpen);
+        beforeChildOpen?.Invoke(source);
+        using var handle = OpenWindowsChild(parents.Source, Path.GetFileName(source), forMove: true);
         if (IdentityWindows(handle) != expected) throw new IOException("The source directory differs from its exact protected physical identity.");
         var destinationParent = parents.Destination;
         var destinationIdentity = IdentityWindows(destinationParent);
@@ -73,8 +88,8 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             var status = NtSetInformationFile(handle, out _, information, (uint)size, 10 /* FileRenameInformation */);
             if (status == 0)
             {
-                if (IdentityWindows(destinationParent) != destinationIdentity)
-                    throw new IOException("The protected Windows destination parent changed during the native move.");
+                if (IdentityWindows(handle) != expected || IdentityWindows(destinationParent) != destinationIdentity)
+                    throw new IOException("The protected Windows source or destination parent changed during the native move.");
                 return true;
             }
             if (status == unchecked((int)0xc0000035) /* STATUS_OBJECT_NAME_COLLISION */) return false;
@@ -86,19 +101,51 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         finally { Marshal.FreeHGlobal(information); }
     }
 
-    static SafeFileHandle OpenWindows(string directory, bool forMove)
+    static SafeFileHandle OpenWindowsVolume(string root)
     {
-        var root = Path.GetPathRoot(directory)!;
         if (GetDriveType(root) is 0 or 1 or 4)
             throw new PlatformNotSupportedException("The Windows directory must be on an available local volume.");
-        const uint listDirectory = 1, readAttributes = 0x80, delete = 0x10000, shareReadWrite = 3, openExisting = 3;
+        const uint listDirectory = 1, readAttributes = 0x80, shareReadWrite = 3, openExisting = 3;
         const uint backupSemantics = 0x02000000, openReparsePoint = 0x00200000;
-        var handle = CreateFile("\\\\?\\" + directory, listDirectory | readAttributes | (forMove ? delete : 0), shareReadWrite, IntPtr.Zero,
+        var handle = CreateFile("\\\\?\\" + root, listDirectory | readAttributes, shareReadWrite, IntPtr.Zero,
             openExisting, backupSemantics | openReparsePoint, IntPtr.Zero);
         if (!handle.IsInvalid) return handle;
         var error = Marshal.GetLastPInvokeError();
         handle.Dispose();
-        throw MoveError("Windows source directory could not be opened with ownership", error);
+        throw MoveError("Windows volume directory could not be opened with ownership", error);
+    }
+
+    static SafeFileHandle OpenWindowsChild(SafeFileHandle parent, string name, bool forMove)
+    {
+        if (name is "" or "." or ".." || name.IndexOfAny(['\\', '/', ':', '\0']) >= 0)
+            throw new IOException("A Windows directory lease requires a single canonical basename.");
+        const uint access = 0x1000a1; // SYNCHRONIZE, FILE_TRAVERSE, FILE_READ_ATTRIBUTES, FILE_LIST_DIRECTORY
+        const uint delete = 0x10000, shareRead = 1, shareReadWrite = 3, fileOpen = 1;
+        const uint options = 0x00200021; // FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FILE_DIRECTORY_FILE
+        const uint objectFlags = 0x1040; // OBJ_DONT_REPARSE, OBJ_CASE_INSENSITIVE
+        var length = checked((ushort)(name.Length * sizeof(char)));
+        var buffer = Marshal.StringToHGlobalUni(name);
+        try
+        {
+            var namePointer = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeName>());
+            try
+            {
+                Marshal.StructureToPtr(new UnicodeName { Length = length, MaximumLength = checked((ushort)(length + 2)), Buffer = buffer }, namePointer, false);
+                var attributes = new ObjectAttributes { Length = (uint)Marshal.SizeOf<ObjectAttributes>(),
+                    RootDirectory = parent.DangerousGetHandle(), ObjectName = namePointer, Attributes = objectFlags };
+                var status = NtCreateFile(out var handle, access | (forMove ? delete : 0), ref attributes, out _,
+                    IntPtr.Zero, 0, forMove ? shareRead : shareReadWrite, fileOpen, options, IntPtr.Zero, 0);
+                GC.KeepAlive(parent);
+                if (status == 0 && !handle.IsInvalid) return handle;
+                handle?.Dispose();
+                var error = unchecked((int)RtlNtStatusToDosError(status));
+                if (error is 1 or 50 or 87 or 120)
+                    throw new PlatformNotSupportedException("The Windows filesystem cannot open directory children without reparse traversal.");
+                throw MoveError("Windows handle-relative directory open failed or refused a reparse point", error);
+            }
+            finally { Marshal.FreeHGlobal(namePointer); }
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
 
     static PerformanceDirectoryIdentity IdentityWindows(SafeFileHandle handle)
@@ -113,28 +160,36 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     sealed class WindowsAncestors : IDisposable
     {
         readonly Dictionary<string, SafeFileHandle> handles = new(StringComparer.OrdinalIgnoreCase);
+        readonly Action<string>? beforeChildOpen;
 
-        internal WindowsAncestors(string source, string destination)
+        internal WindowsAncestors(string source, string destination, Action<string>? beforeChildOpen)
         {
+            this.beforeChildOpen = beforeChildOpen;
             try
             {
-                Hold(Path.GetDirectoryName(source)!);
-                var destinationPath = Path.GetDirectoryName(destination)!;
-                Hold(destinationPath);
-                Destination = handles[destinationPath];
+                Source = Hold(Path.GetDirectoryName(source)!);
+                Destination = Hold(Path.GetDirectoryName(destination)!);
             }
             catch { Dispose(); throw; }
         }
 
+        internal SafeFileHandle Source { get; }
         internal SafeFileHandle Destination { get; }
 
-        void Hold(string path)
+        SafeFileHandle Hold(string path)
         {
-            if (handles.ContainsKey(path)) return;
-            if (Path.GetDirectoryName(path) is { } parent) Hold(parent);
-            var handle = OpenWindows(path, forMove: false);
+            if (handles.TryGetValue(path, out var existing)) return existing;
+            SafeFileHandle handle;
+            if (Path.GetDirectoryName(path) is { } parent)
+            {
+                var parentHandle = Hold(parent);
+                beforeChildOpen?.Invoke(path);
+                handle = OpenWindowsChild(parentHandle, Path.GetFileName(path), forMove: false);
+            }
+            else handle = OpenWindowsVolume(path);
             handles.Add(path, handle);
             _ = IdentityWindows(handle);
+            return handle;
         }
 
         public void Dispose()
@@ -143,31 +198,39 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         }
     }
 
-    static bool MoveLinux(string source, string destination, PerformanceDirectoryIdentity expected)
+    static bool MoveLinux(string source, string destination, PerformanceDirectoryIdentity expected, Action? beforeRename, Action? afterRename)
     {
         using var sourceParent = OpenLinuxParent(Path.GetDirectoryName(source)!);
         using var destinationParent = OpenLinuxParent(Path.GetDirectoryName(destination)!);
         var sourceName = Path.GetFileName(source);
         var destinationName = Path.GetFileName(destination);
-        if (IdentityLinux(sourceParent, sourceName) != expected)
+        var verified = LinuxStat(sourceParent, sourceName, 0x100 /* AT_SYMLINK_NOFOLLOW */);
+        if (LinuxDirectoryIdentity(verified) != expected)
             throw new IOException("The source directory differs from its exact protected physical identity.");
-        if (RenameAt2(sourceParent, sourceName, destinationParent, destinationName, 1 /* RENAME_NOREPLACE */) != 0)
+        beforeRename?.Invoke();
+        // A trailing slash requires the source entry itself to be a directory at the syscall, even if its name has been swapped.
+        if (RenameAt2(sourceParent, sourceName + "/", destinationParent, destinationName, 1 /* RENAME_NOREPLACE */) != 0)
         {
             var error = Marshal.GetLastPInvokeError();
             if (error == 17 /* EEXIST */) return false;
+            if (error == 20 /* ENOTDIR */) throw new IOException("The protected Linux move source changed to a non-directory entry.");
             if (error is 22 or 38 or 95)
                 throw new PlatformNotSupportedException("The Linux kernel or filesystem does not support atomic no-replace directory moves.");
             throw MoveError("Linux directory rename failed", error);
         }
-        var moved = IdentityLinux(destinationParent, destinationName);
-        if (moved != expected)
+        afterRename?.Invoke();
+        var moved = TryLinuxEntry(destinationParent, destinationName);
+        if (moved is { } actual && IsSameLinuxEntry(verified, actual)) return true;
+
+        // renameat2 identifies the source by name. Verify the raw entry, including links, before reversing a mismatched move.
+        if (moved is { } unexpected && TryLinuxEntry(destinationParent, destinationName) is { } reread
+            && IsSameLinuxEntry(unexpected, reread))
         {
-            // Keep a racing replacement recoverable without replacing another directory at the old path.
-            if (IdentityLinux(destinationParent, destinationName) == moved)
-                _ = RenameAt2(destinationParent, destinationName, sourceParent, sourceName, 1 /* RENAME_NOREPLACE */);
-            throw new IOException("The source directory was replaced during the native move. Recheck both protected paths before recovery.");
+            if (RenameAt2(destinationParent, destinationName, sourceParent, sourceName, 1 /* RENAME_NOREPLACE */) == 0
+                && TryLinuxEntry(sourceParent, sourceName) is { } restored && IsSameLinuxEntry(unexpected, restored))
+                throw new IOException("Linux detected a replaced directory entry and reversed its move without replacing another entry.");
         }
-        return true;
+        throw new IOException("Linux could not establish the moved source identity or safely reverse a concurrent replacement. Recheck both protected paths; no publication was confirmed.");
     }
 
     static SafeFileHandle OpenLinuxParent(string directory)
@@ -209,10 +272,28 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     }
 
     static PerformanceDirectoryIdentity IdentityLinux(SafeFileHandle parent, string name)
+        => LinuxDirectoryIdentity(LinuxStat(parent, name, 0x100 /* AT_SYMLINK_NOFOLLOW */));
+
+    static PerformanceDirectoryIdentity LinuxDirectoryIdentity(LinuxDirectoryStat info)
     {
-        var info = LinuxStat(parent, name, 0x100 /* AT_SYMLINK_NOFOLLOW */);
         if ((info.Mode & 0xf000) != 0x4000) throw new IOException("The source must be a physical Linux directory.");
-        if ((info.Mask & 0x901) != 0x901) throw new PlatformNotSupportedException("The Linux filesystem lacks stable directory birthtime or inode evidence.");
+        if (!LinuxEntryHasIdentity(info)) throw new PlatformNotSupportedException("The Linux filesystem lacks stable directory birthtime or inode evidence.");
+        return LinuxPhysicalIdentity(info);
+    }
+
+    static LinuxDirectoryStat? TryLinuxEntry(SafeFileHandle parent, string name) =>
+        StatX(parent, name, 0x100 /* AT_SYMLINK_NOFOLLOW */, 0x901, out var info) == 0 ? info : null;
+
+    static bool LinuxEntryHasIdentity(LinuxDirectoryStat info) => (info.Mask & 0x901) == 0x901 && info.Inode != 0;
+
+    static bool IsSameLinuxEntry(LinuxDirectoryStat expected, LinuxDirectoryStat observed) =>
+        LinuxEntryHasIdentity(expected) && LinuxEntryHasIdentity(observed)
+        && (expected.Mode & 0xf000) == (observed.Mode & 0xf000) && expected.Inode == observed.Inode
+        && expected.DeviceMajor == observed.DeviceMajor && expected.DeviceMinor == observed.DeviceMinor
+        && expected.BirthSeconds == observed.BirthSeconds && expected.BirthNanoseconds == observed.BirthNanoseconds;
+
+    static PerformanceDirectoryIdentity LinuxPhysicalIdentity(LinuxDirectoryStat info)
+    {
         ulong major = info.DeviceMajor, minor = info.DeviceMinor;
         var device = ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & ~0xfful) << 12) | ((major & ~0xffful) << 32);
         return Identity(device, info.Inode, checked(info.BirthSeconds * 1_000_000_000 + info.BirthNanoseconds));
@@ -232,6 +313,22 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     {
         internal IntPtr Status;
         internal UIntPtr Information;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct UnicodeName
+    {
+        internal ushort Length, MaximumLength;
+        internal IntPtr Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes
+    {
+        internal uint Length;
+        internal IntPtr RootDirectory, ObjectName;
+        internal uint Attributes;
+        internal IntPtr SecurityDescriptor, SecurityQualityOfService;
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 256)]
@@ -255,6 +352,9 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, out WindowsFileInfo info);
     [DllImport("ntdll.dll")]
     static extern int NtSetInformationFile(SafeFileHandle handle, out IoStatusBlock status, IntPtr information, uint size, int informationClass);
+    [DllImport("ntdll.dll")]
+    static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes, out IoStatusBlock status,
+        IntPtr allocationSize, uint fileAttributes, uint share, uint disposition, uint options, IntPtr eaBuffer, uint eaLength);
     [DllImport("ntdll.dll")]
     static extern uint RtlNtStatusToDosError(int status);
     [DllImport("libc", EntryPoint = "openat", SetLastError = true)]

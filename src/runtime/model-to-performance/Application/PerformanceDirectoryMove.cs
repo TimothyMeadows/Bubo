@@ -1,10 +1,17 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 namespace Bubo.Performance.Application;
 
 public sealed record PerformanceDirectoryIdentity(string Device, string Inode, string BirthtimeUnixNanoseconds);
-public sealed record PerformanceDirectoryMove(string Action, string Source, string Destination, PerformanceDirectoryIdentity Identity);
+public sealed record PerformanceDirectoryMove(string Action, string Source, string Destination, PerformanceDirectoryIdentity Identity)
+{
+    public static bool NativePlatformSupported => SupportsPlatform(OperatingSystem.IsWindows(), OperatingSystem.IsLinux(), RuntimeInformation.ProcessArchitecture);
+
+    internal static bool SupportsPlatform(bool windows, bool linux, Architecture architecture) =>
+        windows || linux && architecture is Architecture.X64 or Architecture.Arm64;
+}
 public sealed record PerformanceDirectoryMoveResult(string Status, string Action, string Source, string Destination,
     PerformanceDirectoryIdentity Identity);
 
@@ -45,8 +52,8 @@ public sealed partial class PerformanceService
             || birth.ToString(CultureInfo.InvariantCulture) != move.Identity.BirthtimeUnixNanoseconds)
             throw new InvalidOperationException("Performance directory move has an invalid action, path scope or physical identity.");
         var mover = directoryMover ?? throw new PlatformNotSupportedException("No protected no-replace directory mover is configured.");
-        var source = workspace.ResolveWrite(move.Source);
-        var destination = workspace.ResolveWrite(move.Destination);
+        var source = context.ResolveOutputWritePath(move.Source);
+        var destination = context.ResolveOutputWritePath(move.Destination);
         context.ValidateFresh();
         cancellation.ThrowIfCancellationRequested();
         var moved = mover.MoveNoReplace(source, destination, move.Identity);
