@@ -1,0 +1,131 @@
+using System.Text.Json;
+using Bubo.Performance.Application;
+using Bubo.Performance.Domain;
+using Bubo.Performance.Infrastructure;
+using Hephaera.AssetProduction;
+using HostExecutionContext = Bubo.Host.HostExecutionContext;
+
+internal static class Audio2FaceRegistrationTests
+{
+    const string ToolRoot = "local-tools/fixture";
+    const string State = "state";
+    const string Staging = "staging";
+    const string Media = "media";
+    const string TaskId = "audio2face-registration";
+    static readonly string Build = new('b', 64);
+
+    internal static async Task Run(Action<bool, string> check)
+    {
+        var parent = Path.GetFullPath(Path.Combine(".bubo", "areg"));
+        var root = Directory.CreateDirectory(Path.Combine(parent, Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            await VerifyRegistration(root, check);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    static async Task VerifyRegistration(string root, Action<bool, string> check)
+    {
+        FileIdentity Write(string path, byte[] bytes)
+        {
+            var destination = Path.Combine(root, path);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.WriteAllBytes(destination, bytes);
+            return new FileIdentity(path, Workspace.Hash(destination));
+        }
+
+        FileIdentity Json<T>(string path, T value) => Write(path, JsonSerializer.SerializeToUtf8Bytes(value, Workspace.Json));
+
+        var worker = Write(ToolRoot + "/bubo-audio2face.exe", "inert test worker"u8.ToArray());
+        byte[] fakeLibrary = [0x4d, 0x5a, 0, 0xff];
+        var library = Write(ToolRoot + "/audio2x.dll", fakeLibrary);
+        var sdk = Write(ToolRoot + "/notices/sdk-license.txt", "Synthetic SDK license fixture\n"u8.ToArray());
+        var model = Write(ToolRoot + "/notices/model-license.txt", "Synthetic model license fixture\n"u8.ToArray());
+        var solver = Write(ToolRoot + "/solver.bin", [0]);
+        var blendshapes = new { config = "solver.bin", data = "solver.bin" };
+        var descriptor = Json(ToolRoot + "/model.json", new
+        {
+            networkInfoPath = "solver.bin", networkPath = "solver.bin", emotionDatabasePath = "solver.bin",
+            modelConfigPath = "solver.bin", modelDataPath = "solver.bin", blendshapePaths = new { skin = blendshapes, tongue = blendshapes }
+        });
+        var install = new SpeechInstallation("bubo-audio2face-installation/v1", "1ca0f02535ed774f5dbcd724a31cd486368dc783",
+            "win-x64", "regression", "fixture", ToolRoot, worker, descriptor, [worker, library, sdk, model, solver, descriptor], 16_000);
+        var policy = Json("inputs/media.json", new { fixture = true });
+        object Reference(FileIdentity reference, string kind) => new { path = reference.Path, reference.Sha256, kind };
+
+        async Task<PerformanceExecution<object>> Dispatch(FileIdentity[]? notices, SpeechInstallation? selected = null,
+            string state = State, string staging = Staging, string media = Media)
+        {
+            var installation = Json("inputs/installation.json", selected ?? install);
+            var terms = Json("inputs/terms.json", new SpeechTerms("bubo-audio2face-terms/v1", TaskId,
+                "local-audio2face-inference", installation, install.ModelId, DateTimeOffset.UtcNow.AddDays(1), true, 1));
+            var request = Write("inputs/request.json", PerformanceJson.Encode(new PerformanceRequest("bubo-performance-request/v1", "audio2face-fixture",
+                "provision", Registration: new PerformanceRegistrationRequest("audio2face-3d-regression", installation, terms, notices))));
+            var context = Json("context.json", new
+            {
+                schemaVersion = "bubo-host-context/v1", projectRoot = root, task = TaskId,
+                roots = new { state, staging, mediaState = media, tools = new[] { ToolRoot }, inputs = new[] { "inputs" },
+                    outputs = Array.Empty<string>() },
+                policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy,
+                    engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = Build, registrySha256 = Build },
+                    libraries = Array.Empty<string>() },
+                references = new[] { Reference(policy, "policy"), Reference(installation, "input"), Reference(terms, "rights"),
+                    Reference(request, "input") },
+                tools = new[] { new { path = Path.Combine(root, worker.Path), worker.Sha256, kind = "audio2face" } },
+                budgets = new { timeoutSeconds = 30, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = true }
+            });
+            var host = HostExecutionContext.Load(root, context.Path);
+            var workspace = new Workspace(root, host);
+            return await new PerformanceService(workspace, host, Build, null!, new Audio2FaceSpeech(workspace, host))
+                .Execute("provision", request.Path, default, execute: true);
+        }
+
+        async Task Reject(Func<Task<PerformanceExecution<object>>> action, string expected, string message)
+        {
+            try { _ = await action(); }
+            catch (InvalidOperationException error) when (error.Message.Contains(expected, StringComparison.Ordinal))
+            {
+                check(true, message);
+                return;
+            }
+            throw new InvalidOperationException("Expected Audio2Face registration rejection: " + message);
+        }
+
+        const string requiresBoth = "requires the exact SDK and model license notices";
+        await Reject(() => Dispatch(null), requiresBoth, "Audio2Face registration rejects missing SDK and model notices");
+        await Reject(() => Dispatch([sdk]), requiresBoth, "Audio2Face registration rejects a missing model notice");
+        await Reject(() => Dispatch([model]), requiresBoth, "Audio2Face registration rejects a missing SDK notice");
+        await Reject(() => Dispatch([library, model]), requiresBoth, "Audio2Face registration rejects an SDK binary substituted for its notice");
+        await Reject(() => Dispatch([sdk with { Sha256 = library.Sha256 }, model]), "selected checked inventory",
+            "Audio2Face notice identities must bind exact inventory bytes");
+
+        const string overlap = "separate from mutable roots";
+        foreach (var other in new[] { "local-tools", ToolRoot + "/nested" })
+        {
+            await Reject(() => Dispatch([sdk, model], state: other), overlap, "Audio2Face tool and task state roots must be disjoint: " + other);
+            await Reject(() => Dispatch([sdk, model], staging: other), overlap, "Audio2Face tool and staging roots must be disjoint: " + other);
+            await Reject(() => Dispatch([sdk, model], media: other), overlap, "Audio2Face tool and media roots must be disjoint: " + other);
+        }
+
+        var renamedBinary = Write(sdk.Path, fakeLibrary);
+        var changedInstall = install with { Files = install.Files.Select(file => file == sdk ? renamedBinary : file).ToArray() };
+        await Reject(() => Dispatch([renamedBinary, model], changedInstall), "bounded UTF-8 text",
+            "Audio2Face registration rejects binary content even at the selected SDK notice path with a matching inventory digest");
+        check(!Directory.Exists(Path.Combine(root, State)), "Rejected Audio2Face registrations never create a receipt or task state");
+        _ = Write(sdk.Path, "Synthetic SDK license fixture\n"u8.ToArray());
+
+        var result = await Dispatch([model, sdk]);
+        var packet = JsonSerializer.SerializeToElement(result.Data, Workspace.Json);
+        var inventory = packet.GetProperty("inventory");
+        var receipt = packet.GetProperty("receipt").Deserialize<FileIdentity>(Workspace.Json)!;
+        check(packet.GetProperty("stage").GetString() == "installation-registered"
+            && inventory.GetProperty("notices").Deserialize<FileIdentity[]>(Workspace.Json)!.SequenceEqual([model, sdk])
+            && !inventory.GetProperty("smokeTested").GetBoolean() && !inventory.GetProperty("qualified").GetBoolean()
+            && Workspace.Hash(Path.Combine(root, receipt.Path)) == receipt.Sha256,
+            "Audio2Face records exact SDK and model notice identities without launching the synthetic worker");
+    }
+}

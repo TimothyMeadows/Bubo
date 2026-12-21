@@ -43,6 +43,10 @@ internal static partial class PerformanceRequests
         if (request.ValueKind != JsonValueKind.Object
             || request.EnumerateObject().Any(property => property.Value.ValueKind == JsonValueKind.Null))
             throw new InvalidOperationException("Performance requests require an object with no explicitly null fields.");
+        if (request.TryGetProperty("registration", out var registration) && registration.ValueKind == JsonValueKind.Object
+            && registration.TryGetProperty("notices", out _) && registration.TryGetProperty("backend", out var backend)
+            && backend.ValueKind == JsonValueKind.String && backend.GetString() is "gnm-head" or "gnm-prediction")
+            throw new InvalidOperationException("GNM registration uses installation-declared notices and must omit the request notices field.");
     }
 
     internal static void Validate(PerformanceRequest request, string operation)

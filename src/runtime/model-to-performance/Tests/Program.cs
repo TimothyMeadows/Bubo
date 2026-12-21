@@ -207,6 +207,7 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400
 PerformanceLiveTests.Run(Check, Reject);
 await DirectoryMoveTests.Run(Check);
 RigPublicationTests.Run(Check, Reject);
+await Audio2FaceRegistrationTests.Run(Check);
 await GnmDispatchFixtures.Run(Check);
 var streamCli = args is ["--stream-cli", var selectedCli] ? Path.GetFullPath(selectedCli) : null;
 BufferedPerformanceTests.Run(Check, Reject, streamCli);

@@ -221,6 +221,8 @@ def gnm_producer_admission(project, context, policy, clock, admit, save, invoke)
                    policy={**context["policy"], "pipeline": "LOCAL", "media": policy},
                    budgets={**context["budgets"], "maxPrivateBytes": 268435456})
     try:
+        invoke("setup", registration={"backend": "gnm-head", "installation": original, "terms": terms, "notices": None},
+               expected="must omit the request notices field")
         selected = selection("eyes_closed_l")
         invoke("poses", gnm={**selected, "installation": replacement}, expected="terms must bind the exact installation")
         invoke("poses", gnm=selection("unknown_face_control"), expected="exact controls from the authorized OpenXR mapper")
@@ -372,9 +374,21 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     receipt_path = project / baked["bakeReceipt"]["path"]
     original_verification = verification_path.read_bytes()
     original_receipt = receipt_path.read_bytes()
+    receipt = json.loads(original_receipt)
+    assert receipt["bodyClip"] == "ForgeIdle"
+    original_artifacts = [baked[key] for key in ("blend", "package", "verification", "bakeReceipt")]
+    original_artifacts.extend(receipt[key] for key in ("authoredGlb", "authoredBindings"))
+    original_portable = {file.name: ref(file.relative_to(project).as_posix()) for file in package_path.parent.iterdir()}
+    post_bake_calibration = invoke("calibrate", manifest=manifest, calibration=plan)
+    assert post_bake_calibration["stage"] == "rig-calibration-verified"
+    assert post_bake_calibration["poses"] == calibrated["poses"]
+    assert post_bake_calibration["evidence"] != calibrated["evidence"]
+    assert all(ref(artifact["path"]) == artifact for artifact in original_artifacts)
+    assert original_portable == {file.name: ref(file.relative_to(project).as_posix()) for file in package_path.parent.iterdir()}
+    assert invoke("verify-package", **exact_bake) == baked
+    print("PASS: fresh protected calibration preserves the existing ForgeIdle bake, receipt and portable package.")
     verification["curves"]["sha256"] = "0" * 64
     changed_verification = save(baked["verification"]["path"], verification)
-    receipt = json.loads(original_receipt)
     changed_bake = save(baked["bakeReceipt"]["path"], dict(receipt, verification=changed_verification))
     invoke("verify-package", **exact_bake, expected="Host reference hash changed")
     # A trusted host must keep the original receipt. Even if a new reference is

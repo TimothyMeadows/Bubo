@@ -1,3 +1,4 @@
+using System.Text;
 using Bubo.Performance.Domain;
 
 namespace Bubo.Performance.Application;
@@ -61,17 +62,39 @@ public sealed partial class PerformanceService
     ExistingInstallation ExistingSpeech(PerformanceRegistrationRequest request)
     {
         var (installation, terms) = ReadSpeechInstallation(request.Installation, request.Terms);
-        if (request.Notices is not { Length: >= 1 and <= 16 } notices
-            || installation.Files is null || notices.Distinct().Count() != notices.Length)
-            throw new InvalidOperationException("Audio2Face registration requires exact notice files from the selected installation.");
+        PerformanceJson.ValidatePath(installation.ToolRoot);
+        var sdkPath = installation.ToolRoot + "/notices/sdk-license.txt";
+        var modelPath = installation.ToolRoot + "/notices/model-license.txt";
+        if (request.Notices is not { Length: 2 } notices || installation.Files is null
+            || !notices.Any(notice => notice?.Path == sdkPath) || !notices.Any(notice => notice?.Path == modelPath))
+            throw new InvalidOperationException("Audio2Face registration requires the exact SDK and model license notices from the selected installation.");
         foreach (var notice in notices)
         {
             PerformanceJson.ValidateIdentity(notice);
-            if (!installation.Files.Contains(notice) || notice == installation.Model || notice == installation.Worker)
+            if (!installation.Files.Contains(notice))
                 throw new InvalidOperationException("Audio2Face registration notices must belong to the selected checked inventory.");
         }
         return new ExistingInstallation(installation.Target, installation.ModelId, installation.SdkRevision, notices, terms.ExpiresAt,
-            cancellation => speech.VerifyExistingInstallation(installation, cancellation));
+            cancellation =>
+            {
+                speech.VerifyExistingInstallation(installation, cancellation);
+                foreach (var notice in notices) VerifyNoticeText(notice);
+            });
+    }
+
+    void VerifyNoticeText(FileIdentity notice)
+    {
+        const string error = "Audio2Face license notices must be bounded UTF-8 text matching the selected inventory.";
+        using var stream = File.OpenRead(workspace.Resolve(notice.Path));
+        if (stream.Length is < 1 or > 1_048_576) throw new InvalidOperationException(error);
+        var bytes = new byte[(int)stream.Length];
+        stream.ReadExactly(bytes);
+        if (stream.ReadByte() != -1 || PerformanceJson.Hash(bytes) != notice.Sha256) throw new InvalidOperationException(error);
+        string text;
+        try { text = new UTF8Encoding(false, true).GetString(bytes); }
+        catch (DecoderFallbackException exception) { throw new InvalidOperationException(error, exception); }
+        if (!text.Any(char.IsLetter) || text.Any(value => char.IsControl(value) && value is not ('\t' or '\r' or '\n')))
+            throw new InvalidOperationException(error);
     }
 
     ExistingInstallation ExistingGnm(PerformanceRegistrationRequest request)
