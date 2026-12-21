@@ -229,7 +229,7 @@ def gnm_producer_admission(project, context, policy, clock, admit, save, invoke)
         save(metadata["path"], {**layout, "output_expression_names": output_names[::-1]})
         invoke("poses", gnm=selection("eyes_closed_l"), expected="reference digest changed")
         assert not (project / state / "gnm").exists(), "Rejected producer substitutions must never start a native attempt."
-        print("PASS: protected GNM CLI rejects compatible mapper and channel-order substitutions before native inference.")
+        print("PASS: protected GNM CLI rejects explicit null registration notices and mapper or channel-order substitutions.")
     finally:
         context.update(original_context)
 
@@ -379,6 +379,8 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     original_artifacts = [baked[key] for key in ("blend", "package", "verification", "bakeReceipt")]
     original_artifacts.extend(receipt[key] for key in ("authoredGlb", "authoredBindings"))
     original_portable = {file.name: ref(file.relative_to(project).as_posix()) for file in package_path.parent.iterdir()}
+    admit(prepared["rigReceipt"])
+    admit(prepared["inspection"])
     post_bake_calibration = invoke("calibrate", manifest=manifest, calibration=plan)
     assert post_bake_calibration["stage"] == "rig-calibration-verified"
     assert post_bake_calibration["poses"] == calibrated["poses"]
