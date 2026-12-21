@@ -142,7 +142,7 @@
     "resources/model-to-performance/engines/export-native-curves.py": "34c4212043a30edaa88b435c8d086249e064393a5f1f69b880ce6cf560da54ca",
     "resources/model-to-performance/engines/godot/performance_face_driver.gd": "bf5cfb368dfa8375be80357337b5c298535105fb98e454714d597310bd3332b3",
     "resources/model-to-performance/engines/godot/README.md": "c0adda5964c011ac1167195f4503b20c0185774829d91a753196c9f80473499e",
-    "resources/model-to-performance/engines/performance-clock.mjs": "ce97e9de41d419c32702f222b9bd53dfd08abf133b1164cd994826dd21a50060",
+    "resources/model-to-performance/engines/performance-clock.mjs": "5a8f67efdfc4822cd6f5949de1c51577c7e37ed5444293e2239da35c4c94f6f4",
     "resources/model-to-performance/engines/performance-package.mjs": "1a16a48031efa2cb3735db82a46d8eabf65cbc54b57434187e7bb3819675f084",
     "resources/model-to-performance/engines/phaserjs-performance.mjs": "2c82503737b86aef09f182ad76de1d9836fae965462b67236518aabe3b342db8",
     "resources/model-to-performance/engines/README.md": "5404406bed7993f203b9ae689a7f15ddf2acbe5d6e58e613df8d3ada59332164",

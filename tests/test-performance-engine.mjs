@@ -219,6 +219,38 @@ for (const transition of ['ended', 'lost']) {
   await fixture.controller.dispose();
 }
 
+for (const method of ['interrupt', 'stop', 'reset', 'dispose']) {
+  const transport = port();
+  const stop = transport.stop;
+  const events = [];
+  let enterSeek, releaseSeek, firstStop;
+  const seeking = new Promise(resolve => { enterSeek = resolve; });
+  const release = new Promise(resolve => { releaseSeek = resolve; });
+  const quiet = new Promise(resolve => { firstStop = resolve; });
+  transport.seek = async value => {
+    enterSeek();
+    await release;
+    transport.advance('playing', value);
+    events.push('late-seek');
+  };
+  transport.stop = () => { events.push('stop'); stop(); firstStop(); };
+  const {controller} = await actorFixture(transport);
+  await controller.prepare();
+  await controller.play();
+  const stale = assert.rejects(controller.seek(12000), /generation retired/);
+  await seeking;
+  const halted = controller[method]();
+  await quiet;
+  assert.deepEqual(events, ['stop']);
+  assert.deepEqual(transport.read(), {state: 'paused', tick: 0});
+  releaseSeek();
+  await stale;
+  await halted;
+  assert.deepEqual(events, ['stop', 'late-seek', 'stop']);
+  assert.deepEqual(transport.read(), {state: 'paused', tick: 0});
+  await controller.dispose();
+}
+
 let heardAt = 0;
 const audioCalls = [];
 const context = {

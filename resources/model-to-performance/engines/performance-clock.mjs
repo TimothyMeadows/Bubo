@@ -96,13 +96,22 @@ export function bindClockedPerformance({
     if (flight || !from.includes(state)) fail('Operation is unavailable during ' + state + '.');
   }
 
-  async function change(method, args, next, prior) {
+  async function change(method, args, next, prior, stopImmediately = false) {
     const controller = new AbortController();
     const id = ++generation;
+    const operation = {generation: id, signal: controller.signal};
     const task = Promise.resolve().then(async () => {
-      if (prior) await Promise.allSettled([prior]);
+      if (prior && stopImmediately) {
+        // A transport may finish an operation after abort. Silence it now and again
+        // after the stale operation settles, so a late restart cannot become audible.
+        controller.signal.throwIfAborted();
+        const silence = Promise.resolve().then(() => transport.stop(operation));
+        await Promise.allSettled([prior, silence]);
+      } else if (prior) {
+        await Promise.allSettled([prior]);
+      }
       controller.signal.throwIfAborted();
-      return transport[method](...args, {generation: id, signal: controller.signal});
+      return transport[method](...args, operation);
     });
     flight = {task, controller};
     try {
@@ -123,7 +132,7 @@ export function bindClockedPerformance({
     state = next;
     releasing = ease && releaseMs ? {started: now(), channels: curves.map(curve => curve.release())} : null;
     if (!releasing && !holdPose) resetPose();
-    await change('stop', [], next, prior?.task);
+    await change('stop', [], next, prior?.task, next !== 'ended');
   }
 
   function endPlayback(lost) {
