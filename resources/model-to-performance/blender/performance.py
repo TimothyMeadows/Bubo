@@ -115,7 +115,7 @@ def current_objects():
     return sorted(bpy.context.scene.objects, key=lambda obj: obj.name)
 
 
-def check_dependencies():
+def check_dependencies(*, rig_copy=False):
     import bpy
     objects = current_objects()
     require(0 < len(objects) <= 256 and all(obj.name not in ("", CLIP) for obj in objects),
@@ -129,6 +129,9 @@ def check_dependencies():
             "Actor contains linked libraries or unpacked external dependencies")
     require(not any(getattr(owner, "animation_data", None) is not None and owner.animation_data.drivers
                     for owner in [*objects, *bpy.data.shape_keys]), "Actor contains drivers")
+    if rig_copy:
+        require(not any(getattr(owner, "animation_data", None) for owner in [*bpy.data.meshes, *bpy.data.armatures]),
+                "Rig preparation cannot preserve mesh or armature datablock animation or drivers")
     require(not any(image.source == "FILE" and not image.packed_file for image in bpy.data.images),
             "Actor contains unpacked external images")
 
@@ -287,7 +290,7 @@ def copy_admitted(source, snapshot, expected, limit):
     require(digest.hexdigest() == expected, "Actor bytes changed before dependency admission")
 
 
-def load_actor(source, expected, output):
+def load_actor(source, expected, output, *, rig_copy=False):
     import bpy
     require(source.suffix.lower() == ".blend", "Directed performance requires a verified editable Blender source")
     with TemporaryDirectory(prefix="admitted-actor-", dir=output) as temp:
@@ -296,7 +299,7 @@ def load_actor(source, expected, output):
         preflight_actor(snapshot)
         require("FINISHED" in bpy.ops.wm.open_mainfile(filepath=str(snapshot), use_scripts=False, load_ui=False),
                 "Blender failed to open the immutable actor source")
-    check_dependencies()
+    check_dependencies(rig_copy=rig_copy)
 
 
 def admitted_scene():
@@ -551,7 +554,7 @@ def run_rig_copy(job, root, source, output):
     candidate = file_ref(root, job["candidate"]) if reinspection else output / "prepared-rig.blend"
     require(not candidate.is_relative_to(output) if reinspection else not candidate.exists(),
             "Rig copy and verification require distinct owned outputs")
-    load_actor(source, input_ref["sha256"], output)
+    load_actor(source, input_ref["sha256"], output, rig_copy=True)
     original = inspect_scene()["rigFingerprint"]
     require(original == plan["rigFingerprint"], "The editable source differs from the rig preparation fingerprint")
     base = {"input": input_ref, "rigPreparation": plan_ref, "blenderVersion": bpy.app.version_string, "originalFingerprint": original}
@@ -569,7 +572,7 @@ def run_rig_copy(job, root, source, output):
 
     preserved = rig_preparation.scene_signature(original)
     original_rest, _ = rig_preparation.measure(plan, prepared=False)
-    load_actor(candidate, job["candidate"]["sha256"], output)
+    load_actor(candidate, job["candidate"]["sha256"], output, rig_copy=True)
     inspection = inspect_scene()
     ignored = (plan["mesh"], plan["bone"])
     filtered = inspect_scene(ignored)["rigFingerprint"]

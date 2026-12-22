@@ -573,7 +573,7 @@ def native_rig_copy(blender, project, context, admit, save, ref, invoke, execute
             assert failed.returncode and error in failed.stderr + failed.stdout, failed.stderr + failed.stdout
 
         keep_historical_identity = ("tamper-edge", "tamper-nla", "tamper-group", "tamper-mode", "tamper-key-mute",
-                                    "tamper-key-pin", "tamper-slot")
+                                    "tamper-key-pin", "tamper-slot", "tamper-equipment-render", "tamper-equipment-weights")
         for mutation in ("tamper-action", "tamper-rotation", *keep_historical_identity):
             tampered_path = prefix + f"/{mutation}.blend"
             execute(fixture, mutation, project / result["candidate"]["path"], project / tampered_path)
@@ -613,15 +613,22 @@ def native_rig_copy(blender, project, context, admit, save, ref, invoke, execute
         conflicting_rights = admit(save(prefix + "/already-bound-rights.json", {**grant, "source": conflicting}), "rights")
         reject_native(request("already-bound", {**plan, "source": conflicting, "rigFingerprint": result["rigFingerprint"]},
                               conflicting, conflicting_rights), "deform binding already exists")
-        constrained_path = prefix + "/constrained-ancestor.blend"
-        execute(fixture, "constrain-head", project / source_path, project / constrained_path)
-        constrained = admit(ref(constrained_path))
-        constrained_job = {**inspect_job, "input": constrained, "outputDir": prefix + "/inspect-constrained-ancestor"}
-        execute("blender/performance.py", "--job", project / save(prefix + "/inspect-constrained-ancestor.json", constrained_job)["path"])
-        constrained_fingerprint = json.loads((project / constrained_job["outputDir"] / "inspection.json").read_bytes())["rigFingerprint"]
-        constrained_rights = admit(save(prefix + "/constrained-rights.json", {**grant, "source": constrained}), "rights")
-        reject_native(request("constrained-ancestor", {**plan, "source": constrained, "rigFingerprint": constrained_fingerprint},
-                              constrained, constrained_rights), "each of its ancestors must be unconstrained")
+        incompatible_sources = {
+            "constrain-head": "each of its ancestors must be unconstrained",
+            "parent-vertex-equipment": "cannot own vertex-parented attachments",
+            "segment-jaw": "requires a single-segment deform bone",
+            "mesh-driver": "cannot preserve mesh or armature datablock animation or drivers",
+            "armature-driver": "cannot preserve mesh or armature datablock animation or drivers",
+        }
+        for mutation, message in incompatible_sources.items():
+            path = prefix + f"/{mutation}-source.blend"
+            execute(fixture, mutation, project / source_path, project / path)
+            changed = admit(ref(path))
+            inspect_changed = {**inspect_job, "input": changed, "outputDir": prefix + f"/inspect-{mutation}"}
+            execute("blender/performance.py", "--job", project / save(prefix + f"/inspect-{mutation}.json", inspect_changed)["path"])
+            fingerprint = json.loads((project / inspect_changed["outputDir"] / "inspection.json").read_bytes())["rigFingerprint"]
+            current_rights = admit(save(prefix + f"/{mutation}-rights.json", {**grant, "source": changed}), "rights")
+            reject_native(request(mutation, {**plan, "source": changed, "rigFingerprint": fingerprint}, changed, current_rights), message)
         assert len(list((project / "rig-copy-staging").glob("*/completed.json"))) == 1
         print("PASS: protected editable rig copy binds a three-vertex insert to the jaw, preserves the original and hammer action, and rejects changed ancestry.")
         print(f"Rig-copy fixture measurements in Blender units: rest error {verification['maxRestError']:.9g}, "

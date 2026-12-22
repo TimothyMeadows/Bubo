@@ -38,6 +38,12 @@ def add_insert():
     obj.vertex_groups.new(name="ReviewedInsert").add([0, 1, 2], 1, "REPLACE")
     modifier = obj.modifiers.new(name="ApprovedSkin", type="ARMATURE")
     modifier.object = bpy.data.objects["SmithRig"]
+    guard = mesh.copy()
+    guard.name = "FixtureGuardGeometry"
+    equipment = bpy.data.objects.new("FixtureSkinnedGuard", guard)
+    bpy.context.scene.collection.objects.link(equipment)
+    equipment.vertex_groups.new(name="Jaw").add([0, 1, 2], 1, "REPLACE")
+    equipment.modifiers.new(name="EquipmentSkin", type="ARMATURE").object = modifier.object
     witness = bpy.data.meshes.new("FixtureLooseEdgeGeometry")
     witness.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1)], [])
     bpy.context.scene.collection.objects.link(bpy.data.objects.new("FixtureLooseEdge", witness))
@@ -119,7 +125,8 @@ def check_slots(path):
 parser = argparse.ArgumentParser()
 parser.add_argument("stage", choices=("make", "check", "check-rotation", "check-slots", "tamper-action", "tamper-edge", "tamper-nla",
                                      "tamper-rotation", "tamper-group", "tamper-mode", "tamper-key-mute", "tamper-key-pin", "tamper-slot",
-                                     "constrain-head"))
+                                     "constrain-head", "parent-vertex-equipment", "segment-jaw", "mesh-driver", "armature-driver",
+                                     "tamper-equipment-render", "tamper-equipment-weights"))
 parser.add_argument("source")
 parser.add_argument("destination")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
@@ -171,10 +178,27 @@ else:
     elif args.stage == "tamper-slot":
         assign_slot_motion(bpy.data.objects["FixtureSlotProbe"], swap=True)
         bpy.context.scene.frame_set(0)
-    else:
+    elif args.stage == "constrain-head":
         target = bpy.data.objects.new("DisplacedHeadTarget", None)
         bpy.context.scene.collection.objects.link(target)
         target.location.x = .25
         constraint = bpy.data.objects["SmithRig"].pose.bones["Head"].constraints.new("COPY_LOCATION")
         constraint.target = target
+    elif args.stage == "parent-vertex-equipment":
+        equipment = bpy.data.objects["FixtureSkinnedGuard"]
+        equipment.parent = bpy.data.objects["FixtureLowerTeeth"]
+        equipment.parent_type = "VERTEX_3"
+        equipment.parent_vertices = (0, 1, 2)
+        bpy.context.view_layer.update()
+    elif args.stage == "segment-jaw":
+        bpy.data.objects["SmithRig"].data.bones["Jaw"].bbone_segments = 3
+    elif args.stage in {"mesh-driver", "armature-driver"}:
+        obj = bpy.data.objects["FixtureSkinnedGuard" if args.stage == "mesh-driver" else "SmithRig"]
+        obj.data["FixtureDriven"] = .25
+        obj.data.driver_add('["FixtureDriven"]').driver.type = "SUM"
+        assert obj.data.animation_data.drivers
+    elif args.stage == "tamper-equipment-render":
+        bpy.data.objects["FixtureSkinnedGuard"].modifiers["EquipmentSkin"].show_render = False
+    elif args.stage == "tamper-equipment-weights":
+        bpy.data.objects["FixtureSkinnedGuard"].modifiers["EquipmentSkin"].use_vertex_groups = False
     bpy.ops.wm.save_as_mainfile(filepath=args.destination, copy=True, compress=False)

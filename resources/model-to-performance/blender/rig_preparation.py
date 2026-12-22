@@ -35,10 +35,13 @@ def binding(plan, prepared):
             and mesh.animation_data is None and not mesh.constraints
             and (mesh.parent is None or mesh.parent == armature and mesh.parent_type == "OBJECT")
             and len(mesh.data.vertices) == plan["vertexCount"], "Rig preparation requires the declared isolated, single-user rigid mesh")
+    require(not any(child.parent_type in {"VERTEX", "VERTEX_3"} for child in mesh.children),
+            "Rigid insert cannot own vertex-parented attachments")
     require(armature is not None and armature.type == "ARMATURE" and armature.data.users == 1,
             "Rig preparation requires the declared single-user armature")
     bone = armature.pose.bones.get(plan["bone"])
     require(bone is not None and bone.bone.use_deform, "Rig preparation requires the declared existing deform bone")
+    require(bone.bone.bbone_segments == 1, "Rigid insert requires a single-segment deform bone")
     ancestor = bone
     while ancestor is not None:
         require(not ancestor.constraints, "The declared deform bone and each of its ancestors must be unconstrained")
@@ -146,6 +149,14 @@ def scene_signature(rig_fingerprint):
     evidence["pinnedShapeKeys"] = [(obj.name, obj.show_only_shape_key, obj.active_shape_key_index if obj.show_only_shape_key else None)
                                    for obj in sorted(bpy.data.objects, key=lambda item: item.name)
                                    if obj.type == "MESH" and obj.data.shape_keys is not None]
+    evidence["armatureModifiers"] = [
+        (obj.name, index, modifier.name, modifier.object.name if modifier.object is not None else None,
+         modifier.show_viewport, modifier.show_render, modifier.show_in_editmode, modifier.show_on_cage,
+         modifier.use_vertex_groups, modifier.use_bone_envelopes, modifier.use_deform_preserve_volume,
+         modifier.use_multi_modifier, modifier.vertex_group, modifier.invert_vertex_group)
+        for obj in sorted(bpy.context.scene.objects, key=lambda item: item.name)
+        for index, modifier in enumerate(obj.modifiers) if modifier.type == "ARMATURE"
+    ]
     evidence["edges"] = []
     count = 0
     for obj in sorted(bpy.context.scene.objects, key=lambda item: item.name):
