@@ -47,11 +47,10 @@ public static class Audio2FaceTrack
     public static Audio2FaceProjection Decode(Stream output, Clock master, int expectedRate, int sentSamples,
         Audio2FaceMap map, FrameRate expectedCadence, CancellationToken cancellation)
     {
-        Timeline.ValidateClock(master);
-        ValidateCadence(expectedCadence);
+        ArgumentNullException.ThrowIfNull(expectedCadence);
         if (!output.CanSeek || output.Position != 0 || output.Length is < 32 or > MaximumOutputBytes)
             throw new InvalidOperationException("Audio2Face output is missing, truncated or exceeds its byte ceiling.");
-        var bindings = Index(map);
+        var bindings = IndexForClock(map, master, expectedCadence);
 
         using var reader = new BinaryReader(output, Utf8, leaveOpen: true);
         if (!reader.ReadBytes(8).AsSpan().SequenceEqual("BUBOA2F1"u8))
