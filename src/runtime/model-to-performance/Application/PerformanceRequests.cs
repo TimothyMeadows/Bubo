@@ -11,7 +11,10 @@ public sealed record PerformanceRequest(string SchemaVersion, string RequestId, 
     AudioInterval? Audio = null, SpeechRequest? Speech = null, FileIdentity? BakeReceipt = null,
     GnmRequest? Gnm = null, BufferedStreamRequest? Stream = null, FileIdentity? ContactProbes = null,
     PerformanceRegistrationRequest? Registration = null, FileIdentity? Calibration = null,
-    PerformanceDirectoryMove? DirectoryMove = null);
+    PerformanceDirectoryMove? DirectoryMove = null)
+{
+    public PrepareCaptureRequest? PrepareCapture { get; init; }
+}
 
 public sealed record PerformanceRegistrationRequest(string Backend, FileIdentity Installation, FileIdentity Terms,
     FileIdentity[]? Notices = null);
@@ -31,7 +34,8 @@ public sealed record PerformanceExecution<T>(string RequestId, string RequestSha
 internal static partial class PerformanceRequests
 {
     internal static readonly string[] Operations = ["doctor", "setup", "provision", "init", "inspect", "status",
-        "prepare-rig", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "poses", "capture", "stream", "contact-qa", "move-directory"];
+        "prepare-rig", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "poses", "capture",
+        "prepare-capture", "stream", "contact-qa", "move-directory"];
 
     [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}\\z", RegexOptions.CultureInvariant)]
     internal static partial Regex Id();
@@ -56,7 +60,7 @@ internal static partial class PerformanceRequests
             throw new InvalidOperationException("Performance request schema, operation or request identity differs.");
         var init = operation == "init";
         var gnm = operation is "poses" or "capture";
-        var stage = !init && !gnm && operation is not ("doctor" or "setup" or "provision" or "speech" or "stream" or "move-directory");
+        var stage = !init && !gnm && operation is not ("doctor" or "setup" or "provision" or "speech" or "prepare-capture" or "stream" or "move-directory");
         var native = operation is "prepare-rig" or "bake";
         var bake = operation == "bake";
         if (stage != (request.Manifest is not null) || init != (request.Recipe is not null)
@@ -67,6 +71,7 @@ internal static partial class PerformanceRequests
             || request.BakeReceipt is not null && operation is not ("bake" or "export" or "verify-package" or "validate" or "status" or "contact-qa")
             || request.BakeReceipt is null && operation is ("export" or "verify-package" or "contact-qa")
             || (operation == "speech") != (request.Speech is not null) || gnm != (request.Gnm is not null)
+            || (operation == "prepare-capture") != (request.PrepareCapture is not null)
             || (operation == "stream") != (request.Stream is not null)
             || (operation == "move-directory") != (request.DirectoryMove is not null)
             || request.Registration is not null && operation is not ("setup" or "provision")

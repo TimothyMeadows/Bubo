@@ -6,6 +6,8 @@ if (args is ["gpu-guardian", "run", ..])
     return await GpuGuardian.Serve(args[2..]);
 if (args is ["--gnm-process-fixture", var processMarker])
     return await GnmOwnedProcessFixture.Worker(processMarker);
+if (args is ["--capture-process-fixture", var captureScenario])
+    return await PreparedCaptureProcessFixtures.Worker(captureScenario);
 if (args is ["--gnm-child-fixture"])
 {
     await Task.Delay(Timeout.InfiniteTimeSpan);
@@ -209,6 +211,8 @@ await DirectoryMoveTests.Run(Check);
 RigPublicationTests.Run(Check, Reject);
 await Audio2FaceRegistrationTests.Run(Check);
 await GnmDispatchFixtures.Run(Check);
+PreparedCaptureFixtures.Run(Check, Reject);
+await PreparedCaptureProtectionFixtures.Run(Check);
 var streamCli = args is ["--stream-cli", var selectedCli] ? Path.GetFullPath(selectedCli) : null;
 BufferedPerformanceTests.Run(Check, Reject, streamCli);
 Console.WriteLine($"PASS: {assertions} model-to-performance CPU assertions.");

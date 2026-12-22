@@ -7,8 +7,15 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
-    IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm, IPerformanceDirectoryMover? directoryMover)
+    IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm, IPerformanceDirectoryMover? directoryMover,
+    IPreparedCaptureDecoder? captureDecoder)
 {
+    public PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
+        IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm, IPerformanceDirectoryMover? directoryMover)
+        : this(workspace, context, buildSha256, authoring, speech, gnm, directoryMover, null)
+    {
+    }
+
     public PerformanceService(Workspace workspace, HostExecutionContext context, string buildSha256,
         IPerformanceAuthoring authoring, IPerformanceSpeech speech, IPerformanceGnm gnm)
         : this(workspace, context, buildSha256, authoring, speech, gnm, null)
@@ -46,7 +53,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["request"] = "bubo-performance-request/v1", ["recipe"] = "bubo-performance-recipe/v1",
             ["manifest"] = ManifestSchema, ["rig"] = "bubo-face-rig/v1", ["track"] = "bubo-face-track/v1",
             ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
-            ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema
+            ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
+            ["captureSelection"] = CaptureSelectionSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["directoryMove"] = new JsonObject
@@ -116,6 +124,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             "doctor" or "setup" => Diagnostics(operation),
             "speech" => await GenerateSpeech(request.Value, cancellation),
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
+            "prepare-capture" => await PrepareCapture(request.Value, request.Identity, cancellation),
             "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
             "move-directory" => MoveDirectory(request.Value.DirectoryMove!, cancellation),
             "init" => Initialize(request.Value, cancellation),

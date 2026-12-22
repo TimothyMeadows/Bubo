@@ -387,7 +387,7 @@ internal static class DirectoryMoveTests
             "Windows handle-relative rename cannot follow a junction attached to the destination parent after its verification");
     }
 
-    static void SetJunction(string directory, string? target)
+    internal static void SetJunction(string directory, string? target)
     {
         const uint genericWrite = 0x40000000, shareReadWriteDelete = 7, openExisting = 3;
         const uint openReparsePointAndDirectory = 0x02200000, setReparsePoint = 0x000900a4, deleteReparsePoint = 0x000900ac;

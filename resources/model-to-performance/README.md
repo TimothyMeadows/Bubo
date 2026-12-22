@@ -11,7 +11,7 @@ bubo model-to-performance OP --api-version 2 --root PROJECT \
   --host-context PROJECT_CONTEXT_JSON --request PROJECT_REQUEST_JSON
 ```
 
-The host registers the request and each source identity in an art context with the current style and engine selection. Production stages use paths relative to the project and files with exact SHA-256 identities. Only the registered Blender executable uses an absolute path. The canonical JSON shapes are in [contracts.schema.json](schemas/contracts.schema.json). The CLI also enforces semantic checks such as ordered keys, calibrated target ranges, current rights, and byte identity.
+The host registers the request and each source identity in an art context with the current style and engine selection. Production stages use paths relative to the project and files with exact SHA-256 identities. Native tools such as Blender and FFmpeg use protected, exact absolute executable references. The canonical JSON shapes are in [contracts.schema.json](schemas/contracts.schema.json). The CLI also enforces semantic checks such as ordered keys, calibrated target ranges, current rights, and byte identity.
 
 | Operation | Input and result |
 | --- | --- |
@@ -25,10 +25,15 @@ The host registers the request and each source identity in an art context with t
 | `compose` | Resolve ownership and compose the protected normalized tracks to exact target curves. |
 | `speech` | Optionally produce a normalized speech track before initializing the recipe. This requires an independently verified local Audio2Face installation and exact take authorization. |
 | `poses`, `capture` | Optionally produce a normalized GNM authored or capture track before initialization. These routes require a registered Windows x64 Python/model closure, current terms, explicit source authority and the shared native owner. |
+| `prepare-capture` | Decode one consented, explicitly selected video stream into the private RGB and exact PTS files used by GNM. Register the exact local FFmpeg executable with its absolute path and SHA-256, and supply a complete performer ROI/cut selection. |
 | `bake` | Bind the exact prepared rig and independent model decision, save Blender and GLB, and verify with another Blender process. |
 | `export`, `verify-package` | Reread the completed package, inventory, exact source and bake receipts and bindings without changing the candidate or launching Blender. |
 | `contact-qa` | Measure calibrated contact and deformation probes against the verified portable clip in fresh Blender. |
 | `validate` | Validate the exact current recipe, composition, or baked package at its available stage. |
+
+Capture preparation gives FFmpeg the exact verified bytes from storage held by the Bubo process. Linux verifies the sealed media and executable snapshots before using their held `/proc` descriptors. The Linux host must allow executable sealed anonymous files and child access to the parent's descriptors. Windows feeds a new unshared, delete-on-close snapshot over standard input. It requires the decoder image on a fixed local NTFS drive and holds the physical image and its reparse-free ancestors against filesystem replacement through launch. The Windows image lease covers its on-disk path and does not isolate the process's OS drive namespace. Select a streamable file for the Windows path, such as a fast-start MOV or MP4. A file that needs a seekable demuxer input requires a separate approved conversion. The worker checks current consent, context and registered decoder identity at process launch.
+
+The decoder emits at most the admitted 6,000 full-size RGB frames, capped at 512 MiB. A separate 1-pixel filter branch reports whether more frames exist without producing another full-size frame. FFmpeg can still probe the container and buffer decoded input for codec reordering within the owned process and deadline limits. The operation emits no audio files.
 
 Run calibration and keep the selected rig map tied to the actual Blender inspection fingerprint. A named shape key has an exact object, target, range and neutral weight. A bone mapping names one object, bone and unit local rotation axis and uses radians. Conflicting owners, changed targets or inconsistent neutral values stop authoring. The fixed Blender script closure is covered by the compiled Bubo resource catalogue. The script never runs embedded Blender code or installs anything.
 
