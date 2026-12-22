@@ -51,6 +51,7 @@ def main():
           and live['profile'] == 'audio2face-3d-regression' and live['transport'] == 'local-named-pipe'
           and live['endpointPrefix'] == performance['bufferedPlayback']['endpointPrefix']
           and live['input'] == 'authorized-completed-mono-wav' and live['requiresStreamingWorkerBuild'] is True
+          and live['terminalClaim'] is True
           and set(live['supportedTargets']) == {'win-x64', 'linux-x64'}
           and all(live[key] is False for key in ('installed', 'verified', 'smokeTested', 'qualified', 'liveSynthesis')),
           'incremental provider capability is opt-in and makes no qualification claim')

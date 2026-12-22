@@ -85,6 +85,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["supportedTargets"] = new JsonArray("win-x64", "linux-x64"),
             ["platformSupported"] = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
                 == System.Runtime.InteropServices.Architecture.X64 && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()),
+            ["terminalClaim"] = true,
             ["requiresStreamingWorkerBuild"] = true, ["installed"] = false, ["verified"] = false,
             ["smokeTested"] = false, ["qualified"] = false, ["liveSynthesis"] = false
         },
