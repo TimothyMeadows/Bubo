@@ -11,6 +11,8 @@ public sealed partial class PerformanceService
     internal const string ConditioningProfile = "audio2emotion-v2.2";
     internal const string ConditioningRelease = "ce1358310179ed7f6b6ea63fe4fa9de5694c1b87";
     const string ConditioningSourceNetwork = "92eab06c234b78ee3d5efe4762d0ac198cf39e085f942fe8e1065120e3d411b7";
+    static readonly string[] ConditioningFiles = ["LICENSE", "model.json", "model_config.json", "network_info.json", "network.onnx", "network.trt"];
+    internal static ReadOnlySpan<string> ConditioningInventoryNames => ConditioningFiles;
     sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
         Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority,
         Func<CancellationToken, Task> Reserve, Func<FileIdentity?> VerifyIssuedClaim)
@@ -213,17 +215,28 @@ public sealed partial class PerformanceService
             "input", 1_048_576, cancellation);
         PerformanceJson.ValidateIdentity(installation.Model);
         PerformanceJson.ValidateIdentity(installation.License);
+        PerformanceJson.ValidatePath(installation.ToolRoot);
         var modelFolder = installation.ToolRoot + "/";
         var speechFolder = audio2Face.ToolRoot + "/";
         var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (modelFolder.StartsWith(speechFolder, pathComparison) || speechFolder.StartsWith(modelFolder, pathComparison))
             throw new InvalidOperationException("Audio2Emotion conditioning requires its own closed tool directory.");
+        var missing = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in ConditioningInventoryNames) missing.Add(modelFolder + file);
+        const string invalidInventory = "Audio2Emotion conditioning requires the six unique canonical files of its closed installation.";
+        if (installation.Files is null || installation.Files.Length != missing.Count)
+            throw new InvalidOperationException(invalidInventory);
+        foreach (var file in installation.Files)
+        {
+            if (file is null || !Mixer.IsDigest(file.Sha256) || !missing.Remove(file.Path))
+                throw new InvalidOperationException(invalidInventory);
+        }
         if (installation.SchemaVersion != "bubo-audio2emotion-installation/v1" || installation.SdkRevision != SdkRevision
             || installation.ReleaseRevision != ConditioningRelease || installation.Target != audio2Face.Target
             || installation.Model.Path != modelFolder + "model.json"
             || installation.SourceNetwork != new FileIdentity(modelFolder + "network.onnx", ConditioningSourceNetwork)
             || installation.License.Path != modelFolder + "LICENSE"
-            || installation.Files is null || !new[] { installation.Model, installation.SourceNetwork, installation.License }
+            || !new[] { installation.Model, installation.SourceNetwork, installation.License }
                 .All(installation.Files.Contains))
             throw new InvalidOperationException("Audio2Emotion v2.2 requires the exact source network and local model in its separate closed installation.");
 

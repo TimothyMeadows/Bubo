@@ -31,7 +31,8 @@ internal static class Audio2EmotionConditioningTests
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             foreach (var mode in new[] { "neutral", "selected", "profile", "release", "source", "expired", "denied", "wrong-take",
-                "wrong-role", "overlap", "revoked", "live", "direct-diffusion-without-identity" })
+                "wrong-role", "overlap", "revoked", "live", "direct-diffusion-without-identity", "inventory-missing",
+                "inventory-duplicate", "inventory-noncanonical" })
                 await Exercise(Path.Combine(root, mode), mode, check, deadline.Token);
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -76,9 +77,17 @@ internal static class Audio2EmotionConditioningTests
             var source = new FileIdentity(toolRoot + "/network.onnx", scenario == "source" ? Digest : Source);
             var license = new FileIdentity(toolRoot + "/LICENSE", new string('c', 64));
             var modelRelease = scenario == "release" ? new string('a', 40) : PerformanceService.ConditioningRelease;
+            var config = new FileIdentity(toolRoot + "/model_config.json", Digest);
+            FileIdentity[] inventory = [model, source, license, new(toolRoot + "/network_info.json", Digest), config];
+            inventory = scenario switch
+            {
+                "inventory-missing" => inventory,
+                "inventory-duplicate" => [.. inventory, config],
+                "inventory-noncanonical" => [.. inventory, new(toolRoot + "/other/../network.trt", Digest)],
+                _ => [.. inventory, new(toolRoot + "/network.trt", Digest)]
+            };
             conditioner = new Audio2EmotionInstallation("bubo-audio2emotion-installation/v1", modelRelease, Sdk,
-                "win-x64", toolRoot, model, source, license, [model, source, license, new(toolRoot + "/network_info.json", Digest),
-                    new(toolRoot + "/model_config.json", Digest), new(toolRoot + "/network.trt", Digest)]);
+                "win-x64", toolRoot, model, source, license, inventory);
             var conditioningInstall = Json("conditioner", conditioner);
             emotionTerms = Json("conditioner-terms", new Audio2EmotionTerms("bubo-audio2emotion-terms/v1", TaskId,
                 "offline-audio2face-internal-conditioning", modelRelease, install, conditioningInstall, model, source, license,
@@ -111,14 +120,28 @@ internal static class Audio2EmotionConditioningTests
             references = scope, tools = Array.Empty<object>(), budgets = new { timeoutSeconds = 20, maxLogBytes = 32768 },
             permissions = new { promotion = false, provisioning = false }
         }));
-        var host = HostExecutionContext.Load(root, "context.json");
+        var wavePath = Path.GetFullPath(wav.Path, root);
+        var waveOpens = 0;
+        var host = HostExecutionContext.Load(root, "context.json", new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
+            file =>
+            {
+                if (file == wavePath) waveOpens++;
+                return File.OpenRead(file);
+            }, reference => reference.Path == wav.Path), cancellation);
         var workspace = new Workspace(root, host);
         var input = new SpeechNativeInput("state/direct", faceInstall, install, terms, wav, authorization, mapping, speechMap,
             Clock, new(0), Clock.Length, 1) { Conditioning = chosen is null ? null : new Audio2EmotionNativeInput(chosen, conditioner!) };
-        if (scenario is "denied" or "expired" or "wrong-take" or "direct-diffusion-without-identity")
+        var invalidInventory = scenario.StartsWith("inventory-", StringComparison.Ordinal);
+        const string inventoryDiagnostic = "six unique canonical files";
+        if (invalidInventory || scenario is "denied" or "expired" or "wrong-take" or "direct-diffusion-without-identity")
         {
             var direct = new Audio2FaceSpeech(workspace, host);
-            var diagnostic = scenario == "direct-diffusion-without-identity" ? "selected identity" : "Current Audio2Emotion v2.2 terms";
+            var diagnostic = scenario switch
+            {
+                "direct-diffusion-without-identity" => "selected identity",
+                _ when invalidInventory => inventoryDiagnostic,
+                _ => "Current Audio2Emotion v2.2 terms"
+            };
             try
             {
                 _ = await direct.Generate(input, static () => { }, _ => throw new Exception("The CPU control cannot reserve a worker."), cancellation);
@@ -126,8 +149,8 @@ internal static class Audio2EmotionConditioningTests
             }
             catch (InvalidOperationException error) when (error.Message.Contains(diagnostic, StringComparison.Ordinal))
             {
-                check(!Directory.Exists(workspace.Resolve("state")),
-                    "public native speech rejects " + scenario + " before preparation or reservation");
+                check(waveOpens == 0 && !Directory.Exists(workspace.Resolve("state")),
+                    "public native speech rejects " + scenario + " before opening WAV, preparation or reservation");
             }
             if (scenario == "direct-diffusion-without-identity") return;
         }
@@ -151,7 +174,7 @@ internal static class Audio2EmotionConditioningTests
             var receipt = envelope.GetProperty("evidence").Deserialize<FileIdentity>(Workspace.Json)!;
             using var evidence = JsonDocument.Parse(File.ReadAllBytes(workspace.Resolve(receipt.Path)));
             var hasConditioning = evidence.RootElement.TryGetProperty("conditioning", out var recorded);
-            check(worker.Calls == 1 && worker.Conditioning == chosen && hasConditioning == (scenario == "selected")
+            check(waveOpens > 0 && worker.Calls == 1 && worker.Conditioning == chosen && hasConditioning == (scenario == "selected")
                 && (!hasConditioning || recorded.GetProperty("terms").Deserialize<FileIdentity>(Workspace.Json) == emotionTerms)
                 && !envelope.GetProperty("qualified").GetBoolean() && !Directory.Exists(workspace.Resolve("tools")),
                 "offline " + scenario + " preserves exact selection evidence through an explicitly model-free worker");
@@ -162,6 +185,7 @@ internal static class Audio2EmotionConditioningTests
         catch (Exception error) when (error is InvalidOperationException or FileNotFoundException)
         {
             check(worker.Calls == (scenario == "revoked" ? 1 : 0) && worker.Completed == 0
+                && (!invalidInventory || waveOpens == 0 && error.Message.Contains(inventoryDiagnostic, StringComparison.Ordinal))
                 && !Directory.Exists(workspace.Resolve("state")) && !Directory.Exists(workspace.Resolve("media")),
                 "conditioning " + scenario + " fails before inference, output, or attempt claims");
             return;

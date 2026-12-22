@@ -329,12 +329,12 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             || new[] { input.Attempt, input.Wav.Path, host.StateRoot, host.StagingRoot, host.MediaStateRoot }
                 .Any(other => Overlap(other, root)))
             throw new InvalidOperationException("Audio2Emotion conditioning requires its own closed tool directory.");
-        if (install.Files is not { Length: 6 } || install.Files.Any(item => item is null || !Mixer.IsDigest(item.Sha256)))
+        var names = PerformanceService.ConditioningInventoryNames;
+        if (install.Files is null || install.Files.Length != names.Length || install.Files.Any(item => item is null || !Mixer.IsDigest(item.Sha256)))
             throw new InvalidOperationException("Audio2Emotion conditioning needs its exact six-file installation.");
         var files = new Dictionary<string, FileIdentity>(StringComparer.Ordinal);
         foreach (var item in install.Files)
             if (!files.TryAdd(item.Path, item)) throw new InvalidOperationException("Audio2Emotion conditioning contains a duplicate file.");
-        string[] names = ["LICENSE", "model.json", "model_config.json", "network_info.json", "network.onnx", "network.trt"];
         var custody = new NativeFileCustody.WaveReferenceGuard { PrivateWaves = NativeFileCustody.RegisteredPrivateWaves(host) };
         foreach (var name in names)
         {
