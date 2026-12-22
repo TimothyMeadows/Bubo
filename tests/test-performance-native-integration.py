@@ -23,6 +23,7 @@ authenticity and creative/runtime asset acceptance remain outside the harness.
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
@@ -106,7 +107,7 @@ def held_file(path, maximum, *, minimum=1):
     before = path.lstat()
     require(stat.S_ISREG(before.st_mode) and not getattr(before, "st_file_attributes", 0) & 0x400
             and before.st_nlink == 1 and minimum <= before.st_size <= maximum, "Expected a bounded single-link physical file.")
-    with path.open("rb") as stream:
+    with path.open("rb", buffering=0) as stream:
         opened = os.fstat(stream.fileno())
         require(stamp(opened) == stamp(before), "File changed during qualification admission.")
         yield stream
@@ -139,15 +140,24 @@ def document(root, reference, limit=MAX_JSON):
     return json_object(raw), identity
 
 
-def hash_file(path, expected, maximum=MAX_ASSET, *, minimum=1):
+def hash_file(path, expected, maximum=MAX_ASSET, *, minimum=1, before_body=None):
+    if before_body:
+        before_body()
     with held_file(path, maximum, minimum=minimum) as stream:
         identity = sha256()
         size = 0
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
+        while True:
+            if before_body:
+                before_body()
+            block = stream.read(1024 * 1024)
+            if not block:
+                break
             size += len(block)
             require(size <= maximum, "Artifact exceeds its qualification byte bound.")
             identity.update(block)
     require(identity.hexdigest() == digest(expected), "Artifact digest differs from its pinned identity.")
+    if before_body:
+        before_body()
     return size
 
 
@@ -346,10 +356,76 @@ def tool_inventory(root, tool, inventory, roots, speech):
     return snapshot
 
 
-def provider_inputs(root, case, selection, roots, *, rehash):
+def require_provider_reference(context, reference, kind):
+    ref = file_ref(reference)
+    require([entry for entry in context["references"] if entry.get("path") == ref["path"]] == [dict(ref, kind=kind)],
+            "Provider qualification needs its exact registered " + kind + " role: " + ref["path"])
+
+def provider_authority(root, case, selection, context, installation):
+    def authority(reference, kind):
+        require_provider_reference(context, reference, kind)
+        require(not reference["path"].lower().endswith(".wav"), "A WAV cannot be an authority descriptor.")
+        try:
+            value, _ = document(root, reference, 65_536)
+        except ValueError as error:
+            raise ValueError("Retained provider input failed verification: " + reference["path"]) from error
+        expires = value.get("expiresAt")
+        require(isinstance(expires, str), "Provider authority needs a current expiration.")
+        try:
+            expires = datetime.fromisoformat(expires)
+        except ValueError as error:
+            raise ValueError("Provider authority expiration is invalid.") from error
+        require(expires.tzinfo is not None and datetime.now(timezone.utc) < expires,
+                "Provider authority expired before protected media verification.")
+        require(value.get("authorized") is True and value.get("task") == context["task"],
+                "Provider authority must cover the exact task and be authorized.")
+        return value
+
     speech = case == "speech"
+    source = selection["wav" if speech else "source"]
+    require_provider_reference(context, source, "input")
+    grant = authority(selection["authorization"], "consent" if case == "capture" else "rights")
+    terms = authority(selection["terms"], "rights")
+    scope = {"speech": "speech-analysis", "poses": "gnm-pose", "capture": "gnm-capture"}[case]
+    require(grant.get("schemaVersion") == ("bubo-performance-input-authorization/v1" if speech else "bubo-gnm-source-authorization/v1")
+            and grant.get("purpose") == WORKFLOW and grant.get("scope") == scope and grant.get("source") == source,
+            "Provider source grant differs from the exact purpose, scope or input.")
+    require(type(terms.get("maximumAttempts")) is int
+            and 1 <= terms["maximumAttempts"] <= 16 and terms.get("modelId") == installation["modelId"]
+            and terms.get("installation") == selection["installation"], "Provider terms differ from the exact model or allowance.")
+    require((terms.get("schemaVersion"), terms.get("purpose")) == (("bubo-audio2face-terms/v1", "local-audio2face-inference") if speech
+            else ("bubo-gnm-terms/v1", "local-gnm-inference")), "Provider terms differ from the selected workflow.")
+    if not speech:
+        require(terms.get("backend") == selection["backend"] == CASES[case][0]
+                and terms.get("sharedState") == context["roots"]["mediaState"],
+                "GNM terms differ from the exact backend and shared media state.")
+    return grant
+
+
+def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None):
+    speech = case == "speech"
+    require(not selection["installation"]["path"].lower().endswith(".wav"), "A WAV cannot be an installation descriptor.")
+    if context is not None:
+        require_provider_reference(context, selection["installation"], "input")
+        require(os.path.normcase(selection["installation"]["path"]) != os.path.normcase(selection["wav" if speech else "source"]["path"]),
+                "The installation descriptor and protected provider source need distinct paths.")
+    if check_dispatch:
+        check_dispatch()
     installation, _ = document(root, selection["installation"], 8_388_608)
+    def verify_authority():
+        if check_dispatch:
+            check_dispatch()
+        return provider_authority(root, case, selection, context, installation)
+
+    grant = verify_authority() if context is not None else None
     source = selection if speech else document(root, selection["source"], 1_048_576)[0]
+    if grant is not None and not speech:
+        capture = source.get("capture") or {}
+        require(grant.get("original") == capture.get("original") and grant.get("performer") == capture.get("performer"),
+                "GNM source grant differs from the original media or selected performer.")
+        if case == "capture":
+            for key in ("original", "rgb", "timeline"):
+                require_provider_reference(context, capture[key], "input")
     inventory = installation["files"]
     require(isinstance(inventory, list) and 0 < len(inventory) <= (256 if speech else 32_768),
             "The selected provider inventory must be bounded.")
@@ -364,10 +440,12 @@ def provider_inputs(root, case, selection, roots, *, rehash):
                      (("original", 2 * 1024**3), ("rgb", 512 * 1024**2 + 4096), ("timeline", 2 * 1024**2)))
     for item, bound, minimum in files:
         ref = file_ref(item)
+        private = item == selection.get("wav") if speech else case == "capture" and item in source["capture"].values()
         file = project_path(root, ref["path"])
         if rehash:
             try:
-                hash_file(file, ref["sha256"], bound, minimum=minimum)
+                hash_file(file, ref["sha256"], bound, minimum=minimum,
+                          before_body=verify_authority if context is not None and private else None)
             except ValueError as error:
                 raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
     if snapshot:
@@ -684,8 +762,13 @@ def qualify(options, report):
             "Supply separate independent expectations for the exact registered native request.")
     speech = options.case == "speech"
     selection = delivery[0]["speech" if speech else "gnm"]
+    def check_dispatch():
+        document(root, delivery[1], 65_536)
+        document(root, delivery[3], 1_048_576)
+
     try:
-        inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"], rehash=options.retained_report is not None)
+        inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"], rehash=options.retained_report is not None,
+                                 context=delivery[2], check_dispatch=check_dispatch)
     except FileNotFoundError as error:
         raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
     named_events(expectations["events"], clock_length(inputs[1]["clock"]), source=True)
@@ -986,15 +1069,23 @@ class Fixtures(unittest.TestCase):
 
             tool = "tools/selected"
             dependency = put(tool + "/native/inventoried.bin", b"fixture dependency")
-            installation = {"toolRoot": tool, "files": [dependency]}
+            installation = {"toolRoot": tool, "files": [dependency], "modelId": "fixture-provider"}
             roots = {"tools": ["tools"], "state": "state", "staging": "stage", "mediaState": "media"}
             selection = {key: put(key + ".json", {"fixture": key}) for key in ("terms", "authorization", "map")}
             selection.update(installation=put("installation.json", installation), wav=put("take.wav", b"fixture WAV"),
                              clock={"rate": 24_000, "length": "100"})
+            grant = {"schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture", "purpose": WORKFLOW,
+                     "scope": "speech-analysis", "source": selection["wav"], "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
+            terms = {"schemaVersion": "bubo-audio2face-terms/v1", "task": "fixture", "purpose": "local-audio2face-inference",
+                     "installation": selection["installation"], "modelId": installation["modelId"], "maximumAttempts": 1,
+                     "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
+            selection.update(authorization=put("authorization.json", grant), terms=put("terms.json", terms))
             request = put("request.json", {"schemaVersion": "bubo-performance-request/v1", "requestId": "retained-fixture",
                                            "operation": "speech", "speech": selection})
             context = put("context.json", {"schemaVersion": "bubo-host-context/v1", "projectRoot": str(root),
-                                           "references": [dict(request, kind="input")], "roots": roots})
+                                           "task": "fixture", "roots": roots, "references": [dict(request, kind="input"),
+                *(dict(selection[name], kind="input") for name in ("installation", "wav")),
+                *(dict(selection[name], kind="rights") for name in ("authorization", "terms"))]})
             expectations = put("expectations.json", {"schemaVersion": EXPECTED, "case": "speech", "request": request,
                               "events": [{"id": "closure", "channel": "jaw", "earliestTick": "0", "latestTick": "10",
                                           "minimumValue": .5, "maximumValue": 1}]})
@@ -1060,6 +1151,32 @@ class Fixtures(unittest.TestCase):
                     provider_inputs(root, "speech", selection, dict(roots, **{field: overlapping}), rehash=True)
             with self.assertRaisesRegex(ValueError, "exact declared host tool store"):
                 provider_inputs(root, "speech", selection, dict(roots, tools=["another-toolstore"]), rehash=True)
+            protected = root / selection["wav"]["path"]
+            original_open = Path.open
+            def watch_open(file, *args, **kwargs):
+                if file == protected:
+                    self.fail("Retained qualification opened the WAV after authority was denied.")
+                return original_open(file, *args, **kwargs)
+
+            for change, denial in (({"scope": "speech-animation"}, "purpose, scope or input"),
+                                   ({"expiresAt": "2001-01-01T00:00:00Z"}, "authority expired"),
+                                   ({"task": "other-task"}, "exact task"), ({"authorized": False}, "be authorized"),
+                                   ({"source": dependency}, "purpose, scope or input")):
+                with self.subTest(change=change), mock.patch.object(Path, "open", watch_open):
+                    replacement = put("other-authorization.json", dict(grant, **change))
+                    inputs = dict(selection, authorization=replacement)
+                    protected_context = {"task": "fixture", "roots": roots, "references": [dict(replacement, kind="rights"),
+                        dict(selection["terms"], kind="rights"), dict(selection["wav"], kind="input"),
+                        dict(selection["installation"], kind="input")]}
+                    with self.assertRaisesRegex(ValueError, denial):
+                        provider_inputs(root, "speech", inputs, roots, rehash=True, context=protected_context)
+            expired_terms = put("expired-terms.json", dict(terms, expiresAt="2001-01-01T00:00:00Z"))
+            protected_context["references"][:2] = [dict(selection["authorization"], kind="rights"), dict(expired_terms, kind="rights")]
+            with mock.patch.object(Path, "open", watch_open), self.assertRaisesRegex(ValueError, "authority expired"):
+                provider_inputs(root, "speech", dict(selection, terms=expired_terms), roots, rehash=True, context=protected_context)
+            protected_context["references"][:2] = [dict(selection["authorization"], kind="consent"), dict(selection["terms"], kind="rights")]
+            with mock.patch.object(Path, "open", watch_open), self.assertRaisesRegex(ValueError, "exact registered rights role"):
+                provider_inputs(root, "speech", selection, roots, rehash=True, context=protected_context)
             outside = put("external.bin", b"outside the selected provider")
             selection["installation"] = put("installation.json", dict(installation, files=[dependency, outside]))
             with self.assertRaisesRegex(ValueError, "duplicate or out-of-root file: external.bin"):

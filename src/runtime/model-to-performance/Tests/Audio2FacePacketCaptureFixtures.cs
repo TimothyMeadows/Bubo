@@ -263,21 +263,26 @@ static class Audio2FacePacketCaptureFixtures
         check(opens == 1 && allowed.Samples.SequenceEqual([.5f]), "current offline authorization opens the exact physical WAV and decodes its authenticated bytes");
         using (var wave = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         {
+            var completedReadChecks = 0;
             var result = Audio2FaceSpeech.DecodeOwnedWave(wave, digest, 0, 1, original.Length + sizeof(float), default,
-                () => File.WriteAllBytes(file, replacement));
+                () =>
+                {
+                    if (wave.Position == wave.Length && ++completedReadChecks == 2)
+                        File.WriteAllBytes(file, replacement);
+                });
             check(result.Samples is [.5f] && File.ReadAllBytes(file).AsSpan().SequenceEqual(replacement),
                 "Audio2Face decodes its verified WAV snapshot after an in-place source edit at the decode boundary");
         }
 
         using var substituted = new MemoryStream(replacement, writable: false);
-        var verified = false;
+        var checks = 0;
         try
         {
-            _ = Audio2FaceSpeech.DecodeOwnedWave(substituted, digest, 0, 1, null, default, () => verified = true);
+            _ = Audio2FaceSpeech.DecodeOwnedWave(substituted, digest, 0, 1, null, default, () => checks++);
             throw new Exception("Expected Audio2Face snapshot digest rejection.");
         }
         catch (InvalidOperationException error) when (error.Message.Contains("authorized identity", StringComparison.Ordinal))
-        { check(!verified, "Audio2Face rejects a substituted WAV snapshot before entering its decoder"); }
+        { check(checks == 2, "Audio2Face checks authority before its body and EOF reads and rejects a substituted WAV before entering its decoder"); }
 
         using var oversized = new MemoryStream(original, writable: false);
         try
@@ -287,6 +292,72 @@ static class Audio2FacePacketCaptureFixtures
         }
         catch (InvalidOperationException error) when (error.Message.Contains("memory budget", StringComparison.Ordinal))
         { check(oversized.Position == 0, "WAV snapshot admission counts the complete encoded file plus live decoded samples before reading"); }
+
+        File.WriteAllBytes(file, original);
+        foreach (var buffered in new[] { false, true })
+        foreach (var boundary in new[] { "short read", "before EOF" })
+        foreach (var cancel in new[] { false, true })
+        {
+            using var token = new CancellationTokenSource();
+            var current = true;
+            using var physical = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+            using var observed = new ShortWaveRead(physical, total =>
+            {
+                if (boundary == "short read" ? total == ShortWaveRead.BlockSize : total == original.Length)
+                {
+                    if (cancel) token.Cancel();
+                    else current = false;
+                }
+            });
+            void Authority()
+            {
+                if (!current) throw new InvalidOperationException("Exact fixture authority withdrawn.");
+            }
+            var rejected = false;
+            try
+            {
+                _ = buffered ? BufferedPerformanceTransport.DecodeWave(observed, 0, 1, DateTimeOffset.UtcNow.AddMinutes(5),
+                    TimeProvider.System, token.Token, digest, Authority)
+                    : Audio2FaceSpeech.DecodeOwnedWave(observed, digest, 0, 1, null, token.Token, Authority);
+            }
+            catch (InvalidOperationException error) when (!cancel && error.Message == "Exact fixture authority withdrawn.") { rejected = true; }
+            catch (OperationCanceledException) when (cancel && token.IsCancellationRequested) { rejected = true; }
+            var expectedBytes = boundary == "short read" ? ShortWaveRead.BlockSize : original.Length;
+            check(rejected && observed.BodyBytes == expectedBytes && observed.EndChecks == 0,
+                $"{(buffered ? "Prepared" : "Offline")} authenticated WAV stops at {boundary} after {(cancel ? "cancellation" : "withdrawal")}");
+        }
+    }
+
+    sealed class ShortWaveRead(FileStream physical, Action<long> afterRead) : Stream
+    {
+        internal const int BlockSize = 17;
+        internal long BodyBytes { get; private set; }
+        internal int EndChecks { get; private set; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => physical.Length;
+        public override long Position { get => physical.Position; set => physical.Position = value; }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => physical.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            var count = physical.Read(buffer[..Math.Min(buffer.Length, BlockSize)]);
+            BodyBytes += count;
+            afterRead(BodyBytes);
+            return count;
+        }
+
+        public override int ReadByte()
+        {
+            EndChecks++;
+            return physical.ReadByte();
+        }
     }
 
     static async Task<(Audio2FacePacketCapture Capture, string Packets)> Capture(string root, string session, Action<bool, string> check)

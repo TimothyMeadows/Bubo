@@ -24,23 +24,30 @@ public static class PcmWave
         if (memoryBudget is long budget && length + sizeof(float) * (end - start) > budget)
             throw new InvalidOperationException("The bounded WAV snapshot and decoded samples exceed the declared memory budget.");
 
+        void VerifyAuthority()
+        {
+            cancellation.ThrowIfCancellationRequested();
+            revalidate?.Invoke();
+            cancellation.ThrowIfCancellationRequested();
+        }
+
         var bytes = new byte[(int)length];
         try
         {
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             for (var offset = 0; offset < bytes.Length;)
             {
-                cancellation.ThrowIfCancellationRequested();
+                VerifyAuthority();
                 var block = bytes.AsSpan(offset, Math.Min(65_536, bytes.Length - offset));
-                wave.ReadExactly(block);
-                cancellation.ThrowIfCancellationRequested();
-                hash.AppendData(block);
-                offset += block.Length;
+                var count = wave.Read(block);
+                if (count == 0) throw new EndOfStreamException("The exact WAV ended before its recorded length.");
+                hash.AppendData(block[..count]);
+                offset += count;
             }
+            VerifyAuthority();
             if (wave.ReadByte() != -1 || Convert.ToHexStringLower(hash.GetHashAndReset()) != sha256)
                 throw new InvalidOperationException("The exact WAV bytes differ from the authorized identity.");
-            cancellation.ThrowIfCancellationRequested();
-            revalidate?.Invoke();
+            VerifyAuthority();
             using var snapshot = new MemoryStream(bytes, writable: false);
             return Decode(snapshot, start, end, cancellation);
         }
