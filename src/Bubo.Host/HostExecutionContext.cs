@@ -266,7 +266,8 @@ public sealed class HostExecutionContext
         }
         ValidateFresh(cancellation);
         foreach (var tool in tools.Values)
-            VerifyFile(tool.Path, tool.Sha256, "Registered tool", cancellation);
+            VerifyFile(tool.Path, tool.Sha256, "Registered tool", cancellation,
+                open: path => VerifyOpenedReference(path, File.OpenRead(path)));
     }
 
     /// <summary>Check originally loaded identities; deferred private inputs require explicit verification.</summary>
