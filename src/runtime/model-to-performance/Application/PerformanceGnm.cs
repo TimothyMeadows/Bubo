@@ -154,7 +154,7 @@ public sealed partial class PerformanceService
         _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
         var receipt = new FileIdentity(attempt + "/receipt.json", provisional.Sha256);
         File.Move(workspace.Resolve(provisional.Path), workspace.ResolveWrite(receipt.Path));
-        return new { operation = request.Operation, stage = "inferred-track", track = canonical, evidence = receipt, claim, qualified = false };
+        return new { operation = request.Operation, stage = "inferred-track", track = canonical, evidence = receipt, qualified = false };
     }
 
     GnmProducer ReadGnmProducer(string attempt, GnmRequest selection, GnmInstallation install, GnmSource source)

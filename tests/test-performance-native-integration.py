@@ -784,10 +784,9 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
     selection = request["speech" if case == "speech" else "gnm"]
     installation, source = inputs
     receipt, _ = document(root, receipt_ref, 2_097_152, observe=observe)
-    claim_identity = data.get("claim")
-    if retained_claim is None or claim_identity is not None or "claim" in receipt:
-        claim_identity = file_ref(claim_identity)
-        require(receipt.get("claim") == claim_identity and (retained_claim is None or retained_claim == claim_identity),
+    if retained_claim is None or "claim" in receipt:
+        claim_identity = file_ref(receipt.get("claim"))
+        require(retained_claim is None or retained_claim == claim_identity,
                 "Native evidence does not bind the original attempt reservation.")
     else:
         # Historical reports predate claim binding in the native envelope.
@@ -1556,7 +1555,7 @@ class Fixtures(unittest.TestCase):
                         "status": "succeeded", "operation": "speech", "requestId": "retained-fixture",
                         "requestSha256": request["sha256"], "hostContextSha256": context["sha256"],
                         "data": {"operation": "speech", "stage": "inferred-track", "qualified": False,
-                                 "track": track, "evidence": evidence, "claim": claim}}
+                                 "track": track, "evidence": evidence}}
             retained = put("retained.json", {"schemaVersion": REPORT, "case": "speech", "revision": revision,
                            "catalogueSha256": catalogue, "runtimeBuildSha256": build, "expectations": expectations,
                            "native": {"status": "executed", "envelope": envelope, "claim": claim}})
@@ -2236,7 +2235,7 @@ class Fixtures(unittest.TestCase):
             fresh.retained_report = fresh.retained_report_sha256 = None
             receipt_path = root / receipt["path"]
             fresh_receipt = put(receipt["path"], dict(json_object(receipt_path.read_bytes()), claim=claim))
-            fresh_envelope = dict(envelope, data=dict(envelope["data"], evidence=fresh_receipt, claim=claim))
+            fresh_envelope = dict(envelope, data=dict(envelope["data"], evidence=fresh_receipt))
             claim_file = root / claim["path"]
             claim_bytes = claim_file.read_bytes()
             for changed in (False, True):

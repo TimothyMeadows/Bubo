@@ -31,7 +31,7 @@ public sealed partial class PerformanceService
             filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
         });
         _ = admitted.VerifyClaim();
-        return new { operation = "speech", stage = "inferred-track", track, evidence, claim, qualified = false };
+        return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
     }
 
     AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation,
