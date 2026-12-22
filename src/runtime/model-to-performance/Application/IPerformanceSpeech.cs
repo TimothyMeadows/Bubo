@@ -16,28 +16,74 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
     FileIdentity Terms, FileIdentity Wav, FileIdentity Authorization, FileIdentity Map, Audio2FaceMap Mapping,
     Clock Clock, Tick PlayableStart, Tick PlayableEnd, int MaximumAttempts)
 {
-    public void RevalidateAuthority(Workspace workspace, CancellationToken cancellation)
+    public SpeechNativeInput BindRegisteredSelection(Workspace workspace, CancellationToken cancellation)
+    {
+        var host = workspace.HostContext ?? throw new InvalidOperationException("Speech requires protected host context.");
+        host.VerifyContextIdentity(cancellation);
+        var installation = ReadMetadata<SpeechInstallation>(workspace, host, InstallationRef, "input", 1_048_576, cancellation);
+        if (installation.SchemaVersion != "bubo-audio2face-installation/v1" || installation.SdkRevision != PerformanceService.SdkRevision
+            || installation.Profile != "regression" || !PerformanceRequests.Id().IsMatch(installation.ModelId)
+            || installation.SamplingRate is < 8000 or > 96000 || installation.Files is null || Installation.Files is null
+            || (installation with { Files = Installation.Files }) != Installation || !installation.Files.SequenceEqual(Installation.Files))
+            throw new InvalidOperationException("The supplied speech installation differs from its exact registered descriptor.");
+        var mapping = ReadMetadata<Audio2FaceMap>(workspace, host, Map, "input", 262_144, cancellation);
+        if (mapping.Bindings is null || Mapping.Bindings is null
+            || (mapping with { Bindings = Mapping.Bindings }) != Mapping || !mapping.Bindings.SequenceEqual(Mapping.Bindings))
+            throw new InvalidOperationException("The supplied speech mapping differs from its exact registered descriptor.");
+        Audio2FaceTrack.ValidateMap(mapping, Clock);
+        return this with { Installation = installation, Mapping = mapping };
+    }
+
+    public void RevalidateAuthority(Workspace workspace, CancellationToken cancellation) =>
+        _ = BindAuthority(workspace, cancellation);
+
+    public Action<CancellationToken> BindAuthority(Workspace workspace, CancellationToken cancellation, Action? additional = null)
     {
         var host = workspace.HostContext ?? throw new InvalidOperationException("Speech requires protected host context.");
         host.VerifyContextIdentity(cancellation);
         if (host.Pipeline != "LOCAL" || !host.HasExplicitMediaStateRoot)
             throw new InvalidOperationException("Speech requires an explicit LOCAL policy and shared media state.");
-        foreach (var policy in host.References.Where(reference => reference.Kind == "policy"))
-            host.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, cancellation);
-        host.VerifyBoundedReference(Authorization.Path, "rights", Authorization.Sha256, 65_536, cancellation);
-        host.VerifyBoundedReference(Terms.Path, "rights", Terms.Sha256, 65_536, cancellation);
-        var grant = PerformanceJson.Load<InputAuthorization>(workspace, Authorization, 65_536, cancellation: cancellation).Value;
-        var terms = PerformanceJson.Load<SpeechTerms>(workspace, Terms, 65_536, cancellation: cancellation).Value;
-        var now = DateTimeOffset.UtcNow;
+        var grant = ReadMetadata<InputAuthorization>(workspace, host, Authorization, "rights", 65_536, cancellation);
+        var terms = ReadMetadata<SpeechTerms>(workspace, host, Terms, "rights", 65_536, cancellation);
         if (grant.SchemaVersion != "bubo-performance-input-authorization/v1" || grant.Task != host.TaskId
             || grant.Scope != "speech-analysis" || grant.Purpose != "model-to-performance" || grant.Source != Wav
-            || !grant.Authorized || grant.ExpiresAt <= now)
+            || !grant.Authorized)
             throw new InvalidOperationException("Current speech-analysis authority must bind the exact WAV take.");
         if (terms.SchemaVersion != "bubo-audio2face-terms/v1" || terms.Task != host.TaskId
             || terms.Purpose != "local-audio2face-inference" || terms.Installation != InstallationRef
             || terms.ModelId != Installation.ModelId || terms.MaximumAttempts != MaximumAttempts || MaximumAttempts is < 1 or > 16
-            || !terms.Authorized || terms.ExpiresAt <= now)
+            || !terms.Authorized)
             throw new InvalidOperationException("Current Audio2Face terms must bind the exact installed model.");
+        var expiresAt = grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt;
+        void RequireCurrent(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (expiresAt <= DateTimeOffset.UtcNow)
+                throw new InvalidOperationException("Audio2Face speech-analysis authority or installation terms expired.");
+        }
+        void Verify(CancellationToken token)
+        {
+            RequireCurrent(token);
+            host.VerifyContextIdentity(token);
+            foreach (var policy in host.References.Where(reference => reference.Kind == "policy"))
+                host.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, token);
+            host.VerifyBoundedReference(Authorization.Path, "rights", Authorization.Sha256, 65_536, token);
+            host.VerifyBoundedReference(Terms.Path, "rights", Terms.Sha256, 65_536, token);
+            additional?.Invoke();
+            RequireCurrent(token);
+        }
+        Verify(cancellation);
+        return Verify;
+    }
+
+    static T ReadMetadata<T>(Workspace workspace, Bubo.Host.HostExecutionContext host, FileIdentity reference,
+        string kind, int maximum, CancellationToken cancellation)
+    {
+        PerformanceJson.ValidateIdentity(reference);
+        if (reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("A private WAV cannot be used as speech metadata.");
+        host.VerifyBoundedReference(reference.Path, kind, reference.Sha256, maximum, cancellation);
+        return PerformanceJson.Load<T>(workspace, reference, maximum, cancellation: cancellation).Value;
     }
 }
 

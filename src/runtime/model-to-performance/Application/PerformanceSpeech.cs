@@ -4,7 +4,8 @@ namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService
 {
-    const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
+    internal const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
+    internal TimeProvider SpeechTime { get; init; } = TimeProvider.System;
     sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
         Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority, Func<CancellationToken, Task> Reserve);
 
@@ -51,8 +52,10 @@ public sealed partial class PerformanceService
         void CheckRights(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            RequireUnexpired(grant);
-            if (terms.ExpiresAt <= DateTimeOffset.UtcNow)
+            var now = SpeechTime.GetUtcNow();
+            if (grant.ExpiresAt <= now)
+                throw new InvalidOperationException("The performance source authorization expired.");
+            if (terms.ExpiresAt <= now)
                 throw new InvalidOperationException("Audio2Face installation authorization expired.");
         }
         void Fresh(CancellationToken token)
@@ -73,6 +76,7 @@ public sealed partial class PerformanceService
             context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, token);
             CheckRights(token);
             verifyAdditionalAuthority?.Invoke(token);
+            CheckRights(token);
         }
         Fresh(cancellation);
         var id = Guid.NewGuid().ToString("N");

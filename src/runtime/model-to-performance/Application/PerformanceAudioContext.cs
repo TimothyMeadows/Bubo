@@ -12,8 +12,13 @@ public static class PerformanceAudioContext
 
     public static HostExecutionContext Load(string root, string path, string operation, string requestPath,
         Func<string, Stream> openWave, CancellationToken cancellation)
+        => Load(root, path, operation, requestPath, openWave, File.OpenRead, cancellation);
+
+    internal static HostExecutionContext Load(string root, string path, string operation, string requestPath,
+        Func<string, Stream> openWave, Func<string, Stream> openMetadata, CancellationToken cancellation)
     {
-        var audio = WaveVerification(openWave);
+        var audio = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
+            file => IsWavePath(file) ? openWave(file) : openMetadata(file), IsPrivateWave);
         return HostExecutionContext.Load(root, path, audio, cancellation, context =>
         {
             var workspace = new Workspace(context.Root, context);

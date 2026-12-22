@@ -16,9 +16,9 @@ internal static class BufferedPerformanceTests
         var root = Path.Combine(Environment.CurrentDirectory, ".bubo", "buffered-performance", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(root, "inputs"));
         var fixture = new Workspace(root);
-        FileIdentity Save<T>(string file, T value)
+        FileIdentity Save<T>(string file, T value, int minimumBytes = 0)
         {
-            File.WriteAllBytes(fixture.Resolve(file), PerformanceJson.Encode(value));
+            File.WriteAllBytes(fixture.Resolve(file), PaddedJson(PerformanceJson.Encode(value), minimumBytes));
             return new FileIdentity(file, fixture.HashProjectFile(file));
         }
 
@@ -47,9 +47,9 @@ internal static class BufferedPerformanceTests
         (Workspace Workspace, FileIdentity Request, FileIdentity? Launch) Prepare(BufferedPerformanceOpen selection,
             bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null, int timeoutSeconds = 30,
             Func<string, Stream>? openWave = null, FileIdentity? otherInput = null, Func<string, Stream>? openMetadata = null,
-            long maximumWaveBytes = PcmWave.MaximumBytes)
+            long maximumWaveBytes = PcmWave.MaximumBytes, string? oversizedMetadata = null)
         {
-            var requestRef = Save("inputs/open.json", selection);
+            var requestRef = Save("inputs/open.json", selection, oversizedMetadata == "open" ? 65_537 : 0);
             var refs = new List<object>
             {
                 new { style.Path, style.Sha256, kind = "policy" },
@@ -63,7 +63,8 @@ internal static class BufferedPerformanceTests
             if (endpoint is not null)
             {
                 launch = Save("inputs/launch.json", new PerformanceRequest("bubo-performance-request/v1", "buffered-fixture",
-                    "stream", Stream: new BufferedStreamRequest(true, requestRef, endpoint)));
+                    "stream", Stream: new BufferedStreamRequest(true, requestRef, endpoint)),
+                    oversizedMetadata == "dispatch" ? 65_537 : 0);
                 refs.Add(new { launch.Path, launch.Sha256, kind = "input" });
             }
             const string contextPath = "host.json";
@@ -469,7 +470,51 @@ internal static class BufferedPerformanceTests
                 Admit(wav, oversized) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2) });
             var rejected = Prepare(request with { Ticket = cliTicket, Face = oversized, Admission = oversizedApproval },
                 endpoint: BufferedPerformancePipe.CreateEndpoint(), otherInput: largerRef);
-            CliRejectsOversizedFace(streamCli, rejected.Workspace, rejected.Launch!, check).GetAwaiter().GetResult();
+            CliRejectsOversizedMetadata(streamCli, rejected.Workspace, rejected.Launch!, "face", check).GetAwaiter().GetResult();
+
+            foreach (var role in new[] { "dispatch", "open", "admission" })
+            {
+                var candidate = Admit(wav, admittedFace) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2) };
+                var smaller = Save("inputs/valid-" + role + "-decision.json", candidate);
+                var valid = Prepare(request with { Ticket = cliTicket, Face = admittedFace, Admission = smaller },
+                    endpoint: BufferedPerformancePipe.CreateEndpoint());
+                var target = fixture.Resolve(Select(role, valid.Launch!, valid.Request, smaller).Path);
+                var bodyAttempts = 0;
+                Stream ObserveMetadata(string file) => file == target
+                    ? new ObservedFile(file, () => bodyAttempts++) : File.OpenRead(file);
+                var current = PerformanceAudioContext.Load(root, valid.Workspace.HostContext!.ContextPath,
+                    "stream", valid.Launch!.Path, OpenFixtureWave, ObserveMetadata, default);
+                check(bodyAttempts > 0, "valid prepared CLI metadata is read through the observed descriptor: " + role);
+                var original = File.ReadAllBytes(target);
+                try
+                {
+                    File.WriteAllBytes(target, PaddedJson(original, 65_537));
+                    bodyAttempts = 0;
+                    AssertLimit(() => current.ValidateFresh(), "repeated " + role);
+                }
+                finally { File.WriteAllBytes(target, original); }
+
+                var startupAdmission = Save("inputs/startup-" + role + "-decision.json", candidate, role == "admission" ? 65_537 : 0);
+                var large = Prepare(request with { Ticket = cliTicket, Face = admittedFace, Admission = startupAdmission },
+                    endpoint: BufferedPerformancePipe.CreateEndpoint(), oversizedMetadata: role);
+                target = fixture.Resolve(Select(role, large.Launch!, large.Request, startupAdmission).Path);
+                bodyAttempts = 0;
+                AssertLimit(() => _ = PerformanceAudioContext.Load(root, large.Workspace.HostContext!.ContextPath,
+                    "stream", large.Launch!.Path, OpenFixtureWave, ObserveMetadata, default), "startup " + role);
+                CliRejectsOversizedMetadata(streamCli, large.Workspace, large.Launch!, role, check).GetAwaiter().GetResult();
+
+                void AssertLimit(Action action, string boundary)
+                {
+                    var bounded = false;
+                    try { action(); }
+                    catch (InvalidOperationException error) when
+                        (error.Message.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)) { bounded = true; }
+                    check(bounded && bodyAttempts == 0, "prepared CLI rejects valid oversized JSON before reading its body: " + boundary);
+                }
+            }
+
+            static FileIdentity Select(string role, FileIdentity dispatch, FileIdentity open, FileIdentity admission) =>
+                role == "dispatch" ? dispatch : role == "open" ? open : admission;
         }
 
         void RejectsMemory(BufferedPerformanceOpen selection, long maximum, string use)
@@ -482,6 +527,15 @@ internal static class BufferedPerformanceTests
             }
             check(rejected, "prepared playback enforces the host memory budget for " + use);
         }
+    }
+
+    static byte[] PaddedJson(byte[] json, int length)
+    {
+        if (json.Length >= length) return json;
+        var padded = new byte[length];
+        json.CopyTo(padded, 0);
+        padded.AsSpan(json.Length).Fill((byte)' ');
+        return padded;
     }
 
     static Stream OpenFixtureWave(string file) => OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
@@ -611,7 +665,8 @@ internal static class BufferedPerformanceTests
         }
     }
 
-    static async Task CliRejectsOversizedFace(string cli, Workspace workspace, FileIdentity launch, Action<bool, string> check)
+    static async Task CliRejectsOversizedMetadata(string cli, Workspace workspace, FileIdentity launch,
+        string role, Action<bool, string> check)
     {
         var directory = workspace.Resolve(workspace.HostContext!.StateRoot + "/buffered-live");
         var prior = Directory.GetDirectories(directory).Order(StringComparer.Ordinal).ToArray();
@@ -629,7 +684,7 @@ internal static class BufferedPerformanceTests
                 && packet.RootElement.GetProperty("error").GetString()!.Contains(expected, StringComparison.Ordinal)
                 && error.Contains(expected, StringComparison.Ordinal)
                 && Directory.GetDirectories(directory).Order(StringComparer.Ordinal).SequenceEqual(prior),
-                "real CLI rejects an already registered oversized prepared face before opening its playback session");
+                "real CLI rejects already registered oversized prepared " + role + " before opening its playback session");
         }
         finally
         {

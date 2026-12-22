@@ -28,7 +28,7 @@ internal static class Audio2FaceLiveServiceTests
         {
             await RawEndpoint(check);
             foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large",
-                "live-grant-at-open", "live-grant-after-byte", "cancel-reservation" })
+                "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "cancel-reservation" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
@@ -42,6 +42,9 @@ internal static class Audio2FaceLiveServiceTests
         var readWaves = 0;
         Action? afterWaveRead = null;
         string? liveAdmission = null;
+        var time = new AuthorityClock(DateTimeOffset.UtcNow);
+        var speechExpiry = time.GetUtcNow().AddMinutes(1);
+        var finalDecisionRead = false;
         void WithdrawLiveAdmission() => File.WriteAllText(liveAdmission!, "{}");
         var fixture = Prepare(root, endpoint, scenario, path =>
         {
@@ -54,7 +57,9 @@ internal static class Audio2FaceLiveServiceTests
             }, scenario == "live-grant-after-byte" ? 1 : int.MaxValue);
             if (scenario == "live-grant-at-open") WithdrawLiveAdmission();
             return stream;
-        });
+        }, openMetadata: path => scenario == "speech-expiry-during-live-check" && openedWaves != 0 && path == liveAdmission
+            ? new ObservedWave(path, () => { finalDecisionRead = true; time.UtcNow = speechExpiry; }) : File.OpenRead(path),
+            sourceExpiry: speechExpiry);
         liveAdmission = fixture.Workspace.Resolve(fixture.Admission.Path);
         check(openedWaves == 0 && readWaves == 0, "host context loading defers protected WAV bodies until exact authorization");
         if (scenario == "wave-too-large")
@@ -63,7 +68,8 @@ internal static class Audio2FaceLiveServiceTests
             file.SetLength(PcmWave.MaximumBytes + 1);
         }
         var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos", deferReservation: scenario == "cancel-reservation");
-        var service = new PerformanceService(fixture.Workspace, fixture.Context, Build, null!, worker);
+        var service = new PerformanceService(fixture.Workspace, fixture.Context, Build, null!, worker)
+        { SpeechTime = scenario == "speech-expiry-during-live-check" ? time : TimeProvider.System };
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
         var serving = service.Execute("stream", fixture.Request.Path, token);
@@ -81,7 +87,8 @@ internal static class Audio2FaceLiveServiceTests
             await client.Connect();
             check(worker.Calls == 0, "no inference worker starts merely by connecting to the protected local pipe");
 
-            if (scenario is "open" or "scope" or "wave-too-large" or "live-grant-at-open" or "live-grant-after-byte")
+            if (scenario is "open" or "scope" or "wave-too-large" or "live-grant-at-open" or "live-grant-after-byte"
+                or "speech-expiry-during-live-check")
             {
                 var response = await client.Send("open", request: scenario == "open" ? fixture.AlternateOpen : fixture.Open);
                 var expected = scenario switch
@@ -89,6 +96,7 @@ internal static class Audio2FaceLiveServiceTests
                     "open" => "exact protected buffered open request",
                     "scope" => "current speech-analysis rights",
                     "live-grant-at-open" or "live-grant-after-byte" => "Host reference hash changed",
+                    "speech-expiry-during-live-check" => "performance source authorization expired",
                     _ => "size is outside its verified byte bounds"
                 };
                 await Reject(serving, expected, token);
@@ -97,7 +105,8 @@ internal static class Audio2FaceLiveServiceTests
                     && outcome.GetProperty("terminal").GetString() == "failed"
                     && (!outcome.TryGetProperty("workerAttempt", out var attempt) || attempt.ValueKind == JsonValueKind.Null)
                     && Claims(fixture.Workspace) == 0 && readWaves == (scenario == "live-grant-after-byte" ? 1 : 0)
-                    && openedWaves == (scenario is "wave-too-large" or "live-grant-at-open" or "live-grant-after-byte" ? 1 : 0),
+                    && openedWaves == (scenario is "open" or "scope" ? 0 : 1)
+                    && (scenario != "speech-expiry-during-live-check" || finalDecisionRead),
                     "rejected " + scenario + " closes the pipe without starting inference or consuming an allowance");
                 return;
             }
@@ -473,7 +482,8 @@ internal static class Audio2FaceLiveServiceTests
     sealed record Fixture(Workspace Workspace, HostExecutionContext Context, FileIdentity Request, FileIdentity Open,
         FileIdentity AlternateOpen, FileIdentity Admission, SpeechRequest Speech, FileIdentity Policy);
 
-    static Fixture Prepare(string root, string endpoint, string scenario, Func<string, Stream> openWave)
+    static Fixture Prepare(string root, string endpoint, string scenario, Func<string, Stream> openWave,
+        Func<string, Stream>? openMetadata = null, DateTimeOffset? sourceExpiry = null)
     {
         Directory.CreateDirectory(Path.Combine(root, "inputs"));
         var workspace = new Workspace(root);
@@ -493,7 +503,7 @@ internal static class Audio2FaceLiveServiceTests
         var expiry = DateTimeOffset.UtcNow.AddMinutes(3);
         var authorization = Save("authorization", "rights", new InputAuthorization(
             "bubo-performance-input-authorization/v1", TaskId, "model-to-performance",
-            scenario == "scope" ? "speech-animation" : "speech-analysis", wav, expiry, true));
+            scenario == "scope" ? "speech-animation" : "speech-analysis", wav, sourceExpiry ?? expiry, true));
         var payload = new FileIdentity("local-tools/inert", Build);
         var installation = Save("installation", "input", new SpeechInstallation("bubo-audio2face-installation/v1",
             "1ca0f02535ed774f5dbcd724a31cd486368dc783", "fixture", "regression", "test-model", "local-tools",
@@ -534,7 +544,7 @@ internal static class Audio2FaceLiveServiceTests
             budgets = new { timeoutSeconds = 20, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
         }));
         var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
-            path => path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) ? openWave(path) : File.OpenRead(path),
+            path => path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) ? openWave(path) : openMetadata?.Invoke(path) ?? File.OpenRead(path),
             reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
         var context = HostExecutionContext.Load(root, "context.json", verification, default);
         return new(new Workspace(root, context), context, request, open, alternate, admission, speech, policy);
@@ -569,6 +579,12 @@ internal static class Audio2FaceLiveServiceTests
             read();
             return count;
         }
+    }
+
+    sealed class AuthorityClock(DateTimeOffset utcNow) : TimeProvider
+    {
+        internal DateTimeOffset UtcNow { get; set; } = utcNow;
+        public override DateTimeOffset GetUtcNow() => UtcNow;
     }
 
     sealed class Client(string endpoint, CancellationToken cancellation) : IDisposable

@@ -80,11 +80,19 @@ internal static class Audio2FaceOfflineGuardianFixture
         {
             foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav",
                 "initial-withdrawal", "leased-withdrawal", "leased-partial-withdrawal", "wave-as-grant", "wave-as-installation",
-                "public-loader", "public-loader-oversized", "deferred-noop-oversized", "public-service" })
+                "public-loader", "public-loader-oversized", "deferred-noop-oversized", "public-service",
+                "native-wrong-installation", "native-wrong-map", "native-expired-grant", "native-expired-terms" })
                 await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
             if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
-                await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, "public-generate")).FullName, apphost, "public-generate", check);
-            else Console.WriteLine("NOT RUN: the full public three-argument Generate CPU worker fixture requires an x64 apphost.");
+            {
+                foreach (var mode in new[] { "public-generate", "native-generate-refuse", "native-generate-cap" })
+                    await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
+                if (OperatingSystem.IsWindows())
+                    foreach (var mode in new[] { "native-live-refuse", "native-live-cap" })
+                        await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
+                else Console.WriteLine("NOT RUN: live preparation CPU fixture requires the Windows x64 worker ABI.");
+            }
+            else Console.WriteLine("NOT RUN: full public Generate and StartLive CPU worker fixtures require an x64 apphost.");
         }
         finally { root.Delete(recursive: true); }
     }
@@ -101,7 +109,11 @@ internal static class Audio2FaceOfflineGuardianFixture
         }
 
         var publicGenerate = mode == "public-generate";
-        var workerName = (publicGenerate ? "bubo-audio2face" : Image) + (OperatingSystem.IsWindows() ? ".exe" : "");
+        var nativePublic = mode.StartsWith("native-", StringComparison.Ordinal);
+        var openRefusal = mode.EndsWith("-refuse", StringComparison.Ordinal);
+        var growthCap = mode.EndsWith("-cap", StringComparison.Ordinal);
+        var realPreparation = publicGenerate || nativePublic;
+        var workerName = (realPreparation ? "bubo-audio2face" : Image) + (OperatingSystem.IsWindows() ? ".exe" : "");
         var tool = Directory.CreateDirectory(Path.Combine(root, ToolRoot));
         File.Copy(apphost, Path.Combine(tool.FullName, workerName));
         if (!OperatingSystem.IsWindows())
@@ -115,7 +127,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 File.Copy(member, Path.Combine(tool.FullName, name));
         }
         var worker = Identity(ToolRoot + "/" + workerName);
-        var model = publicGenerate ? Json(ToolRoot + "/model.json", new
+        var model = realPreparation ? Json(ToolRoot + "/model.json", new
         {
             fixtureMode = mode, networkInfoPath = "fixture.bin", networkPath = "fixture.bin", emotionDatabasePath = "fixture.bin",
             modelConfigPath = "fixture.bin", modelDataPath = "fixture.bin", blendshapePaths = new
@@ -124,7 +136,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 tongue = new { config = "fixture.bin", data = "fixture.bin" }
             }
         }) : Json(ToolRoot + "/model.json", mode);
-        if (publicGenerate)
+        if (realPreparation)
         {
             File.WriteAllText(Path.Combine(tool.FullName, OperatingSystem.IsWindows() ? "audio2x.dll" : "libaudio2x.so"), "inert CPU fixture");
             File.WriteAllText(Path.Combine(tool.FullName, "fixture.bin"), "inert fixture model");
@@ -137,7 +149,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         var policy = Json("inputs/media.json", new { fixture = true });
         var expiry = DateTimeOffset.UtcNow.AddMinutes(5);
         var terms = Json("inputs/terms.json", new SpeechTerms("bubo-audio2face-terms/v1", TaskId,
-            "local-audio2face-inference", installationRef, installation.ModelId, expiry, true, 1));
+            "local-audio2face-inference", installationRef, installation.ModelId,
+            mode == "native-expired-terms" ? DateTimeOffset.UnixEpoch : expiry, true, 1));
         var sourcePath = Path.Combine(root, "inputs", "source.wav");
         WriteWave(sourcePath);
         var source = Identity("inputs/source.wav");
@@ -145,7 +158,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         File.Copy(sourcePath, unrelatedPath);
         var unrelated = Identity("inputs/unselected.wav");
         var authorization = Json("inputs/authorization.json", new InputAuthorization(
-            "bubo-performance-input-authorization/v1", TaskId, "model-to-performance", "speech-analysis", source, expiry, true));
+            "bubo-performance-input-authorization/v1", TaskId, "model-to-performance", "speech-analysis", source,
+            mode == "native-expired-grant" ? DateTimeOffset.UnixEpoch : expiry, true));
         var mapping = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "jaw", "jaw", 0)]);
         var map = Json("inputs/map.json", mapping);
         var clock = new Clock(Rate, new Tick(2));
@@ -174,12 +188,20 @@ internal static class Audio2FaceOfflineGuardianFixture
         var verifyingUnderGuardian = false;
         var guardedOpens = 0;
         var guardedReads = 0;
+        var nativeOpens = 0;
+        GrowingWaveDescriptor? growing = null;
         var leasedFileClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void WithdrawAuthorization() => File.WriteAllText(Path.Combine(root, authorization.Path), "{}");
-        var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes, file =>
+        var verification = new HostExecutionContext.ReferenceVerification(growthCap ? new FileInfo(sourcePath).Length : PcmWave.MaximumBytes, file =>
         {
             if (!file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)) return File.OpenRead(file);
             if (file != sourcePath) throw new InvalidOperationException("An unselected WAV must never be opened.");
+            if (nativePublic)
+            {
+                nativeOpens++;
+                if (openRefusal) throw new InvalidOperationException("The registered WAV opener refused native preparation.");
+                if (growthCap) return growing = new GrowingWaveDescriptor(file);
+            }
             var physical = NativePerformanceDirectoryMover.OpenSingleLinkInput(file);
             if (!verifyingUnderGuardian && mode is not ("initial-withdrawal" or "wave-as-grant" or "wave-as-installation"))
                 return physical;
@@ -285,6 +307,42 @@ internal static class Audio2FaceOfflineGuardianFixture
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
             clock, new Tick(0), new Tick(2), 1);
+        if (nativePublic)
+        {
+            var nativeReservations = 0;
+            Task Reserve(CancellationToken _)
+            {
+                nativeReservations++;
+                return Task.CompletedTask;
+            }
+            var expectedRejection = mode switch
+            {
+                "native-wrong-installation" => "installation differs from its exact registered descriptor",
+                "native-wrong-map" => "mapping differs from its exact registered descriptor",
+                "native-expired-grant" or "native-expired-terms" => "authority or installation terms expired",
+                _ when openRefusal => "registered WAV opener refused",
+                _ => "exact WAV size",
+            };
+            if (mode == "native-wrong-installation")
+                input = input with { Installation = installation with { SamplingRate = 24_000 } };
+            if (mode == "native-wrong-map")
+                input = input with { Mapping = mapping with { Bindings = [mapping.Bindings[0] with { Gain = .25 }] } };
+            var rejected = false;
+            try
+            {
+                if (mode.StartsWith("native-live-", StringComparison.Ordinal))
+                    await speech.StartLive(input, () => { }, Reserve, safety.Token).Completion;
+                else
+                    await speech.Generate(input, () => { }, Reserve, safety.Token);
+            }
+            catch (InvalidOperationException error) when (error.Message.Contains(expectedRejection, StringComparison.Ordinal))
+            { rejected = true; }
+            check(rejected && nativeReservations == 0 && nativeOpens == (openRefusal || growthCap ? 1 : 0)
+                && !Directory.Exists(workspace.Resolve(attempt)) && !Directory.Exists(Path.Combine(root, State, "gpu-guardian"))
+                && (!growthCap || growing is { LengthChecks: 2, ReadAttempts: 0 }),
+                "public speech provider independently enforces exact metadata and the registered preparation opener: " + mode);
+            return;
+        }
         if (publicGenerate)
         {
             var eligible = 0;
