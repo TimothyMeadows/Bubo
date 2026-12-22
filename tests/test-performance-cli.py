@@ -447,7 +447,8 @@ def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_b
     scalar = {5121: "B", 5123: "H", 5125: "I"}[indices["componentType"]]
     start = 28 + json_length + view.get("byteOffset", 0) + indices.get("byteOffset", 0)
     triangle = list(struct.unpack_from("<" + scalar * 3, binary, start))
-    point = {"mesh": {"node": node_index, "name": node["name"]}, "triangle": 0, "vertices": triangle, "weights": [1, 0, 0]}
+    point = {"mesh": {"node": node_index, "name": node["name"]}, "triangle": 0, "vertices": triangle,
+             "weights": [.2, .4, .40000001]}
     glb_identity = ref(glb.relative_to(project).as_posix())
     probes = admit(save(prefix + "/timing-probes.json", {
         "schemaVersion": "bubo-performance-contact-probes/v1", "glb": glb_identity,
@@ -486,7 +487,7 @@ def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_b
         assert sorted(timing_root.iterdir()) == accepted
     finally:
         source.write_bytes(original_report)
-    print("PASS: CPU timing scores the actual retained Blender contact report, reports a missed crossing and refuses changed measurement bytes.")
+    print("PASS: CPU timing scores the retained Blender contact report at its barycentric tolerance boundary, reports a missed crossing and refuses changed measurement bytes.")
 
     other = dict(point, weights=[0, 1, 0])
     aliases = [f"alias-{i}" for i in range(20)]

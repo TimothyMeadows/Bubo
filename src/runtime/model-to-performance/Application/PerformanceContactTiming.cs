@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text.Json.Nodes;
 using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
@@ -77,7 +78,7 @@ public sealed partial class PerformanceService
             throw new InvalidOperationException("Contact timing requires the retained contact QA report in this exact performance version.");
     }
 
-    static LipContactWindow[] TimingWindows(JsonObject spec, IReadOnlyList<VisualContactEvent> events)
+    internal static LipContactWindow[] TimingWindows(JsonObject spec, IReadOnlyList<VisualContactEvent> events)
     {
         var probes = ContactEntries(spec, "probes", 32);
         var windows = ContactEntries(spec, "windows", 48);
@@ -109,20 +110,48 @@ public sealed partial class PerformanceService
         if (point?["mesh"] is not JsonObject mesh || mesh["node"]?.GetValue<int>() is not (>= 0 and < 4096)
             || point["vertices"] is not JsonArray { Count: 3 } vertices || point["weights"] is not JsonArray { Count: 3 } weights)
             throw new InvalidOperationException("A measured lip-contact point requires an exact mesh vertex basis.");
-        var terms = new (int Vertex, double Weight)[3];
+        var terms = new (int Vertex, BigInteger Weight)[3];
         for (var index = 0; index < terms.Length; index++)
         {
             if (vertices[index]?.GetValue<int>() is not int vertex || vertex is < 0 or >= 100_000
                 || weights[index]?.GetValue<double>() is not double weight || !double.IsFinite(weight) || weight is < 0 or > 1)
                 throw new InvalidOperationException("A measured lip-contact point has an invalid vertex or barycentric weight.");
-            terms[index] = (vertex, weight);
+            terms[index] = (vertex, ExactWeight(weight));
         }
         Array.Sort(terms, (a, b) => a.Vertex.CompareTo(b.Vertex));
-        var sum = terms.Sum(term => term.Weight);
-        if (terms[0].Vertex == terms[1].Vertex || terms[1].Vertex == terms[2].Vertex || Math.Abs(sum - 1) > 1e-8)
+        var sum = terms[0].Weight + terms[1].Weight + terms[2].Weight;
+        if (terms[0].Vertex == terms[1].Vertex || terms[1].Vertex == terms[2].Vertex || Math.Abs(RoundedWeightSum(sum) - 1) > 1e-8)
             throw new InvalidOperationException("A measured lip-contact point needs distinct vertices and normalized barycentric weights.");
-        var basis = terms.Where(term => term.Weight > 0).Select(term => new { term.Vertex, Weight = term.Weight / sum }).ToArray();
+        var divisor = BigInteger.GreatestCommonDivisor(terms[0].Weight, BigInteger.GreatestCommonDivisor(terms[1].Weight, terms[2].Weight));
+        var basis = terms.Where(term => !term.Weight.IsZero).Select(term =>
+            new { term.Vertex, Weight = (term.Weight / divisor).ToString(CultureInfo.InvariantCulture) }).ToArray();
         return PerformanceJson.Hash(PerformanceJson.Encode(new { node = mesh["node"]!.GetValue<int>(), basis }));
+    }
+
+    // Blender reads JSON weights as binary64. Express those exact values in binary64 subnormal units.
+    static BigInteger ExactWeight(double weight)
+    {
+        const ulong leadingBit = 1UL << 52;
+        var bits = BitConverter.DoubleToUInt64Bits(weight);
+        var exponent = (int)((bits >> 52) & 0x7ff);
+        var fraction = bits & (leadingBit - 1);
+        return exponent == 0 ? fraction : new BigInteger(fraction | leadingBit) << (exponent - 1);
+    }
+
+    // Match math.fsum by rounding the exact, nonnegative sum once, with binary64 ties to even.
+    static double RoundedWeightSum(BigInteger sum)
+    {
+        const int binary64Precision = 53;
+        const int subnormalExponent = -1074;
+        var shift = Math.Max(0, (int)sum.GetBitLength() - binary64Precision);
+        var significand = sum >> shift;
+        if (shift > 0)
+        {
+            var remainder = sum - (significand << shift);
+            var halfway = BigInteger.One << (shift - 1);
+            if (remainder > halfway || remainder == halfway && !significand.IsEven) significand++;
+        }
+        return Math.ScaleB((double)significand, shift + subnormalExponent);
     }
 
     static LipContactSample[] TimingSamples(JsonArray observations, IReadOnlyList<LipContactWindow> windows, Clock clock, int frames)

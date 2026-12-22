@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Bubo.Performance.Infrastructure;
@@ -72,6 +74,7 @@ internal static class ContactTimingFixtures
         reject(() => Score(aliases), "twenty differently named after-calibration aliases cannot promote one crossing into p95 coverage");
         check(Score([aliases[0], Alias(single, 1, new string('b', 64))]).MatchedEvents == 2,
             "different calibrated endpoints remain independently measurable in overlapping windows");
+        CheckProbeReader(clock, single, check, reject);
         if (PerformanceDirectoryMove.NativePlatformSupported) CheckReceiptPublication(check);
 
         ContactTimingReport Score(IEnumerable<TimingCase> data)
@@ -83,6 +86,39 @@ internal static class ContactTimingFixtures
     }
 
     sealed record TimingCase(VisualContactEvent Event, LipContactWindow Window, LipContactSample[] Samples);
+
+    static void CheckProbeReader(Clock clock, TimingCase single, Action<bool, string> check, Action<Action, string> reject)
+    {
+        const long scaleBase = 1_200_959_900_632_132;
+        int[] firstOffsets = [0, 1, 2, 3, 5];
+        int[] secondOffsets = [0, 1, 2, 3];
+        var points = (from a in firstOffsets
+            from b in secondOffsets
+            select new { first = Point(0, Weights(a)), second = Point(1, Weights(b)) }).ToArray();
+        var aliases = Enumerable.Range(0, points.Length).Select(index => Alias(single, index, "")).ToArray();
+        var probes = aliases.Select((alias, i) => new { id = alias.Window.Probe, kind = "lip-contact", maximumGap = alias.Window.MaximumGap,
+            points[i].first, points[i].second }).ToArray();
+        var window = new { id = single.Window.Id, startTick = "0", endTick = "120", stepTicks = "40", probes = probes.Select(p => p.id) };
+        var events = aliases.Select(alias => alias.Event).ToArray();
+        var spec = JsonSerializer.SerializeToNode(new { probes, windows = new[] { window } })!.AsObject();
+        var windows = PerformanceService.TimingWindows(spec, events);
+        check(windows.Select(w => w.PhysicalPair).Distinct().Count() == 1,
+            "the application reader canonicalizes twenty exactly proportional binary64 barycentric pairs");
+        reject(() => ContactTiming.Score(clock, events, windows, aliases.SelectMany(alias => alias.Samples).ToArray()),
+            "twenty proportional endpoint aliases cannot turn one measured crossing into a technical pass");
+        var retained = spec["probes"]!.AsArray();
+        retained[0]!["first"] = JsonSerializer.SerializeToNode(Point(0, [.2, .4, .40000001]));
+        windows = PerformanceService.TimingWindows(spec, events);
+        check(windows[0].PhysicalPair != windows[1].PhysicalPair && windows.Skip(1).Select(w => w.PhysicalPair).Distinct().Count() == 1,
+            "the Blender-accepted normalization boundary and genuinely distinct barycentric basis remain admissible");
+        retained[0]!["first"] = JsonSerializer.SerializeToNode(Point(0, [.2, .4, .400000010000001]));
+        reject(() => PerformanceService.TimingWindows(spec, events),
+            "the timing reader rejects a barycentric total immediately outside the calibrated boundary");
+
+        static double[] Weights(int offset) =>
+            [Math.ScaleB(4 * (scaleBase + offset), -54), Math.ScaleB(5 * (scaleBase + offset), -54), Math.ScaleB(6 * (scaleBase + offset), -54)];
+        static object Point(int node, double[] weights) => new { mesh = new { node }, vertices = new[] { 0, 1, 2 }, weights };
+    }
 
     static TimingCase Alias(TimingCase original, int index, string pair)
     {
