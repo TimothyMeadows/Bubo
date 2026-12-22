@@ -151,9 +151,9 @@ public static class ContactTiming
         Array.Sort(minimum);
         Array.Sort(maximum);
 
-        double Ms(double ticks) => ticks * (1000.0 / clock.Rate);
-        TimingRange? bias = matched.Length == 0 ? null : new(Ms(signedMinimum.Average()), Ms(signedMaximum.Average()));
-        TimingRange? median = matched.Length < MedianMinimumEvents ? null : new(Ms(Median(minimum)), Ms(Median(maximum)));
+        double Ms(long tickNumerator, int count = 1) => (double)(tickNumerator * 1000m / (clock.Rate * (decimal)count));
+        TimingRange? bias = matched.Length == 0 ? null : new(Ms(signedMinimum.Sum(), matched.Length), Ms(signedMaximum.Sum(), matched.Length));
+        TimingRange? median = matched.Length < MedianMinimumEvents ? null : new(Ms(MedianNumerator(minimum), 2), Ms(MedianNumerator(maximum), 2));
         var rank = (matched.Length * 95 + 99) / 100 - 1;
         TimingRange? p95 = matched.Length < P95MinimumEvents ? null : new(Ms(minimum[rank]), Ms(maximum[rank]));
         var passed = matched.Length == results.Count && matched.Length >= P95MinimumEvents
@@ -165,5 +165,4 @@ public static class ContactTiming
     }
 
     static long MedianNumerator(long[] sorted) => sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2];
-    static double Median(long[] sorted) => MedianNumerator(sorted) / 2.0;
 }

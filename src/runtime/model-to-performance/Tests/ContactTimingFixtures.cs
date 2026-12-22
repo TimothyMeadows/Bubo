@@ -55,6 +55,19 @@ internal static class ContactTimingFixtures
         withinLimits[18] = Case(18, 120, 40, 0, 0, "close", [true, true, true, true]);
         check(!Score(withinLimits).Passed && Score(withinLimits).MissedEvents == 1 && Score(withinLimits).P95AbsoluteError is null,
             "a missed event cannot be hidden by a favorable percentile across the remaining matches");
+        var unusualRate = Enumerable.Range(0, 20).Select(index => index switch
+        {
+            18 => Case(index, 882, 294, 0, 0, "close", [false, false, true, true]),
+            19 => Case(index, 882, 294, 0, 0, "close", [false, false, false, true]),
+            _ => Case(index, 882, 294, 294, 294, "close", [false, false, true, true])
+        }).ToArray();
+        var unusualReport = ContactTiming.Score(new Clock(7350, clock.Length), unusualRate.Select(item => item.Event).ToArray(),
+            unusualRate.Select(item => item.Window).ToArray(), unusualRate.SelectMany(item => item.Samples).ToArray());
+        var serialized = JsonNode.Parse(PerformanceJson.Encode(unusualReport))!;
+        check(serialized["passed"]!.GetValue<bool>()
+            && serialized["medianAbsoluteError"]!["maximumMilliseconds"]!.GetValue<double>() == 40
+            && serialized["p95AbsoluteError"]!["maximumMilliseconds"]!.GetValue<double>() == 80,
+            "the 7350 Hz receipt displays the exact inclusive 40 and 80 ms limits used by its technical verdict");
 
         var trial = cases[0];
         reject(() => ContactTiming.Score(clock, [trial.Event], [trial.Window], trial.Samples[..^1]),
