@@ -21,6 +21,7 @@ The host registers the request and each source identity in an art context with t
 | `init` | Register a recipe at a fresh task, asset, and version. A revision can retain its previous manifest. |
 | `inspect`, `status` | Show declared channel coverage and current stage identities. |
 | `prepare-rig` | Inspect the exact registered editable source with Blender. The report supplies the `rig/<inspection SHA-256>` review subject. |
+| `prepare-rig-copy` | Before `init`, apply one reviewed rigid facial binding to a separate editable copy and verify it in a fresh Blender process. |
 | `calibrate` | Verify a private diagnostic of neutral, isolated control peaks and explicitly declared pairs on the inspected rig. |
 | `compose` | Resolve ownership and compose the protected normalized tracks to exact target curves. |
 | `speech` | Optionally produce a normalized speech track before initializing the recipe. This requires an independently verified local Audio2Face installation and exact take authorization. |
@@ -69,6 +70,14 @@ python tests/test-performance-blender.py --blender ABSOLUTE_BLENDER_4_5 --requir
 ```
 
 The native fixture creates a redistributable asymmetric character with a multi-primitive face, a jaw, independent left and right facial targets, and a body clip holding a prop. The protected CLI test uses synthetic review metadata and disables promotion. The direct Blender fixture retains its native evidence under `.bubo/performance-blender-evidence/`.
+
+## Prepare a rigid facial insert
+
+Use `prepare-rig-copy` when an approved editable file already has a dedicated unweighted facial mesh, its authored full-strength mask and a compatible existing skeleton. For example, bind a lower-teeth insert to the existing jaw bone. The current profile keeps the mesh and armature transforms, rig bind pose, vertex positions, topology and existing deformation weights. It adds one full-strength vertex group to the declared insert. Profile inputs with shared mesh data, existing deform weights, bone parenting, constraints on the armature, selected bone or its ancestors, or additional mesh modifiers need separate editable rig work. The verifier handles slotted object and shape-key actions and ordinary NLA clips.
+
+The protected request supplies `source`, absolute `blender`, `authorization` for the original with `rig-authoring` scope, `rigPreparation` registered as `input`, and `rigReview` registered as `review`. It runs before a performance manifest exists. Use `bubo-performance-rig-preparation/v1` with the same `source`, its established `rigFingerprint`, exact case-sensitive `mesh`, `armature`, `modifier`, `bone`, `mask`, and `vertexCount` between 3 and 16,384. The authored mask must already cover every vertex of the rigid piece at weight 1. The named enabled armature modifier must use vertex groups, and the target must be an existing deform bone. Bind the independent `rig-preparation/<recipe SHA-256>` review to this recipe using the existing model review envelope.
+
+The result reports `candidate` (an uncompressed `.blend`), the new `rigFingerprint`, `inspection`, `verification` and a private completion `evidence` reference. The fresh inspection reads the exact candidate and original. It verifies rig geometry including loose edges, action keys and playback bindings, markers, exact weight membership, evaluated rest positions and a measured local rotation from an evaluated zero-angle pose. Playback bindings include exact action slot handles and owners, NLA strip direction, action group mute, object and bone rotation modes, and shape-key pinning, mute and vertex masks. The candidate and all evidence stay in the owned staging attempt. Retain the source, reviewed plan, and result receipts for provenance. Register any selected copy and its new map through the ordinary manifest, authoring correspondence, `prepare-rig`, rig review and calibration flow before baking. This preparation checks a single rigid binding. Facial fitting, weights for flexible tissue and production acceptance use their separate workflows.
 
 ## Rig control calibration
 

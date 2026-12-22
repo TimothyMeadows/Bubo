@@ -55,7 +55,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
             ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
             ["captureSelection"] = CaptureSelectionSchema, ["contactTimingAnnotations"] = ContactTimingAnnotationSchema,
-            ["contactTiming"] = ContactTimingSchema
+            ["contactTiming"] = ContactTimingSchema, ["rigPreparation"] = RigPreparationSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["directoryMove"] = new JsonObject
@@ -88,7 +88,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["nativeInferenceQualified"] = false, ["liveQualified"] = false,
             ["contactTimingPublication"] = PerformanceDirectoryMove.NativePlatformSupported,
             ["blenderMaxDurationSeconds"] = NativeDurationSeconds, ["blenderMaxCurveKeys"] = NativeCurveKeyLimit,
-            ["portableMaxBindings"] = PortableBindingLimit
+            ["portableMaxBindings"] = PortableBindingLimit, ["rigCopyMaxVertices"] = RigPreparationVertexLimit,
+            ["rigCopyCompletionSupported"] = PerformanceDirectoryMove.NativePlatformSupported
         }
     };
 
@@ -127,6 +128,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             "speech" => await GenerateSpeech(request.Value, cancellation),
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
             "prepare-capture" => await PrepareCapture(request.Value, request.Identity, cancellation),
+            "prepare-rig-copy" => await PrepareRigCopy(request.Value, request.Identity, cancellation),
             "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
             "move-directory" => MoveDirectory(request.Value.DirectoryMove!, cancellation),
             "init" => Initialize(request.Value, cancellation),

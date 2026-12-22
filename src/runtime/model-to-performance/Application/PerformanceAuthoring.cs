@@ -396,12 +396,13 @@ public sealed partial class PerformanceService
     }
 
     async Task RunBlender(string executable, string attempt, string operation, FileIdentity input, CancellationToken cancellation,
-        FileIdentity? curves = null, FileIdentity? bindings = null, string? bodyClip = null, FileIdentity? probes = null)
+        FileIdentity? curves = null, FileIdentity? bindings = null, string? bodyClip = null, FileIdentity? probes = null,
+        FileIdentity? rigPreparation = null, FileIdentity? candidate = null)
     {
         cancellation.ThrowIfCancellationRequested();
         var path = attempt + "/" + operation + "-job.json";
         var job = new BlenderPerformanceJob("bubo-performance-blender-job/v1", operation, workspace.Root, input,
-            attempt + "/" + operation, curves, bindings, bodyClip, probes);
+            attempt + "/" + operation, curves, bindings, bodyClip, probes) { RigPreparation = rigPreparation, Candidate = candidate };
         _ = PerformanceJson.Write(workspace, path, job);
         await authoring.Run(executable, path, attempt + "/" + operation + ".log", cancellation);
     }

@@ -32,6 +32,7 @@ def audited_helper(relative, name):
 morph = audited_helper("model-to-animation/blender/morph.py", "_bubo_performance_morph")
 glb = audited_helper("model-to-performance/blender/performance_glb.py", "_bubo_performance_glb")
 contact_qa = audited_helper("model-to-performance/blender/contact_qa.py", "_bubo_performance_contact_qa")
+rig_preparation = audited_helper("model-to-performance/blender/rig_preparation.py", "_bubo_performance_rig_preparation")
 require = glb.require
 CLIP = glb.CLIP
 
@@ -132,7 +133,7 @@ def check_dependencies():
             "Actor contains unpacked external images")
 
 
-def inspect_scene():
+def inspect_scene(ignored_binding=None):
     targets = []
     identity = []
     vertices = 0
@@ -143,6 +144,8 @@ def inspect_scene():
         if obj.type == "MESH":
             mesh = obj.data
             owner = mesh.shape_keys
+            ignored = obj.vertex_groups.get(ignored_binding[1]) if ignored_binding and obj.name == ignored_binding[0] else None
+            ignored_index = ignored.index if ignored is not None else -1
             vertices += len(mesh.vertices) * (len(owner.key_blocks) + 1 if owner else 1)
             corners += len(mesh.loops)
             require(vertices <= 1_000_000 and corners <= 1_000_000, "Actor exceeds rig inspection bounds")
@@ -150,14 +153,15 @@ def inspect_scene():
             for vertex in mesh.vertices:
                 geometry.update(struct.pack("<3f", *vertex.co))
                 for weight in sorted(vertex.groups, key=lambda group: group.group):
-                    geometry.update(struct.pack("<If", weight.group, weight.weight))
+                    if weight.group != ignored_index:
+                        geometry.update(struct.pack("<If", weight.group, weight.weight))
                 geometry.update(b"|")
             for polygon in mesh.polygons:
                 geometry.update(struct.pack("<II", len(polygon.vertices), polygon.material_index))
                 for vertex in polygon.vertices:
                     geometry.update(struct.pack("<I", vertex))
             entry.update(mesh=geometry.hexdigest(),
-                         weightGroups=[group.name for group in obj.vertex_groups],
+                         weightGroups=[group.name for group in obj.vertex_groups if group.index != ignored_index],
                          armatureLinks=[modifier.object.name if modifier.object else None
                                          for modifier in obj.modifiers if modifier.type == "ARMATURE"])
             if owner:
@@ -538,6 +542,51 @@ def check_reimport(curves, document, binary, bindings, importer):
             "maxRotationTravelErrorDegrees": rotation_error}
 
 
+def run_rig_copy(job, root, source, output):
+    import bpy
+
+    plan_ref, input_ref = job["rigPreparation"], job["input"]
+    plan = rig_preparation.parse(document(file_ref(root, plan_ref)), input_ref)
+    reinspection = job["operation"] == "verify-rig-copy"
+    candidate = file_ref(root, job["candidate"]) if reinspection else output / "prepared-rig.blend"
+    require(not candidate.is_relative_to(output) if reinspection else not candidate.exists(),
+            "Rig copy and verification require distinct owned outputs")
+    load_actor(source, input_ref["sha256"], output)
+    original = inspect_scene()["rigFingerprint"]
+    require(original == plan["rigFingerprint"], "The editable source differs from the rig preparation fingerprint")
+    base = {"input": input_ref, "rigPreparation": plan_ref, "blenderVersion": bpy.app.version_string, "originalFingerprint": original}
+    if not reinspection:
+        rig_preparation.assign(plan)
+        updated = inspect_scene()["rigFingerprint"]
+        require(updated != original, "Rig preparation did not change the exact binding")
+        require("FINISHED" in bpy.ops.wm.save_as_mainfile(filepath=str(candidate), copy=True, compress=False),
+                "Failed to save the prepared editable rig copy")
+        file_ref(root, input_ref)
+        file_ref(root, plan_ref)
+        new_json(output / "preparation.json", {**base, "schemaVersion": "bubo-performance-blender-rig-preparation/v1",
+                 "candidate": relative_ref(root, candidate), "rigFingerprint": updated})
+        return
+
+    preserved = rig_preparation.scene_signature(original)
+    original_rest, _ = rig_preparation.measure(plan, prepared=False)
+    load_actor(candidate, job["candidate"]["sha256"], output)
+    inspection = inspect_scene()
+    ignored = (plan["mesh"], plan["bone"])
+    filtered = inspect_scene(ignored)["rigFingerprint"]
+    require(inspection["rigFingerprint"] != original and rig_preparation.scene_signature(filtered) == preserved,
+            "Rig copy changed geometry, bind transforms, or action and marker inventory outside the declared weight group")
+    candidate_rest, motion = rig_preparation.measure(plan, prepared=True)
+    rest_error = rig_preparation.maximum_distance(original_rest, candidate_rest)
+    require(rest_error <= 0.00001, "Rig copy changed the evaluated neutral shape")
+    for reference in (input_ref, plan_ref, job["candidate"]):
+        file_ref(root, reference)
+    inspection_file = output / "inspection.json"
+    new_json(inspection_file, {**inspection, "input": job["candidate"], "blenderVersion": bpy.app.version_string})
+    new_json(output / "verification.json", {**base, "schemaVersion": "bubo-performance-blender-rig-preparation-verification/v1",
+             "candidate": job["candidate"], "rigFingerprint": inspection["rigFingerprint"], "inspection": relative_ref(root, inspection_file),
+             "freshImport": True, "vertices": plan["vertexCount"], "preservedSceneSha256": preserved, "maxRestError": rest_error, **motion})
+
+
 def main():
     import bpy
     parser = argparse.ArgumentParser()
@@ -554,6 +603,10 @@ def main():
         fields(job, (*base, "curves", "authored"))
     elif mode == "contact-qa":
         fields(job, (*base, "curves", "authored", "probes"))
+    elif mode == "prepare-rig-copy":
+        fields(job, (*base, "rigPreparation"))
+    elif mode == "verify-rig-copy":
+        fields(job, (*base, "rigPreparation", "candidate"))
     else:
         require(mode == "inspect", "Unknown performance Blender operation")
         fields(job, base)
@@ -566,6 +619,10 @@ def main():
     output = confined(root, job["outputDir"])
     require(not source.is_relative_to(output) and (output.is_dir() and not any(output.iterdir()) or not output.exists()),
             "Performance output must be a fresh owned directory")
+    if mode in ("prepare-rig-copy", "verify-rig-copy"):
+        output.mkdir(parents=True, exist_ok=True)
+        run_rig_copy(job, root, source, output)
+        return
     input_refs = [job["input"]]
     if mode != "inspect":
         curves = document(file_ref(root, job["curves"]))
