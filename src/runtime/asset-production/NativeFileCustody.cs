@@ -94,10 +94,9 @@ public static class NativeFileCustody
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (privateWaves.Any(wave => path.Equals(wave, comparison))) return;
 
-        // Production verification opens actual FileStreams. A trusted injected
-        // stream can wrap the descriptor for instrumentation.
-        using var fallback = opened is FileStream ? null : OpenPhysicalReadFile(path);
-        var metadata = OpenedFileIdentity((opened as FileStream ?? fallback!).SafeFileHandle);
+        if (opened is not FileStream physicalMetadata)
+            throw new IOException("A protected metadata reference requires a held physical file descriptor.");
+        var metadata = OpenedFileIdentity(physicalMetadata.SafeFileHandle);
         if (metadata.Links <= 1) return;
         foreach (var wave in privateWaves)
         {

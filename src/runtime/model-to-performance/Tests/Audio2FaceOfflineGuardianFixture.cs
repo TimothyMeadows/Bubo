@@ -30,11 +30,10 @@ internal static class Audio2FaceOfflineGuardianFixture
         var scans = 0;
         return GpuGuardian.Serve(arguments, path =>
         {
-            var stream = File.OpenRead(path);
-            if (path != policy || ++scans != 5) return stream;
+            if (path != policy || ++scans != 5) return File.OpenRead(path);
             // The first four samples come from child load and explicit guardian
             // freshness. This fifth EOF is the final HostNativeProcess.Admit.
-            return new ObservedWave(stream, () => { }, eof: () =>
+            return new ObservedReference(path, eof: () =>
             {
                 File.WriteAllText(Path.GetFullPath(State + "/" + FinalAdmissionMarker), scans.ToString());
                 clock.UtcNow = DateTimeOffset.UtcNow.AddHours(1);
@@ -105,6 +104,7 @@ internal static class Audio2FaceOfflineGuardianFixture
             foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav",
                 "initial-withdrawal", "initial-eof-withdrawal", "leased-withdrawal", "leased-partial-withdrawal",
                 "child-final-admission-expiry", "wave-as-grant", "wave-as-installation", "metadata-decode-alias",
+                "metadata-decode-alternate-handle", "metadata-decode-unverifiable-wrapper",
                 "guardian-dependency-alias", "guardian-dependency-distinct",
                 "public-loader", "public-loader-oversized", "deferred-noop-oversized", "public-service", "public-service-hardlink",
                 "guardian-meta-installation", "guardian-meta-map", "guardian-meta-authorization", "guardian-meta-terms",
@@ -141,7 +141,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         var publicGenerate = mode == "public-generate";
         var nativePublic = mode.StartsWith("native-", StringComparison.Ordinal);
         var dependencyControl = mode is "guardian-dependency-alias" or "guardian-dependency-distinct";
-        var decodeControl = mode == "metadata-decode-alias";
+        var decodeControl = mode is "metadata-decode-alias" or "metadata-decode-alternate-handle" or "metadata-decode-unverifiable-wrapper";
         var openRefusal = mode.EndsWith("-refuse", StringComparison.Ordinal);
         var growthCap = mode.EndsWith("-cap", StringComparison.Ordinal);
         var prepareWithdrawal = mode.EndsWith("-prepare-withdrawal", StringComparison.Ordinal);
@@ -248,6 +248,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         };
         var observeMetadataGrowth = false;
         var decodeArmed = false;
+        var redirectedDecode = Path.Combine(root, "inputs", "different-metadata.bin");
         var decodeOpens = 0;
         var decodeHashReads = 0;
         var decodeAliasReads = 0;
@@ -264,23 +265,31 @@ internal static class Audio2FaceOfflineGuardianFixture
                 if (decodeControl && decodeArmed && file == Path.GetFullPath(installationRef.Path, root))
                 {
                     var pass = ++decodeOpens;
-                    return new ObservedWave(File.OpenRead(file), () =>
+                    void Observe()
                     {
                         if (pass == 1) decodeHashReads++;
                         else decodeAliasReads++;
-                    }, closed: () =>
+                    }
+                    if (pass != 1)
                     {
-                        if (pass != 1) return;
-                        File.Delete(file);
-                        CreateHardLink(sourcePath, file);
+                        if (mode == "metadata-decode-unverifiable-wrapper")
+                            return new ObservedWave(File.OpenRead(file), Observe, eof: Observe);
+                        var opened = mode == "metadata-decode-alternate-handle" ? redirectedDecode : file;
+                        return new ObservedReference(opened, Observe, eof: Observe);
+                    }
+                    return new ObservedReference(file, Observe, closed: () =>
+                    {
+                        if (mode == "metadata-decode-unverifiable-wrapper") return;
+                        var alias = mode == "metadata-decode-alternate-handle" ? redirectedDecode : file;
+                        if (alias == file) File.Delete(file);
+                        CreateHardLink(sourcePath, alias);
                     });
                 }
                 if (mode == "initial-eof-withdrawal" && initialEof != 0 && file == Path.GetFullPath(installationRef.Path, root))
                     genericReadsAfterWaveEof++;
                 if (!observeMetadataGrowth || metadataGrowth.Item1 is not { } selected || file != Path.GetFullPath(selected.Path, root))
                     return File.OpenRead(file);
-                return new ObservedWave(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), () => { },
-                    eof: () =>
+                return new ObservedReference(file, share: FileShare.ReadWrite, eof: () =>
                     {
                         if (++metadataEof != 3) return;
                         using var changed = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
@@ -469,11 +478,14 @@ internal static class Audio2FaceOfflineGuardianFixture
             decodeArmed = true;
             var rejected = false;
             try { _ = input.BindRegisteredSelection(new Workspace(root, scope), safety.Token); }
-            catch (IOException error) when (error.Message.Contains("aliases a private WAV", StringComparison.Ordinal))
+            catch (IOException error) when (error.Message.Contains(
+                mode == "metadata-decode-unverifiable-wrapper" ? "requires a held physical file descriptor" : "aliases a private WAV",
+                StringComparison.Ordinal))
             { rejected = true; }
-            check(rejected && decodeOpens == 2 && decodeHashReads > 0 && decodeAliasReads == 0
+            var unchanged = mode == "metadata-decode-alias" || Workspace.Hash(workspace.Resolve(installationRef.Path)) == installationRef.Sha256;
+            check(rejected && decodeOpens == 2 && decodeHashReads > 0 && decodeAliasReads == 0 && unchanged
                 && !Directory.Exists(workspace.Resolve(attempt)),
-                "actual native speech metadata decode rejects a cross-extension WAV alias substituted on verified descriptor close before any alias body read");
+                "native speech decoding checks the actual held metadata handle before any body read: " + mode);
             return;
         }
         if (dependencyControl)
@@ -764,6 +776,33 @@ internal static class Audio2FaceOfflineGuardianFixture
     {
         internal DateTimeOffset UtcNow { get; set; } = utcNow;
         public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
+
+    sealed class ObservedReference(string path, Action? read = null, FileShare share = FileShare.Read,
+        Action? closed = null, Action? eof = null) : FileStream(path, FileMode.Open, FileAccess.Read, share)
+    {
+        bool reportedClosure;
+
+        public override int Read(Span<byte> buffer)
+        {
+            read?.Invoke();
+            return base.Read(buffer);
+        }
+
+        public override int ReadByte()
+        {
+            var value = base.ReadByte();
+            eof?.Invoke();
+            return value;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (!disposing || reportedClosure) return;
+            reportedClosure = true;
+            closed?.Invoke();
+        }
     }
 
     sealed class ObservedWave(Stream physical, Action read, int maximumRead = int.MaxValue, Action? closed = null, Action? eof = null) : Stream
