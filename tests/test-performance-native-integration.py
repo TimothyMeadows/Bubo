@@ -337,9 +337,19 @@ def private_media_guard(root, private_media):
 def prepare_secondary_dispatch(root, operation, request_path, context_path, guard, *, observe=None):
     dispatch = prepare_dispatch(root, operation, request_path, context_path, guard=guard, observe=observe)
     for ref in dispatch[2]["references"]:
-        guard(project_path(root, ref["path"]), digest(ref["sha256"]))
+        file = project_path(root, ref["path"])
+        identity = path_stamp(file)
+        guard(file, digest(ref["sha256"]), identity)
+        if observe:
+            observe(ref["path"], identity)
     for tool in dispatch[2].get("tools", []):
-        guard(Path(tool["path"]), digest(tool["sha256"]))
+        file = Path(tool["path"])
+        if not file.is_absolute():
+            file = project_path(root, file.as_posix())
+        identity = path_stamp(file)
+        guard(file, digest(tool["sha256"]), identity)
+        if observe:
+            observe(str(file), identity)
     return dispatch
 
 
@@ -903,6 +913,28 @@ def check_package(root, data, dispatch, track_ref, build_id, *, observe=None, gu
             and bake["manifest"] == data["manifest"] and bake["verification"] == data["verification"]
             and verification["schemaVersion"] == "bubo-performance-blender-verification/v1"
             and verification["freshImport"] is True, "Portable and fresh-process verification receipts differ.")
+    rig, _ = document(root, bake["rigReceipt"], 65_536, observe=observe, guard=guard)
+    require(rig["manifest"] == data["manifest"], "The rig receipt names a different performance manifest.")
+    for item in (rig["inspection"], rig["source"], rig["authorization"], bake["rigReview"], bake["blend"]):
+        exact = file_ref(item)
+        observe_artifact = (lambda identity: observe(exact["path"], identity)) if observe else None
+        hash_file(project_path(root, exact["path"]), exact["sha256"], guard=guard, observe=observe_artifact)
+    composition = PurePosixPath(data["manifest"]["path"]).parent / "composition"
+    curves = file_ref(bake["curves"])
+    require(curves["path"] == str(composition / "curves.json"), "The baked curves escaped the exact saved composition.")
+    composition_dir = project_path(root, composition.as_posix())
+    composition_stamp = path_stamp(composition_dir)
+    require({item.name for item in composition_dir.iterdir()} == {"curves.json", "receipt.json"},
+            "The saved composition directory contains unexpected artifacts.")
+    composition_receipt, _ = document(root, str(composition / "receipt.json"), 65_536, observe=observe, guard=guard)
+    require(composition_receipt["schemaVersion"] == "bubo-performance-composition/v1"
+            and composition_receipt["manifest"] == data["manifest"] and composition_receipt["curves"] == curves,
+            "The saved composition receipt does not bind the exact baked curves.")
+    observe_curves = (lambda identity: observe(curves["path"], identity)) if observe else None
+    hash_file(project_path(root, curves["path"]), curves["sha256"], MAX_JSON, guard=guard, observe=observe_curves)
+    require(path_stamp(composition_dir) == composition_stamp, "The saved composition inventory changed during verification.")
+    if observe:
+        observe(composition.as_posix(), composition_stamp)
     folder = project_path(root, ref["path"]).parent
     inventory_stamp = path_stamp(folder)
     require({item.name for item in folder.iterdir()} == {"performance.glb", "bindings.json", "package.json"},
@@ -1137,7 +1169,10 @@ def qualify(options, report):
         files = stage_files.setdefault(stage, {})
 
         def observe(name, identity):
-            require(files.setdefault(name, identity) == identity,
+            location = Path(name)
+            if not location.is_absolute():
+                location = project_path(root, name)
+            require(files.setdefault(location, identity) == identity,
                     "A secondary qualification artifact changed during verification: " + name)
 
         return observe
@@ -1147,9 +1182,9 @@ def qualify(options, report):
         invalid = None
         for name, result in accepted.items():
             try:
-                for relative, identity in stage_files[name].items():
-                    require(path_stamp(project_path(root, relative)) == identity,
-                            "A secondary qualification artifact changed before publication: " + relative)
+                for location, identity in stage_files[name].items():
+                    require(path_stamp(location) == identity,
+                            "A secondary qualification artifact changed before publication: " + str(location))
             except QUALIFICATION_ERRORS as error:
                 if invalid is None:
                     invalid = error
@@ -1218,6 +1253,14 @@ def arguments():
 
 
 class Fixtures(unittest.TestCase):
+    def baked_rig_fixture(self, put, manifest):
+        rig = put("baked/rig.json", {"manifest": manifest,
+            "inspection": put("baked/inspection.json", {"fixture": "rig neutral"}),
+            "source": put("baked/source.blend", b"Synthetic source file."),
+            "authorization": put("baked/rig-use.json", {"fixture": "rig authorization"})})
+        return {"rigReceipt": rig, "rigReview": put("baked/rig-review.json", {"fixture": "rig review"}),
+                "blend": put("baked/authored.blend", b"Synthetic editable file.")}
+
     def assert_private_qualification_documents_unread(self, root, options, media):
         private_paths = {root / ref["path"] for ref in media}
         open_file = Path.open
@@ -1277,8 +1320,11 @@ class Fixtures(unittest.TestCase):
                 "clip": "Wink", "clock": clock, **members})
             verification = put("baked/check.json", {"schemaVersion": "bubo-performance-blender-verification/v1",
                 "freshImport": True, "glb": glb, "bindings": bindings})
+            curves = put("baked/composition/curves.json", {"fixture": "synthetic curves"})
+            put("baked/composition/receipt.json", {"schemaVersion": "bubo-performance-composition/v1",
+                "manifest": manifest, "curves": curves})
             bake = put("baked/receipt.json", {"manifest": manifest, "verification": verification, "package": package,
-                "authoredGlb": glb, "authoredBindings": bindings})
+                "curves": curves, "authoredGlb": glb, "authoredBindings": bindings, **self.baked_rig_fixture(put, manifest)})
             package_request = put("package-request.json", {"schemaVersion": "bubo-performance-request/v1",
                 "requestId": "package-fixture", "operation": "verify-package", "manifest": manifest, "bakeReceipt": bake})
             package_context = put("package-context.json", {"schemaVersion": "bubo-host-context/v1", "projectRoot": str(root),
@@ -2053,8 +2099,12 @@ class Fixtures(unittest.TestCase):
                     "clip": "PerformanceFace", "clock": selection["clock"],
                     "glb": dict(package_glb, path="performance.glb", bytes=len(visual)),
                     "bindings": dict(package_bindings, path="bindings.json", bytes=(root / package_bindings["path"]).stat().st_size)})
+                curves = put("baked/composition/curves.json", {"fixture": "synthetic curves"})
+                persisted_mix = put("baked/composition/receipt.json", {"schemaVersion": "bubo-performance-composition/v1",
+                    "manifest": manifest, "curves": curves})
                 bake = put("baked/bake-receipt.json", {"manifest": manifest, "verification": verification, "package": package,
-                    "authoredGlb": authored_glb, "authoredBindings": authored_bindings})
+                    "curves": curves, "authoredGlb": authored_glb, "authoredBindings": authored_bindings,
+                    **self.baked_rig_fixture(put, manifest)})
                 package_request = put("package-request.json", {"schemaVersion": "bubo-performance-request/v1",
                     "requestId": "verify-fixture", "operation": "verify-package", "manifest": manifest, "bakeReceipt": bake})
                 package_context = put("package-context.json", {"schemaVersion": "bubo-host-context/v1",
@@ -2131,7 +2181,10 @@ class Fixtures(unittest.TestCase):
                                "closing extra member", "closing visual after timing failure", "timing passed", "closing contact report",
                                "closing probes", "closing observations document", "closing authored GLB",
                                "closing authored bindings", "closing authored GLB after timing failure",
-                               "closing authored bindings after timing failure"):
+                               "closing authored bindings after timing failure", "closing composition curves",
+                               "closing composition receipt", "closing composition inventory",
+                               "closing composition curves after timing failure", "closing composition receipt after timing failure",
+                               "closing composition inventory after timing failure"):
                     with self.subTest(later_stage=change):
                         observed = (selection["wav"] if change == "private observation document" else
                             put("observed.json", dict(observation, artifacts=[selection["wav"] if change == "private artifact" else render])))
@@ -2152,8 +2205,12 @@ class Fixtures(unittest.TestCase):
                                    "closing probes": probes, "closing observations document": observed,
                                    "closing authored GLB": authored_glb, "closing authored bindings": authored_bindings,
                                    "closing authored GLB after timing failure": authored_glb,
-                                   "closing authored bindings after timing failure": authored_bindings}.get(change)
+                                   "closing authored bindings after timing failure": authored_bindings,
+                                   "closing composition curves": curves, "closing composition receipt": persisted_mix,
+                                   "closing composition curves after timing failure": curves,
+                                   "closing composition receipt after timing failure": persisted_mix}.get(change)
                         changed_path = (root / changed["path"] if changed else
+                                        root / "baked/composition/added.json" if change.startswith("closing composition inventory") else
                                         root / "baked/portable/added.bin" if change == "closing extra member" else None)
                         original = changed_path.read_bytes() if changed_path and changed_path.exists() else None
                         launched = []
@@ -2203,7 +2260,7 @@ class Fixtures(unittest.TestCase):
                             native_ok = change not in ("fresh claim", "claim changed before observation")
                             self.assertEqual(final["native"]["status"], ("executed" if fresh else "retained-evidence-checked")
                                              if native_ok else "failed")
-                            package_ok = native_ok and not change.startswith("closing authored ") and change not in (
+                            package_ok = native_ok and not change.startswith(("closing authored ", "closing composition ")) and change not in (
                                 "changed GLB", "closing GLB", "closing extra member")
                             self.assertEqual(final["package"]["status"], "verified" if package_ok else "not-run")
                             visible_ok = (change in ("unrelated timing failure", "fresh unrelated timing failure")

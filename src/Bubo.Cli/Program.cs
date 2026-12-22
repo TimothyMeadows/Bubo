@@ -330,19 +330,9 @@ static HostExecutionContext LoadPerformanceQualificationContext(string root, str
         if (excluded.Contains(NativeFileCustody.PhysicalIdentity(stream)))
             throw new IOException("Secondary qualification cannot read protected provider media.");
     }
-    Stream OpenContext(string file)
-    {
-        var stream = NativeFileCustody.OpenSingleLinkInput(file);
-        try
-        {
-            ExcludeProviderMedia(file, stream);
-            return stream;
-        }
-        catch { stream.Dispose(); throw; }
-    }
     var verification = new HostExecutionContext.ReferenceVerification(long.MaxValue, NativeFileCustody.OpenSingleLinkInput, static _ => false)
     {
-        OpenContextFile = OpenContext,
+        OpenContextFile = NativeFileCustody.OpenSingleLinkInput,
         VerifyOpenedFile = ExcludeProviderMedia
     };
     return HostExecutionContext.Load(root, path, verification, default);

@@ -73,12 +73,7 @@ public sealed class HostExecutionContext
         scoped.verification = existing with
         {
             VerifyOpenedFile = existing.VerifyOpenedFile + validate,
-            OpenContextFile = path =>
-            {
-                var stream = (existing.OpenContextFile ?? existing.OpenFile)(path);
-                try { validate(path, stream); return stream; }
-                catch { stream.Dispose(); throw; }
-            }
+            OpenContextFile = existing.OpenContextFile ?? existing.OpenFile
         };
         return scoped;
     }
@@ -121,7 +116,7 @@ public sealed class HostExecutionContext
         var relative = ProjectRelative(root, contextPath);
         var full = Full(root, relative);
         CheckComponents(full, false);
-        var bytes = ReadBounded(full, cancellation, verification?.OpenContextFile);
+        var bytes = ReadBounded(full, cancellation, verification);
         var digest = Digest(bytes);
         if (expected is not null && digest != expected)
             throw Invalid("Host context hash changed; refresh affected evidence explicitly");
@@ -312,7 +307,7 @@ public sealed class HostExecutionContext
         CheckComponents(Root, false);
         var context = Full(Root, ContextPath);
         CheckComponents(context, false);
-        if (Digest(ReadBounded(context, cancellation, verification?.OpenContextFile)) != ContextSha256)
+        if (Digest(ReadBounded(context, cancellation, verification)) != ContextSha256)
             throw Invalid("Host context hash changed; refresh affected evidence explicitly");
     }
 
@@ -670,9 +665,11 @@ public sealed class HostExecutionContext
 
     public Stream OpenWorkspaceFile(string relative) => OpenVerifiedReference(ResolveReadPath(relative));
 
-    static byte[] ReadBounded(string path, CancellationToken cancellation = default, Func<string, Stream>? open = null)
+    static byte[] ReadBounded(string path, CancellationToken cancellation = default, ReferenceVerification? verification = null)
     {
+        var open = verification?.OpenContextFile;
         using var stream = open is null ? File.OpenRead(path) : open(path);
+        if (open is not null) verification!.VerifyOpenedFile?.Invoke(path, stream);
         var initialLength = stream.Length;
         if (initialLength is < 2 or > MaximumContextBytes)
             throw Invalid("Host context is missing or exceeds the 8 MiB JSON bound");

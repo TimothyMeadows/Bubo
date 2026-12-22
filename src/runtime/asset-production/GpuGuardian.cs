@@ -142,7 +142,10 @@ public static class GpuGuardian
             // context scan. Audio jobs retain the parent's metadata ceilings
             // and never pass the protected WAV body through this child.
             var verification=new HostExecutionContext.ReferenceVerification(1,openReference,
-                reference=>deferWave && IsPrivateWave(reference));
+                reference=>deferWave && IsPrivateWave(reference))
+            {
+                OpenContextFile=deferWave?NativeFileCustody.OpenSingleLinkInput:null
+            };
             var guard=new NativeFileCustody.WaveReferenceGuard();
             string? path=null;
             var context=HostExecutionContext.Load(options["root"],options["host-context"],verification,cancel.Token, admitted=>

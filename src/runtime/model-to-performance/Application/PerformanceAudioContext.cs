@@ -24,7 +24,7 @@ public static class PerformanceAudioContext
             file => IsWavePath(file) ? openWave(file) : openMetadata(file), IsPrivateWave)
         {
             VerifyOpenedFile = guard.Verify,
-            OpenContextFile = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() ? guard.OpenChecked : null
+            OpenContextFile = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() ? NativeFileCustody.OpenSingleLinkInput : null
         };
         return HostExecutionContext.Load(root, path, audio, cancellation, context =>
         {
@@ -133,7 +133,7 @@ public static class PerformanceAudioContext
         {
             MaximumVerifiedBytes = MetadataLimit,
             VerifyOpenedFile = guard is null ? null : guard.Verify,
-            OpenContextFile = guard is null ? null : guard.OpenChecked
+            OpenContextFile = guard is null ? null : NativeFileCustody.OpenSingleLinkInput
         };
         return context.WithDeferredReferences(verification, cancellation);
     }

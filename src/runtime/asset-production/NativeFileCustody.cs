@@ -75,11 +75,11 @@ public static class NativeFileCustody
         .Where(reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
         .Select(reference => Path.GetFullPath(reference.Path, context.Root)).ToArray();
 
-    internal static FileStream OpenDistinctDependency(string path, WaveReferenceGuard custody)
+    internal static FileStream OpenDistinctDependency(string path, WaveReferenceGuard custody, bool requireSingleLink = false)
     {
         if (custody.IsRegisteredWave(path))
             throw new IOException("A private WAV cannot be read as an ordinary native dependency.");
-        return custody.OpenChecked(path);
+        return custody.OpenChecked(path, requireSingleLink);
     }
 
     internal sealed class WaveReferenceGuard
@@ -101,9 +101,9 @@ public static class NativeFileCustody
         internal bool IsRegisteredWave(string path) => originals.ContainsKey(path);
         internal bool HasWaves => originals.Count != 0;
 
-        internal FileStream OpenChecked(string path)
+        internal FileStream OpenChecked(string path, bool requireSingleLink)
         {
-            var stream = OpenPhysicalReadFile(path);
+            var stream = OpenPhysicalReadFile(path, requireSingleLink: requireSingleLink);
             try { Verify(path, stream); return stream; }
             catch { stream.Dispose(); throw; }
         }
