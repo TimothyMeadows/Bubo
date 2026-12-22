@@ -29,7 +29,7 @@ internal static class Audio2FaceLiveServiceTests
             await RawEndpoint(check);
             foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large",
                 "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "cancel-reservation",
-                "claim-closure", "claim-cancel", "claim-publication" })
+                "claim-closure", "claim-cancel", "claim-publication", "disconnect-unopened", "disconnect", "claim-disconnect" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
@@ -108,6 +108,19 @@ internal static class Audio2FaceLiveServiceTests
             using var client = new Client(endpoint, token);
             await client.Connect();
             check(worker.Calls == 0, "no inference worker starts merely by connecting to the protected local pipe");
+            if (scenario == "disconnect-unopened")
+            {
+                client.Dispose();
+                var result = await serving.WaitAsync(token);
+                var data = JsonSerializer.SerializeToElement(result.Data, Workspace.Json);
+                var outcome = ReadOutcome(fixture.Workspace);
+                check(data.GetProperty("terminal").GetString() == "disconnected"
+                    && outcome.GetProperty("terminal").GetString() == "disconnected"
+                    && !outcome.TryGetProperty("claim", out _) && !outcome.TryGetProperty("workerAttempt", out _)
+                    && Claims(fixture.Workspace) == 0 && worker.Calls == 0,
+                    "EOF before opening playback preserves an uncharged disconnected outcome");
+                return;
+            }
 
             if (scenario is "open" or "scope" or "wave-too-large" or "live-grant-at-open" or "live-grant-after-byte"
                 or "speech-expiry-during-live-check")
@@ -188,32 +201,39 @@ internal static class Audio2FaceLiveServiceTests
                     "the pipe plays the exact trimmed PCM and maps callback samples at master ticks across the negative preroll");
             }
 
-            if (scenario is "cancel" or "claim-cancel")
+            if (scenario is "cancel" or "claim-cancel" or "disconnect" or "claim-disconnect")
             {
-                check(Status(await client.Require("cancel", ticket: Ticket with { Generation = Ticket.Generation - 1 })) == "stale",
-                    "only the selected actor generation can cancel this line");
+                var disconnected = scenario is "disconnect" or "claim-disconnect";
                 var changedClaim = scenario == "claim-cancel" ? worker.ChangeReservation() : null;
-                if (changedClaim is null)
-                    check(Status(await client.Require("cancel")) == "accepted", "a charged active actor receives its cancellation acknowledgement promptly");
+                if (disconnected) client.Dispose();
                 else
                 {
-                    var replyWithheld = false;
-                    try { replyWithheld = await client.Send("cancel") is null; }
-                    catch (IOException) { replyWithheld = true; }
-                    check(replyWithheld, "a changed charged reservation withholds the cancel acknowledgement");
+                    check(Status(await client.Require("cancel", ticket: Ticket with { Generation = Ticket.Generation - 1 })) == "stale",
+                        "only the selected actor generation can cancel this line");
+                    if (changedClaim is null)
+                        check(Status(await client.Require("cancel")) == "accepted", "a charged active actor receives its cancellation acknowledgement promptly");
+                    else
+                    {
+                        var replyWithheld = false;
+                        try { replyWithheld = await client.Send("cancel") is null; }
+                        catch (IOException) { replyWithheld = true; }
+                        check(replyWithheld, "a changed charged reservation withholds the cancel acknowledgement");
+                    }
                 }
                 await worker.Stopping.WaitAsync(token);
                 check(!serving.IsCompleted && !worker.Retired,
-                    "stream completion waits for the canceled worker's owned resources to retire");
+                    "stream completion waits for its owned resources to retire after cancellation or EOF");
+                if (scenario == "claim-disconnect") changedClaim = worker.ChangeReservation(replaceFile: true);
                 worker.AllowRetirement();
                 if (changedClaim is not null)
                 {
                     await CheckFailedReservation(changedClaim, new(new Tick(Block), new Tick(Block), new Tick(401)), 0,
-                        "cancel stops the worker promptly and preserves its changed charged reservation and failed outcome");
+                        disconnected ? "a charged EOF with a replaced reservation cannot publish a successful disconnected outcome"
+                            : "cancel stops the worker promptly and preserves its changed charged reservation and failed outcome");
                     return;
                 }
-                var canceled = await serving.WaitAsync(token);
-                AssertTerminal(canceled, fixture, worker, "canceled", Block, Block, 401, check);
+                var terminal = await serving.WaitAsync(token);
+                AssertTerminal(terminal, fixture, worker, disconnected ? "disconnected" : "canceled", Block, Block, 401, check);
                 return;
             }
 

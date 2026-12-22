@@ -136,13 +136,13 @@ public sealed partial class PerformanceService
         }
 
         FileIdentity? claim = null;
-        if (failure is null && outcome is { Terminal: "closed" or "canceled" })
+        if (failure is null && outcome is not null)
         {
             try
             {
                 var closed = outcome.Terminal == "closed";
                 if (closed) cancellation.ThrowIfCancellationRequested();
-                claim = verifyReservation!.Invoke(closed);
+                claim = closed ? verifyReservation!.Invoke(true) : verifyReservation?.Invoke(false);
             }
             catch (Exception error) { failure = error; }
         }
