@@ -29,7 +29,7 @@ internal static class Audio2FaceLiveServiceTests
             await RawEndpoint(check);
             foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large",
                 "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "cancel-reservation",
-                "claim-closure", "claim-cancel", "claim-publication", "disconnect-unopened", "disconnect", "claim-disconnect" })
+                "claim-closure", "claim-cancel", "claim-publication", "disconnect-unopened", "disconnect", "claim-disconnect", "interruption" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
@@ -70,6 +70,7 @@ internal static class Audio2FaceLiveServiceTests
         }
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
+        using var hostStop = scenario == "interruption" ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
         var replyWritten = new TaskCompletionSource<BufferedPipeOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
         var allowPublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos", deferReservation: scenario == "cancel-reservation");
@@ -82,7 +83,7 @@ internal static class Audio2FaceLiveServiceTests
                 allowPublication.Task.WaitAsync(token).GetAwaiter().GetResult();
             } : null
         };
-        var serving = service.Execute("stream", fixture.Request.Path, token);
+        var serving = service.Execute("stream", fixture.Request.Path, hostStop?.Token ?? token);
 
         async Task CheckFailedReservation(FileIdentity originalClaim, BufferedPerformanceProgress expected, int closedVerifications, string name)
         {
@@ -201,6 +202,26 @@ internal static class Audio2FaceLiveServiceTests
                     "the pipe plays the exact trimmed PCM and maps callback samples at master ticks across the negative preroll");
             }
 
+            if (scenario == "interruption")
+            {
+                var issued = Reservation(fixture.Workspace, input.Wav);
+                hostStop!.Cancel();
+                await worker.Stopping.WaitAsync(token);
+                check(!serving.IsCompleted && !worker.Retired, "host interruption waits for owned worker retirement");
+                worker.AllowRetirement();
+                var interrupted = false;
+                try { _ = await serving.WaitAsync(token); }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested) { interrupted = true; }
+                var outcome = ReadOutcome(fixture.Workspace);
+                check(interrupted && outcome.GetProperty("terminal").GetString() == "interrupted"
+                    && outcome.GetProperty("workerAttempt").GetString() == input.Attempt
+                    && outcome.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json) == issued
+                    && Reservation(fixture.Workspace, input.Wav) == issued
+                    && Progress(outcome) == new BufferedPerformanceProgress(new Tick(Block), new Tick(Block), new Tick(401))
+                    && worker.Retired && worker.AudioCleared,
+                    "host interruption retains its original cancellation and exact charged reservation after retirement");
+                return;
+            }
             if (scenario is "cancel" or "claim-cancel" or "disconnect" or "claim-disconnect")
             {
                 var disconnected = scenario is "disconnect" or "claim-disconnect";
@@ -241,6 +262,7 @@ internal static class Audio2FaceLiveServiceTests
                 "the current actor queues its next exact block");
             if (scenario == "backpressure")
             {
+                var issued = Reservation(fixture.Workspace, input.Wav);
                 worker.PublishPackets();
                 await worker.ReadSecondPacket.WaitAsync(token);
                 check(!worker.ReadFullWatermark.IsCompleted,
@@ -255,8 +277,10 @@ internal static class Audio2FaceLiveServiceTests
                 await Reject(serving, "Synthetic provider failure under backpressure", token);
                 var outcome = ReadOutcome(fixture.Workspace);
                 check(outcome.GetProperty("terminal").GetString() == "failed" && worker.Retired && worker.AudioCleared
+                    && outcome.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json) == issued
+                    && Reservation(fixture.Workspace, input.Wav) == issued
                     && Progress(outcome) == new BufferedPerformanceProgress(new Tick(2 * Block), new Tick(Block), new Tick(401)),
-                    "worker failure under backpressure retains exact progress without delivering more private PCM");
+                    "worker failure under backpressure retains its exact charged reservation and progress after retirement");
                 var attempt = Directory.EnumerateDirectories(fixture.Workspace.Resolve("state/audio2face/live")).Single();
                 if (OperatingSystem.IsWindows())
                     PrivateAttemptAclFixtures.Check(attempt, check, "started.json", "outcome.json");

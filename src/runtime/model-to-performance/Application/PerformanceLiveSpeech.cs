@@ -135,17 +135,14 @@ public sealed partial class PerformanceService
             if (worker is not null) Array.Clear(worker.PlayableAudio.Samples);
         }
 
+        var closed = failure is null && outcome?.Terminal == "closed";
+        if (closed && cancellation.IsCancellationRequested) failure = new OperationCanceledException(cancellation);
         FileIdentity? claim = null;
-        if (failure is null && outcome is not null)
+        try
         {
-            try
-            {
-                var closed = outcome.Terminal == "closed";
-                if (closed) cancellation.ThrowIfCancellationRequested();
-                claim = closed ? verifyReservation!.Invoke(true) : verifyReservation?.Invoke(false);
-            }
-            catch (Exception error) { failure = error; }
+            claim = closed && failure is null ? verifyReservation!.Invoke(true) : verifyReservation?.Invoke(false);
         }
+        catch (Exception error) { failure ??= error; }
         var terminal = failure switch
         {
             OperationCanceledException => "interrupted",
