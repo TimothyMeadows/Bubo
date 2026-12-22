@@ -13,12 +13,53 @@ internal static class InferredPerformanceTests
 
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
+        ProviderCadence(check, reject);
         AheadOfTheClient(check, reject);
         Backpressure(check, reject);
         Underrun(check);
         EndAndAuthority(check, reject);
         InvalidProviderData(check);
         PinnedPipe(check, reject);
+    }
+
+    static void ProviderCadence(Action<bool, string> check, Action<Action, string> reject)
+    {
+        var clock = new Clock(24_000, At(2_400));
+        var profile = Limits with { Capacity = 256, MaximumBlock = 64, FacialCapacity = 193,
+            MinimumFaceInterval = 1, LookAhead = 192, MaximumFrames = clock.Length.Value };
+        var ticket = new BufferedPerformanceTicket(Guid.NewGuid(), 1);
+        PerformanceLiveSession.ValidateProfile(ticket.Session, ticket.Generation, profile, [.1f]);
+        reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, profile, 16_000),
+            "provider admission refuses a generically valid profile whose ring fills before the next 60 Hz face");
+
+        profile = profile with { Capacity = 656 };
+        InferredPerformanceTransport.ValidateProviderCadence(clock, profile, 16_000);
+        reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, profile with { Capacity = 655 }, 16_000),
+            "provider admission accounts for the full block crossing the latest possible startup face");
+        var source = new FakeSource();
+        source.AddMastered(2_400, 191, .3f);
+        source.AddMastered(2_400, 593, .7f);
+        var samples = Enumerable.Repeat(.4f, 2400).ToArray();
+        using var live = Open(ticket, new TestClock(), source, samples, profile);
+        var audio = new float[64];
+        _ = live.PushAudio(ticket, 0, At(0), 16);
+        for (var index = 0; index < 9; index++)
+            _ = live.PushAudio(ticket, index + 1, At(16 + index * 64), 64);
+        check(live.Progress().Queued == At(592) && live.ReadForPlayback(ticket, audio) == 0
+            && live.PushAudio(ticket, 10, At(592), 64).Status == LiveInputResult.Accepted
+            && live.ReadForPlayback(ticket, audio) == 64 && audio.All(value => Near(value, .4f)),
+            "an admitted ring accepts the worst-case partial starting sequence and releases the exact audio once a face arrives");
+
+        var fastOnset = profile with { Capacity = 863, MinimumFaceInterval = 399, FacialCapacity = 4 };
+        InferredPerformanceTransport.ValidateProviderCadence(clock, fastOnset, 16_000);
+        reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, fastOnset with { Capacity = 862 }, 16_000),
+            "startup allowance covers the next callback after a positive frame replaced by the synthetic zero pose");
+        var nominalSpacing = fastOnset with { Capacity = 1024, MinimumFaceInterval = 400 };
+        reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, nominalSpacing, 16_000),
+            "a 266-sample 16 kHz callback can have only 399 samples between poses on the master clock");
+        InferredPerformanceTransport.ValidateProviderCadence(clock, nominalSpacing, 48_000);
+        reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, nominalSpacing, 7_999),
+            "an out-of-profile provider sample rate is rejected before opening a live worker");
     }
 
     static void AheadOfTheClient(Action<bool, string> check, Action<Action, string> reject)
