@@ -230,7 +230,9 @@ public sealed class HostExecutionContext
     }
 
     /// <summary>Check originally loaded identities; deferred private inputs require explicit verification.</summary>
-    public void ValidateFresh(CancellationToken cancellation = default)
+    public void ValidateFresh() => ValidateFresh(default);
+
+    public void ValidateFresh(CancellationToken cancellation)
     {
         VerifyContextIdentity(cancellation);
         foreach (var reference in references.Values)
@@ -239,7 +241,9 @@ public sealed class HostExecutionContext
     }
 
     /// <summary>Verify the protected authority document without rescanning its referenced inputs.</summary>
-    public void VerifyContextIdentity(CancellationToken cancellation = default)
+    public void VerifyContextIdentity() => VerifyContextIdentity(default);
+
+    public void VerifyContextIdentity(CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         CheckComponents(Root, false);
@@ -252,7 +256,9 @@ public sealed class HostExecutionContext
     public void RequireReference(string path, string? kind = null) => _ = HashReference(path, kind);
 
     /// <summary>Verify an exact registered reference and return the admitted byte identity.</summary>
-    public string HashReference(string path, string? kind = null, CancellationToken cancellation = default,
+    public string HashReference(string path, string? kind = null) => HashReference(path, kind, default);
+
+    public string HashReference(string path, string? kind, CancellationToken cancellation,
         long maximumBytes = long.MaxValue)
     {
         var relative = ProjectRelative(Root, path);
@@ -262,6 +268,14 @@ public sealed class HostExecutionContext
     }
 
     /// <summary>Verify one previously admitted small metadata file without rescanning other inputs.</summary>
+    public void VerifyBoundedReference(string path, string kind, string expected, int maximumBytes,
+        CancellationToken cancellation = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumBytes, MaximumContextBytes);
+        VerifyBoundedReference(path, kind, expected, (long)maximumBytes, cancellation);
+    }
+
+    /// <summary>Verify a previously admitted file with explicit byte bounds.</summary>
     public void VerifyBoundedReference(string path, string kind, string expected, long maximumBytes,
         CancellationToken cancellation = default, long minimumBytes = 1)
     {

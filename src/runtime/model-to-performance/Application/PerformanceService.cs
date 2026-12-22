@@ -319,7 +319,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         // Host admission already admits and checks both rights/consent references. Verify the
         // exact bytes, then require the kind corresponding to the scope before opening the track.
         PerformanceJson.ValidateIdentity(reference);
-        if (context.HashReference(reference.Path, cancellation: cancellation, maximumBytes: 65_536) != reference.Sha256)
+        if (context.HashReference(reference.Path, null, cancellation, 65_536) != reference.Sha256)
             throw new InvalidOperationException("Performance authorization differs from its registered host reference.");
         var value = PerformanceJson.Load<InputAuthorization>(workspace, reference, 65_536).Value;
         if (value.SchemaVersion != "bubo-performance-input-authorization/v1" || value.Task != context.TaskId
