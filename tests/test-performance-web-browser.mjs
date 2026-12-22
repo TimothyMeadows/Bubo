@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {readFile, mkdir, readdir, writeFile, realpath} from 'node:fs/promises';
+import {readFile, mkdir, writeFile, realpath} from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {readPerformancePackage} from '../resources/model-to-performance/engines/performance-package.mjs';
+import {loadUnvoicedFixture} from './performance-web-browser-input.mjs';
 import {browserDeadline, qualificationSource, retireQualification} from './performance-web-browser-lifecycle.mjs';
 
 const [portable, expectedPackage, babylonModules, phaser, automationModules, executable, output, target = 'both'] = process.argv.slice(2);
@@ -32,27 +32,17 @@ const scriptType = 'text/javascript;charset=utf-8', jsonType = 'application/json
 const receiverFiles = ['babylonjs-performance.mjs', 'phaserjs-performance.mjs', 'performance-clock.mjs',
   'performance-package.mjs', 'web-audio-performance.mjs'];
 const browserPage = 'performance-web-browser-page.mjs';
-const fixtureFiles = [path.basename(import.meta.filename), browserPage, 'performance-web-browser-lifecycle.mjs'];
+const fixtureFiles = [path.basename(import.meta.filename), browserPage, 'performance-web-browser-lifecycle.mjs',
+  'performance-web-browser-input.mjs'];
 const fixtureSource = new Map(await Promise.all(fixtureFiles.map(async name =>
   [name, await read(path.join(import.meta.dirname, name))])));
 for (const name of receiverFiles) {
   serve('/engines/' + name, await read(path.join(engines, name)), scriptType);
 }
-const inventory = ['bindings.json', 'package.json', 'performance.glb'];
-const entries = await readdir(portable, {withFileTypes: true});
-assert.ok(entries.every(entry => entry.isFile()), 'The exact portable fixture must contain only regular files.');
-assert.deepEqual(entries.map(entry => entry.name).sort(), inventory, 'The exact portable fixture inventory changed.');
-for (const name of inventory) {
-  serve('/asset/' + name, await read(path.join(portable, name)), name.endsWith('.json') ? jsonType : 'model/gltf-binary');
-}
-const packageSha256 = sha(routes.get('/asset/package.json').bytes);
-assert.equal(packageSha256, expectedPackage, 'The fixture package must match its trusted digest.');
-const {sealed: silentPackage, bindings} = await readPerformancePackage({
-  inventory, packageSha256, read: async name => routes.get('/asset/' + name).bytes
-});
-assert.deepEqual(silentPackage.clock, {rate: 24000, length: '48000'}, 'Provide the standard two-second Blender rig fixture.');
-assert.equal(silentPackage.audio ?? null, null, 'Provide the unvoiced fixture as the source of the diagnostic package.');
-assert.equal(bindings.bodyClip, 'ForgeIdle', 'The portable source must retain the independent ForgeIdle body clip.');
+const packageSha256 = expectedPackage;
+const {sealed: silentPackage, bindings, artifacts} = await loadUnvoicedFixture(portable, packageSha256);
+for (const [name, bytes] of artifacts)
+  serve('/asset/' + name, bytes, name.endsWith('.json') ? jsonType : 'model/gltf-binary');
 for (const name of ['core', 'loaders']) {
   const packageBytes = await read(path.join(modules, name, 'package.json'));
   packages.set('@babylonjs/' + name, JSON.parse(packageBytes).version);
@@ -178,8 +168,8 @@ try {
   };
   const snapshot = path.join(evidence, 'portable');
   await mkdir(snapshot);
-  for (const name of inventory)
-    await writeFile(path.join(snapshot, name), routes.get('/asset/' + name).bytes, {flag: 'wx'});
+  for (const [name, bytes] of artifacts)
+    await writeFile(path.join(snapshot, name), bytes, {flag: 'wx'});
   const receiverSource = path.join(evidence, 'receiver-source');
   await mkdir(receiverSource);
   for (const name of receiverFiles) {

@@ -24,6 +24,12 @@ function readFixturePackage(digest, packageUrl = '/asset/package.json') {
 
 function observeDecodedAudio(context, buffer, start, end) {
   const rate = buffer.sampleRate, sources = [], events = [];
+  function position(source) {
+    const {when, offset} = source.starts[0];
+    const {contextTime} = context.getOutputTimestamp();
+    if (contextTime < when) return null;
+    return Math.min(end - start, Math.round(offset * rate) - start + Math.floor((contextTime - when) * rate));
+  }
   const original = Object.getOwnPropertyDescriptor(context, 'createBufferSource');
   const create = context.createBufferSource.bind(context);
   context.createBufferSource = () => {
@@ -38,10 +44,11 @@ function observeDecodedAudio(context, buffer, start, end) {
       events.push({event: 'start', index, when, offsetSamples: Math.round(offset * rate), durationSamples: Math.round(duration * rate)});
     };
     node.stop = (...args) => {
+      const outputAtStop = position(source);
       nativeStop(...args);
       demand(args.length === 0, 'The old decoded audio source must stop immediately.');
       source.stops++;
-      events.push({event: 'stop', index});
+      events.push({event: 'stop', index, outputAtStop});
     };
     node.disconnect = (...args) => {
       nativeDisconnect(...args);
@@ -71,18 +78,34 @@ function observeDecodedAudio(context, buffer, start, end) {
         source.starts.length === 1 && source.stops === 1 && source.disconnects === 1),
       'Pausing, seeking while paused or interrupting left an unexpected decoded source.');
     },
-    outputTick() {
-      const scheduled = sources.at(-1).starts[0];
-      const {contextTime} = context.getOutputTimestamp();
-      if (contextTime < scheduled.when) return null;
-      return Math.min(end - start, Math.round(scheduled.offset * rate) - start
-        + Math.floor((contextTime - scheduled.when) * rate));
-    },
+    outputTick: () => position(sources.at(-1)),
     restore() {
       if (original) Object.defineProperty(context, 'createBufferSource', original);
       else delete context.createBufferSource;
     }
   };
+}
+
+async function pausePlayback(face, audio, clock, sourceCount, verifyPresentation) {
+  const outputBefore = clock.outputTick();
+  demand(Number.isSafeInteger(outputBefore) && outputBefore > 0,
+    'Pause must start while the decoded source is playing at a nonzero position.');
+  await face.pause();
+  clock.assertStopped(sourceCount);
+  const {outputAtStop} = clock.events.findLast(row => row.event === 'stop' && row.index === sourceCount - 1);
+  face.present();
+  const tick = face.inspect().tick;
+  demand(Number.isSafeInteger(outputAtStop) && outputBefore <= tick && tick <= outputAtStop,
+    'Pause lost the position independently bracketed by the issued decoded audio source.');
+  demand(audio.read().state === 'paused' && audio.read().tick === tick, 'The paused transport lost the retained face position.');
+  const pose = verifyPresentation(tick, outputBefore, outputAtStop);
+  await waitFrame();
+  await waitFrame();
+  face.present();
+  demand(face.inspect().tick === tick && audio.read().state === 'paused' && audio.read().tick === tick,
+    'The paused presentation advanced after retiring the decoded source.');
+  const heldPose = verifyPresentation(tick, outputBefore, outputAtStop);
+  return {tick, outputBefore, outputAtStop, pose, heldPose};
 }
 
 async function playingSamples(face, clock, minimumTick, count, rate, verifyPresentation, render = () => {}) {
@@ -193,14 +216,7 @@ async function verifyBabylonAudio(context, {actor, sealed, bindings, faceGroup, 
     await face.play();
     clock.assertStarted(1, 0);
     const initial = await sample(0, 12);
-    await face.pause();
-    face.present();
-    const pauseTick = face.inspect().tick;
-    clock.assertStopped(1);
-    await waitFrame();
-    face.present();
-    demand(face.inspect().tick === pauseTick && audio.read().tick === pauseTick, 'Babylon actual audio pause advanced.');
-    actorFace.verify(pauseTick);
+    const paused = await pausePlayback(face, audio, clock, 1, actorFace.verify);
     await face.seek('24000');
     face.present();
     const seekTick = face.inspect().tick;
@@ -220,7 +236,7 @@ async function verifyBabylonAudio(context, {actor, sealed, bindings, faceGroup, 
     const samples = [...initial, ...resumed, ...playingSeek];
     return {audioSha256, audioSampleRate: decoded.sampleRate, audioFrames: decoded.length,
       diagnosticPackageSha256: digestFromDriver, maxDriftSamples: Math.max(...samples.map(row => row.driftSamples)),
-      observedFrames: samples.length, pauseTick, seekTick, resumeTick: resumed[0].tick,
+      observedFrames: samples.length, pauseTick: paused.tick, paused, seekTick, resumeTick: resumed[0].tick,
       playingSeekTick: playingSeek[0].tick, sourceEvents: clock.events, samples};
   } finally {
     try { await face.dispose(); }
@@ -428,15 +444,7 @@ async function phaserProof(images, context, sourcePackage) {
     images['phaser-peak.png'] = game.canvas.toDataURL('image/png');
     demand(images['phaser-peak.png'] !== images['phaser-neutral.png'] && other.frame.name === 'rest',
       'Phaser did not draw distinct frames on separate sprites.');
-    await face.pause();
-    face.present();
-    const pauseTick = face.inspect().tick;
-    clock.assertStopped(1);
-    await waitFrame();
-    await waitFrame();
-    face.present();
-    demand(face.inspect().tick === pauseTick && transport.read().tick === pauseTick, 'Paused Web Audio advanced the atlas.');
-    verifyFrame(pauseTick);
+    const paused = await pausePlayback(face, transport, clock, 1, verifyFrame);
     await face.seek('80000');
     face.present();
     demand(face.inspect().tick === 80000, 'The paused seek missed the neutral atlas tick.');
@@ -454,18 +462,24 @@ async function phaserProof(images, context, sourcePackage) {
     await face.seek('76000');
     clock.assertStarted(3, 76000);
     const playingSeek = await sample(76000, 2);
+    await face.seek('40000');
+    clock.assertStarted(4, 40000);
+    const beforeInterrupt = await sample(40000, 2);
+    demand(beforeInterrupt.at(-1).pose === 'wink' && sprite.frame.name === 'wink',
+      'Phaser interruption must start from an actually displayed non-neutral wink.');
     await face.interrupt();
-    clock.assertStopped(3);
+    clock.assertStopped(4);
     demand(sprite.frame.name === 'rest' && other.frame.name === 'rest' && transport.read().tick === 0,
       'Skipped dialogue did not release the face and stop its audio.');
     demand(body.x === 130 && body.y === 140 && body.scene === scene, 'Face playback changed the host body layer.');
     await face.dispose();
     demand(face.inspect().state === 'disposed', 'Phaser face teardown is incomplete.');
-    const samples = [...initial, ...resumed, ...playingSeek];
+    const samples = [...initial, ...resumed, ...playingSeek, ...beforeInterrupt];
     return {engine: Phaser.VERSION, renderer: game.renderer.type === Phaser.CANVAS ? 'Canvas' : 'unexpected',
-      atlas: handoff, atlasTexture: atlas.data, atlasFrames: ['rest', 'wink'], playedTick, pauseTick, resumeTick,
+      atlas: handoff, atlasTexture: atlas.data, atlasFrames: ['rest', 'wink'], playedTick,
+      pauseTick: paused.tick, paused, resumeTick,
       playingSeekTick: playingSeek[0].tick, maxDriftSamples: Math.max(...samples.map(row => row.driftSamples)),
-      sourceEvents: clock.events, samples,
+      interrupted: {before: beforeInterrupt.at(-1), after: sprite.frame.name}, sourceEvents: clock.events, samples,
       audioSha256, audioSampleRate: sound.sampleRate, audioFrames: sound.length, independentSprites: 2, disposed: true};
   } finally {
     try { await face.dispose(); }
