@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Bubo.Performance.Domain;
+using Hephaera.AssetProduction;
 
 namespace Bubo.Performance.Application;
 
@@ -17,6 +18,8 @@ public sealed partial class PerformanceService
     {
         var manifestRef = request.Manifest!;
         var selection = request.ContactTiming!;
+        var store = directoryMover as IPreparedCaptureCompletionStore
+            ?? throw new InvalidOperationException("This platform does not support protected contact timing receipt publication.");
         CheckContactReportPath(manifest, selection.Report);
         var annotations = Registered<ContactTimingAnnotations>(selection.Annotations, "input", 65_536);
         var baked = ReadBakeReceipt(manifest, request.BakeReceipt);
@@ -38,8 +41,11 @@ public sealed partial class PerformanceService
         var metrics = ContactTiming.Score(curves.Clock, annotations.Events, windows, samples);
 
         var directory = manifest.Directory + "/contact-timing/" + Guid.NewGuid().ToString("N");
-        Directory.CreateDirectory(workspace.ResolveWrite(directory));
-        var evidence = PublishReceipt(manifest, directory + "/timing.json", new
+        var privateDirectory = workspace.ResolveWrite(directory);
+        if (OperatingSystem.IsLinux())
+            Directory.CreateDirectory(privateDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        else Directory.CreateDirectory(privateDirectory);
+        var receipt = PerformanceJson.Encode(new
         {
             schemaVersion = ContactTimingSchema, manifest = manifestRef, bakeReceipt = baked.Identity,
             package = baked.Value.Package, glb, clip = Clip, clock = curves.Clock,
@@ -47,12 +53,17 @@ public sealed partial class PerformanceService
             limits = new { ContactTiming.MedianMinimumEvents, ContactTiming.P95MinimumEvents,
                 ContactTiming.MedianLimitMs, ContactTiming.P95LimitMs },
             metrics
-        }, cancellation, () => VerifyBakeEvidence(manifestRef, manifest, inputs, curves,
-            ReadBakeReceipt(manifest, baked.Identity), cancellation));
+        }, indented: false);
+        var evidence = PublishContactTiming(workspace, directory, store, receipt,
+            () => VerifyBakeEvidence(manifestRef, manifest, inputs, curves, ReadBakeReceipt(manifest, baked.Identity), cancellation), cancellation);
         return new { manifest = manifestRef, mode = manifest.Mode, stage = "contact-timing-scored", package = baked.Value.Package,
             bakeReceipt = baked.Identity, glb, contactReport = selection.Report, selection.Probes, selection.Annotations, evidence,
             metrics.Passed, metrics.MatchedEvents, metrics.MissedEvents, metrics.AmbiguousEvents };
     }
+
+    internal static FileIdentity PublishContactTiming(Workspace workspace, string directory, IPreparedCaptureCompletionStore store,
+        byte[] receipt, Action verify, CancellationToken cancellation) =>
+        PreparedCaptureCompletion.Publish(workspace, directory, store, receipt, verify, static () => { }, static () => { }, cancellation);
 
     static void CheckContactReportPath(Manifest manifest, FileIdentity reference)
     {
@@ -79,9 +90,39 @@ public sealed partial class PerformanceService
                 || !windowProbes.Any(item => item?.GetValue<string>() == key.Probe)
                 || probe["maximumGap"] is not JsonValue gap || !gap.TryGetValue<double>(out var maximumGap))
                 throw new InvalidOperationException("A timing event requires an admitted lip-contact probe inside its selected search window.");
-            return new LipContactWindow(key.Window, key.Probe, ContactTick(window, "startTick"), ContactTick(window, "endTick"),
-                ContactTick(window, "stepTicks"), maximumGap);
+            return new LipContactWindow(key.Window, key.Probe, PhysicalContactPair(probe), ContactTick(window, "startTick"),
+                ContactTick(window, "endTick"), ContactTick(window, "stepTicks"), maximumGap);
         }).ToArray();
+    }
+
+    static string PhysicalContactPair(JsonObject probe)
+    {
+        var first = PhysicalContactPoint(probe["first"] as JsonObject);
+        var second = PhysicalContactPoint(probe["second"] as JsonObject);
+        var points = new[] { first, second };
+        Array.Sort(points, StringComparer.Ordinal);
+        return PerformanceJson.Hash(PerformanceJson.Encode(points));
+    }
+
+    static string PhysicalContactPoint(JsonObject? point)
+    {
+        if (point?["mesh"] is not JsonObject mesh || mesh["node"]?.GetValue<int>() is not (>= 0 and < 4096)
+            || point["vertices"] is not JsonArray { Count: 3 } vertices || point["weights"] is not JsonArray { Count: 3 } weights)
+            throw new InvalidOperationException("A measured lip-contact point requires an exact mesh vertex basis.");
+        var terms = new (int Vertex, double Weight)[3];
+        for (var index = 0; index < terms.Length; index++)
+        {
+            if (vertices[index]?.GetValue<int>() is not int vertex || vertex is < 0 or >= 100_000
+                || weights[index]?.GetValue<double>() is not double weight || !double.IsFinite(weight) || weight is < 0 or > 1)
+                throw new InvalidOperationException("A measured lip-contact point has an invalid vertex or barycentric weight.");
+            terms[index] = (vertex, weight);
+        }
+        Array.Sort(terms, (a, b) => a.Vertex.CompareTo(b.Vertex));
+        var sum = terms.Sum(term => term.Weight);
+        if (terms[0].Vertex == terms[1].Vertex || terms[1].Vertex == terms[2].Vertex || Math.Abs(sum - 1) > 1e-8)
+            throw new InvalidOperationException("A measured lip-contact point needs distinct vertices and normalized barycentric weights.");
+        var basis = terms.Where(term => term.Weight > 0).Select(term => new { term.Vertex, Weight = term.Weight / sum }).ToArray();
+        return PerformanceJson.Hash(PerformanceJson.Encode(new { node = mesh["node"]!.GetValue<int>(), basis }));
     }
 
     static LipContactSample[] TimingSamples(JsonArray observations, IReadOnlyList<LipContactWindow> windows, Clock clock, int frames)

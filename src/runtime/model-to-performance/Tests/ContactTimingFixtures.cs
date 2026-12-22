@@ -1,4 +1,8 @@
+using System.Text;
+using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
+using Bubo.Performance.Infrastructure;
+using Hephaera.AssetProduction;
 
 internal static class ContactTimingFixtures
 {
@@ -63,6 +67,12 @@ internal static class ContactTimingFixtures
             [.. trial.Samples[..^1], trial.Samples[^1] with { MaximumGap = .02 }]), "a tampered report cannot replace the original calibrated contact threshold");
         reject(() => ContactTiming.Score(clock, [trial.Event, trial.Event with { Id = "duplicated-transition" }], [trial.Window], trial.Samples),
             "the same physical transition cannot supply two outcomes for percentile coverage");
+        var single = Case(0, 120, 40, 40, 80, "close", [false, false, true, true]);
+        var aliases = Enumerable.Range(0, 20).Select(i => Alias(single, i, single.Window.PhysicalPair)).ToArray();
+        reject(() => Score(aliases), "twenty differently named after-calibration aliases cannot promote one crossing into p95 coverage");
+        check(Score([aliases[0], Alias(single, 1, new string('b', 64))]).MatchedEvents == 2,
+            "different calibrated endpoints remain independently measurable in overlapping windows");
+        if (PerformanceDirectoryMove.NativePlatformSupported) CheckReceiptPublication(check);
 
         ContactTimingReport Score(IEnumerable<TimingCase> data)
         {
@@ -74,14 +84,71 @@ internal static class ContactTimingFixtures
 
     sealed record TimingCase(VisualContactEvent Event, LipContactWindow Window, LipContactSample[] Samples);
 
+    static TimingCase Alias(TimingCase original, int index, string pair)
+    {
+        var probe = "alias-" + index;
+        var maximumGap = original.Window.MaximumGap + index / 100_000.0;
+        var samples = original.Samples.Select(sample => sample with { Probe = probe, MaximumGap = maximumGap }).ToArray();
+        return new(original.Event with { Id = probe, Probe = probe },
+            original.Window with { Probe = probe, PhysicalPair = pair, MaximumGap = maximumGap }, samples);
+    }
+
     static TimingCase Case(int index, long end, long step, long earliest, long latest, string transition, bool[] states)
     {
         var start = index * 1_000;
-        var window = new LipContactWindow($"search-{index}", "seal", new(start), new(start + end), new(step), .01);
+        var window = new LipContactWindow($"search-{index}", "seal", new string('a', 64), new(start), new(start + end), new(step), .01);
         var annotation = new VisualContactEvent($"event-{index}", window.Id, window.Probe, transition,
             new(start + earliest), new(start + latest));
         var samples = states.Select((contact, value) => new LipContactSample(window.Id, window.Probe,
             new(start + Math.Min(end, value * step)), contact ? .01 : .02, window.MaximumGap, contact)).ToArray();
         return new TimingCase(annotation, window, samples);
+    }
+
+    static void CheckReceiptPublication(Action<bool, string> check)
+    {
+        var parent = Path.GetFullPath(".bubo/test-temp");
+        var root = Path.Combine(parent, "contact-timing-ownership-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var workspace = new Workspace(root);
+            IPreparedCaptureCompletionStore store = new NativePerformanceDirectoryMover();
+            var expected = Encoding.UTF8.GetBytes("{\"timing\":\"verified\"}\n");
+            var foreign = Encoding.UTF8.GetBytes("{\"timing\":\"replaced\"}\n");
+            Directory.CreateDirectory(workspace.ResolveWrite("changed"));
+            var calls = 0;
+            string? replacement = null;
+            var rejected = false;
+            try
+            {
+                _ = PerformanceService.PublishContactTiming(workspace, "changed", store, expected, () =>
+                {
+                    if (++calls != 2) return;
+                    // Inject a competing file during the final pre-publication bake verification.
+                    if (OperatingSystem.IsWindows())
+                    {
+                        replacement = Directory.EnumerateFiles(workspace.Resolve("changed"), ".completion-*.pending").Single();
+                        File.Move(replacement, replacement + ".displaced");
+                    }
+                    else replacement = workspace.ResolveWrite("changed/completed.json");
+                    using var file = new FileStream(replacement, FileMode.CreateNew, FileAccess.Write);
+                    file.Write(foreign);
+                }, default);
+            }
+            catch (IOException) { rejected = true; }
+            check(rejected && calls == 2 && replacement is not null && File.ReadAllBytes(replacement).SequenceEqual(foreign)
+                && (!OperatingSystem.IsWindows() || !File.Exists(workspace.Resolve("changed/completed.json"))),
+                "timing publication preserves the foreign competing entry and does not expose an owned success marker");
+
+            Directory.CreateDirectory(workspace.ResolveWrite("verified"));
+            var identity = PerformanceService.PublishContactTiming(workspace, "verified", store, expected, static () => { }, default);
+            check(identity.Path == "verified/completed.json" && identity.Sha256 == PerformanceJson.Hash(expected)
+                && File.ReadAllBytes(workspace.Resolve(identity.Path)).SequenceEqual(expected),
+                "timing publication returns only the exact held and reverified completion bytes");
+        }
+        finally
+        {
+            if (Path.GetDirectoryName(root) == parent) Directory.Delete(root, recursive: true);
+        }
     }
 }

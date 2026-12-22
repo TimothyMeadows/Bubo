@@ -3,7 +3,7 @@ namespace Bubo.Performance.Domain;
 public sealed record VisualContactEvent(string Id, string Window, string Probe, string Transition,
     Tick EarliestTick, Tick LatestTick);
 
-public sealed record LipContactWindow(string Id, string Probe, Tick Start, Tick End, Tick Step, double MaximumGap);
+public sealed record LipContactWindow(string Id, string Probe, string PhysicalPair, Tick Start, Tick End, Tick Step, double MaximumGap);
 
 public sealed record LipContactSample(string Window, string Probe, Tick Tick, double Gap, double MaximumGap, bool Contact);
 
@@ -41,7 +41,7 @@ public static class ContactTiming
         var indexedWindows = new Dictionary<(string Window, string Probe), LipContactWindow>();
         foreach (var window in windows)
         {
-            if (window is null || string.IsNullOrEmpty(window.Id) || string.IsNullOrEmpty(window.Probe)
+            if (window is null || string.IsNullOrEmpty(window.Id) || string.IsNullOrEmpty(window.Probe) || !Mixer.IsDigest(window.PhysicalPair)
                 || window.Start.Value < 0 || window.End.Value <= window.Start.Value || window.End.Value > clock.Length.Value
                 || window.Step.Value < 1 || window.Step.Value > clock.Length.Value
                 || !double.IsFinite(window.MaximumGap) || window.MaximumGap is < 0 or > 10
@@ -67,7 +67,7 @@ public static class ContactTiming
         }
 
         var eventIds = new HashSet<string>(StringComparer.Ordinal);
-        var searches = new Dictionary<(string Probe, string Transition), List<LipContactWindow>>();
+        var searches = new Dictionary<(string PhysicalPair, string Transition), List<LipContactWindow>>();
         var results = new List<ContactEventTiming>(events.Count);
         foreach (var expected in events)
         {
@@ -77,10 +77,10 @@ public static class ContactTiming
                 || expected.EarliestTick.Value < window.Start.Value || expected.LatestTick.Value < expected.EarliestTick.Value
                 || expected.LatestTick.Value > window.End.Value)
                 throw new InvalidOperationException("A contact timing event must use a unique id and exact bounds inside its measured window.");
-            var search = (expected.Probe, expected.Transition);
+            var search = (window.PhysicalPair, expected.Transition);
             if (!searches.TryGetValue(search, out var usedWindows)) searches.Add(search, usedWindows = []);
             if (usedWindows.Any(previous => previous.Start.Value < window.End.Value && window.Start.Value < previous.End.Value))
-                throw new InvalidOperationException("Search windows for the same contact transition and probe must not overlap.");
+                throw new InvalidOperationException("Search windows for the same contact transition and physical probe pair must not overlap.");
             usedWindows.Add(window);
             results.Add(Measure(expected, sampleGroups[(expected.Window, expected.Probe)]));
         }

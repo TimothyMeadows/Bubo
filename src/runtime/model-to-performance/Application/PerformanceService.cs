@@ -86,6 +86,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["cpuComposition"] = true, ["blenderTool"] = "4.5 LTS", ["blenderQualified"] = false,
             ["nativeInferenceQualified"] = false, ["liveQualified"] = false,
+            ["contactTimingPublication"] = PerformanceDirectoryMove.NativePlatformSupported,
             ["blenderMaxDurationSeconds"] = NativeDurationSeconds, ["blenderMaxCurveKeys"] = NativeCurveKeyLimit,
             ["portableMaxBindings"] = PortableBindingLimit
         }

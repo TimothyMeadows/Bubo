@@ -406,13 +406,12 @@ public sealed partial class PerformanceService
         await authoring.Run(executable, path, attempt + "/" + operation + ".log", cancellation);
     }
 
-    FileIdentity PublishReceipt<T>(Manifest manifest, string path, T receipt, CancellationToken cancellation, Action? verify = null)
+    FileIdentity PublishReceipt<T>(Manifest manifest, string path, T receipt, CancellationToken cancellation)
     {
         var pending = manifest.Directory + "/.receipt-" + Guid.NewGuid().ToString("N") + ".json";
         var identity = PerformanceJson.Write(workspace, pending, receipt);
         var pendingPath = workspace.ResolveWrite(pending);
         var finalPath = workspace.ResolveWrite(path);
-        verify?.Invoke();
         cancellation.ThrowIfCancellationRequested();
         File.Move(pendingPath, finalPath);
         return identity with { Path = path };

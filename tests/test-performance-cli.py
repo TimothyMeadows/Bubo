@@ -470,6 +470,7 @@ def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_b
     result = invoke("contact-timing", **args)
     assert result["stage"] == "contact-timing-scored" and result["contactReport"] == report and not result["passed"]
     assert result["matchedEvents"] == 0 and result["missedEvents"] == 1 and result["ambiguousEvents"] == 0, result
+    assert Path(result["evidence"]["path"]).name == "completed.json"
     assert ref(result["evidence"]["path"]) == result["evidence"]
     report_value = json.loads((project / result["evidence"]["path"]).read_bytes())
     assert report_value["schemaVersion"] == "bubo-performance-contact-timing/v1"
@@ -486,6 +487,27 @@ def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_b
     finally:
         source.write_bytes(original_report)
     print("PASS: CPU timing scores the actual retained Blender contact report, reports a missed crossing and refuses changed measurement bytes.")
+
+    other = dict(point, weights=[0, 1, 0])
+    aliases = [f"alias-{i}" for i in range(20)]
+    alias_probes = admit(save(prefix + "/aliased-probes.json", {
+        "schemaVersion": "bubo-performance-contact-probes/v1", "glb": glb_identity,
+        "clip": package["clip"], "clock": package["clock"], "units": "meters",
+        "probes": [{"id": alias, "kind": "lip-contact", "first": point if i % 2 == 0 else other,
+                    "second": other if i % 2 == 0 else point, "maximumGap": .1 + i / 10000} for i, alias in enumerate(aliases)],
+        "windows": [{"id": "search", "startTick": "100", "endTick": "900", "stepTicks": "300", "probes": aliases}],
+    }))
+    alias_report = admit(invoke("contact-qa", **exact_bake, contactProbes=alias_probes)["evidence"])
+    alias_annotations = admit(save(prefix + "/aliased-annotations.json", {
+        "schemaVersion": "bubo-performance-contact-timing-annotations/v1", "package": baked["package"],
+        "probes": alias_probes, "clip": package["clip"], "clock": package["clock"],
+        "events": [{"id": alias, "window": "search", "probe": alias, "transition": "close",
+                    "earliestTick": "420", "latestTick": "540"} for alias in aliases],
+    }))
+    invoke("contact-timing", **exact_bake, contactTiming={"report": alias_report, "probes": alias_probes, "annotations": alias_annotations},
+           expected="same contact transition and physical probe pair")
+    assert sorted(timing_root.iterdir()) == accepted
+    print("PASS: reversed endpoint names and different thresholds cannot count one calibrated lip pair twenty times.")
 
 
 if __name__ == "__main__":
