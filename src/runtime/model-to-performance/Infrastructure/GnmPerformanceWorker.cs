@@ -110,7 +110,8 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
                 || !files.TryAdd(file.Path, file))
                 throw new InvalidOperationException("GNM installation contains a duplicate or out-of-root file.");
         }
-        var dirs = ClosedToolInventory.Verify(workspace, root, install.Files.Select(file => new GpuInputIdentity(file.Path, file.Sha256)).ToArray(), cancellation);
+        var dirs = ClosedToolInventory.Verify(workspace, root, install.Files.Select(file => new GpuInputIdentity(file.Path, file.Sha256)).ToArray(),
+            cancellation).Directories;
         void RequireFile(FileIdentity exact, string suffix)
         {
             if (exact is null || !exact.Path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)

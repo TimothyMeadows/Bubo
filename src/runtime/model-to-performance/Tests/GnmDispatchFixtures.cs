@@ -314,7 +314,7 @@ internal static class GnmDispatchFixtures
             host.TimeoutSeconds, host.MaxLogBytes, host.MaxPrivateBytes,
             Inputs: [.. files.Select(file => new GpuInputIdentity(file.Path, file.Sha256)), new(policy.Path, policy.Sha256)])
         { ClosedToolRoot = toolRoot, AuthorityExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1) };
-        check(GpuGuardian.VerifyClosedToolInputs(host, guardian, default)?.Count == files.Length,
+        check(GpuGuardian.VerifyClosedToolInputs(host, guardian, default)?.Entries.Count == files.Length,
             "The guardian verifies the complete registered tool tree and leaves private project references to their original guard");
         RejectGuardian(guardian with { Executable = Path.Combine(root, policy.Path) }, "declared tool root");
         await RegistrationChecks(root, install, policy, check);
@@ -326,7 +326,7 @@ internal static class GnmDispatchFixtures
         Directory.CreateDirectory(unlisted);
         RejectGuardian(guardian, "unexpected entry");
         Directory.Delete(unlisted);
-        check(GpuGuardian.VerifyClosedToolInputs(host, guardian, default)?.Count == files.Length,
+        check(GpuGuardian.VerifyClosedToolInputs(host, guardian, default)?.Entries.Count == files.Length,
             "Repeated guardian checks admit the unmodified exact tool closure after ordinary cleanup");
         var glr = toolRoot + "/glr";
         var gmr = toolRoot + "/gmr";
@@ -532,7 +532,7 @@ internal static class GnmDispatchFixtures
         {
             if (spec.ClosedToolRoot != toolRoot || spec.AuthorityExpiresAt != expires || beforeStart is null)
                 throw new InvalidOperationException("GNM production did not pass the exact tool tree, authority and callback to the guardian.");
-            _ = GpuGuardian.VerifyClosedToolInputs(host, spec, cancellation);
+            var reserved = GpuGuardian.VerifyClosedToolInputs(host, spec, cancellation)!.Inventory;
             clock.SlowValidation();
             var start = clock.GetUtcNow();
             using var owner = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -544,7 +544,7 @@ internal static class GnmDispatchFixtures
             CallbackDuration = clock.GetUtcNow() - start;
             if (CallbackDuration >= TimeSpan.FromSeconds(30))
                 throw new TimeoutException("GNM exceeded the guardian's 30-second reservation window.");
-            _ = GpuGuardian.VerifyClosedToolInputs(host, spec, cancellation);
+            _ = GpuGuardian.VerifyClosedToolInputs(host, spec, cancellation, reserved);
             clock.SlowValidation();
             foreach (var name in new[] { "worker-track.json", "worker-evidence.json" })
                 File.WriteAllText(Path.Combine(spec.WorkingDirectory, name), "{}");
@@ -606,8 +606,9 @@ internal static class GnmDispatchFixtures
         var inventory = Directory.EnumerateFiles(toolDirectory).Select(file => new GpuInputIdentity(
             Path.GetRelativePath(root, file).Replace('\\', '/'), Workspace.Hash(file))).ToArray();
         var installedSha = Workspace.Hash(installed);
+        var noticeSha = Workspace.Hash(notice);
         var policy = Write(root, ClosurePolicy, new { fixture = true });
-        foreach (var scenario in new[] { "exact", "extra-after-reservation", "changed-after-reservation",
+        foreach (var scenario in new[] { "exact", "extra-after-reservation", "changed-after-reservation", "replaced-after-reservation",
             "cancel-before-reservation", "expire-before-reservation", "cancel-in-final-validation", "expire-in-final-validation" })
         {
             var state = "guardian-closure/" + scenario;
@@ -624,6 +625,7 @@ internal static class GnmDispatchFixtures
             });
             var host = HostExecutionContext.Load(root, context.Path);
             var marker = Path.Combine(root, state, "launched.txt");
+            var displaced = Path.Combine(root, state, "fixture-notice-original.txt");
             var extra = Path.Combine(toolDirectory, "new-cache.py");
             var beforeReservation = scenario.EndsWith("-before-reservation", StringComparison.Ordinal);
             var finalValidation = scenario.EndsWith("-in-final-validation", StringComparison.Ordinal);
@@ -644,6 +646,15 @@ internal static class GnmDispatchFixtures
                 if (finalValidation) File.WriteAllText(Path.Combine(root, state, ClosureReservation), "reserved");
                 if (scenario == "extra-after-reservation") File.WriteAllText(extra, "unlisted fixture cache");
                 if (scenario == "changed-after-reservation") File.AppendAllText(notice, " changed");
+                if (scenario == "replaced-after-reservation")
+                {
+                    var original = NativeFileCustody.ReadFileStamp(notice);
+                    File.Move(notice, displaced);
+                    File.Copy(displaced, notice);
+                    var replacement = NativeFileCustody.ReadFileStamp(notice);
+                    check(Workspace.Hash(notice) == noticeSha && (replacement.Device, replacement.Index) != (original.Device, original.Index),
+                        "The actual reservation replaces an ordinary closed member with exact bytes and a distinct file identity");
+                }
                 return Task.CompletedTask;
             });
             var guardianRoot = Path.Combine(root, state, "gpu-guardian");
@@ -682,7 +693,12 @@ internal static class GnmDispatchFixtures
             }
             else
             {
-                var expected = scenario == "extra-after-reservation" ? "unexpected entry" : "exact inventory";
+                var expected = scenario switch
+                {
+                    "extra-after-reservation" => "unexpected entry",
+                    "replaced-after-reservation" => "verified physical identity changed across reservation",
+                    _ => "exact inventory"
+                };
                 InvalidOperationException? failure = null;
                 try { await Run(); }
                 catch (InvalidOperationException error) { failure = error; }
@@ -694,6 +710,15 @@ internal static class GnmDispatchFixtures
             var outcome = JsonSerializer.Deserialize<GpuGuardianOutcome>(File.ReadAllBytes(result), Workspace.Json)!;
             check(outcome.NativeRetired && outcome.Status == (scenario == "exact" ? "succeeded" : "failed"),
                 "The real guardian retains a retired, measured closure outcome: " + scenario);
+            if (scenario == "replaced-after-reservation")
+            {
+                check(reservations == 1 && !File.Exists(marker)
+                    && outcome.Error == "The installed tool member's verified physical identity changed across reservation."
+                    && Workspace.Hash(notice) == noticeSha && Workspace.Hash(displaced) == noticeSha,
+                    "The physical substitution is the durable refusal reason after one reservation and zero child launches");
+                File.Delete(notice);
+                File.Move(displaced, notice);
+            }
             if (beforeReservation || finalValidation)
             {
                 check(IsAuthorityInterruption(outcome.Error, expire) && !safety.IsCancellationRequested

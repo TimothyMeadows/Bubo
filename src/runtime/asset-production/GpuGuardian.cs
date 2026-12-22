@@ -204,12 +204,12 @@ public static class GpuGuardian
             var start=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var control=Control(job,start,cancel.Token,()=>Stop(StopReason.Interrupted));
             lease=await GpuLease.Acquire(job.Process.MaximumWaitSeconds,cancel.Token);
-            Parent(job);Validate(context,job,cancellation:cancel.Token);
+            Parent(job);var reservedTool=Validate(context,job,cancellation:cancel.Token);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Queued guardian job changed");
             compatibility=job.Process.CompatibilityLock is { } legacy?workspace.Lock(legacy):null;
             await Emit(new(Protocol,job.Id,"leased",true,null));
             await start.Task.WaitAsync(TimeSpan.FromSeconds(Math.Min(30,context.TimeoutSeconds)),cancel.Token);
-            Parent(job);Validate(context,job,cancellation:cancel.Token);
+            Parent(job);Validate(context,job,cancellation:cancel.Token,reservedTool:reservedTool);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Guardian job changed before launch");
             var runner=new NativeProcess();
             var native=new HostNativeProcess(context,runner)
@@ -359,7 +359,8 @@ public static class GpuGuardian
         context.RequireDeferredReference(wave.Path,"input",wave.Sha256);
     }
 
-    static void Validate(HostExecutionContext context,GpuGuardianJob job,bool validateInputs=true,CancellationToken cancellation=default)
+    static ClosedToolInventory.Observation? Validate(HostExecutionContext context,GpuGuardianJob job,bool validateInputs=true,
+        CancellationToken cancellation=default,ClosedToolInventory.Observation? reservedTool=null)
     {
         cancellation.ThrowIfCancellationRequested();
         ValidateWaveIdentity(context,job.Process);
@@ -376,16 +377,16 @@ public static class GpuGuardian
         if(spec.Arguments is null || spec.Arguments.Length>4096 || spec.Arguments.Any(x=>x is null || x.Length>32768 || x.Contains('\0')))throw new InvalidOperationException("Unbounded GPU arguments");
         if(spec.CompatibilityLock is { } legacy)context.EnsureWriteAllowed(legacy);
         if(spec.Inputs is {Count:>65536})throw new InvalidOperationException("GPU input identity set exceeds its bound");
-        if(!validateInputs)return;
+        if(!validateInputs)return null;
         var comparison=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
-        var closed=VerifyClosedToolInputs(context,spec,cancellation);
+        var closed=VerifyClosedToolInputs(context,spec,cancellation,reservedTool);
         var bounded=(spec.ReferenceLimits??[]).ToDictionary(item=>Path.GetFullPath(item.Path,context.Root),comparison);
         var privateWaves=spec.ParentVerifiedWave is null?[]:NativeFileCustody.RegisteredPrivateWaves(context);
         var custody=new NativeFileCustody.WaveReferenceGuard { PrivateWaves=privateWaves };
         foreach(var file in spec.Inputs??[])
         {
             cancellation.ThrowIfCancellationRequested();
-            if(closed?.Contains(file)==true)continue;
+            if(closed?.Entries.Contains(file)==true)continue;
             if(bounded.TryGetValue(Path.GetFullPath(file.Path,context.Root),out var limit))
             {
                 context.VerifyBoundedReference(limit.Path,limit.Kind,file.Sha256,limit.MaximumBytes,cancellation);
@@ -396,10 +397,13 @@ public static class GpuGuardian
         }
         cancellation.ThrowIfCancellationRequested();
         RequireCurrentAuthority(spec);
+        return closed?.Inventory;
     }
 
-    internal static HashSet<GpuInputIdentity>? VerifyClosedToolInputs(HostExecutionContext context,GpuProcessSpec spec,
-        CancellationToken cancellation)
+    internal sealed record ClosedToolInputs(HashSet<GpuInputIdentity> Entries, ClosedToolInventory.Observation Inventory);
+
+    internal static ClosedToolInputs? VerifyClosedToolInputs(HostExecutionContext context,GpuProcessSpec spec,
+        CancellationToken cancellation,ClosedToolInventory.Observation? reservedTool=null)
     {
         if(spec.ClosedToolRoot is not { } root)return null;
         var workspace=new Workspace(context.Root,context);
@@ -413,8 +417,8 @@ public static class GpuGuardian
         }) || !Inside(Path.GetFullPath(spec.Executable),fullRoot))
             throw new InvalidOperationException("A closed GPU tool inventory must bind its registered executable and declared tool root");
         var entries=(spec.Inputs??[]).Where(file=>Inside(Path.GetFullPath(file.Path,context.Root),fullRoot)).ToArray();
-        _=ClosedToolInventory.Verify(workspace,root,entries,cancellation);
-        return entries.ToHashSet();
+        var inventory=ClosedToolInventory.Verify(workspace,root,entries,cancellation,reservedTool);
+        return new(entries.ToHashSet(),inventory);
     }
 
     static string InputHash(HostExecutionContext context,string path,NativeFileCustody.WaveReferenceGuard custody)

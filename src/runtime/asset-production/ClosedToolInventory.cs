@@ -6,11 +6,15 @@ internal static class ClosedToolInventory
     const long Gib = 1024L * 1024 * 1024;
     static StringComparer Paths => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    internal static HashSet<string> Verify(Workspace workspace, string root, IReadOnlyList<GpuInputIdentity> inventory,
-        CancellationToken cancellation)
+    internal sealed record Observation(IReadOnlySet<string> Directories, IReadOnlyDictionary<string, NativeFileCustody.FileStamp> Members);
+
+    internal static Observation Verify(Workspace workspace, string root, IReadOnlyList<GpuInputIdentity> inventory,
+        CancellationToken cancellation, Observation? reserved = null)
     {
         if (inventory.Count is < 1 or > MaximumFiles)
             throw new InvalidOperationException("Closed tool inventory exceeds its file count bound.");
+        if (reserved is not null && reserved.Members.Count != inventory.Count)
+            throw new InvalidOperationException("The installed tool inventory count changed across reservation.");
         var paths = Paths;
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (workspace.Relative(root) != root)
@@ -31,9 +35,12 @@ internal static class ClosedToolInventory
             var (digest, stamp) = workspace.HashClosedToolFile(file.Path, Math.Min(8 * Gib, 32 * Gib - bytes), cancellation);
             if (digest != file.Sha256)
                 throw new InvalidOperationException("The installed tool closure differs from its exact inventory or size bound.");
+            if (reserved is not null && (!reserved.Members.TryGetValue(file.Path, out var selected) || stamp != selected))
+                throw new InvalidOperationException("The installed tool member's verified physical identity changed across reservation.");
             files.Add(file.Path, stamp);
             bytes += stamp.Size;
         }
+        var remainingFiles = new HashSet<string>(files.Keys, paths);
         var remainingDirectories = new HashSet<string>(directories, paths);
         remainingDirectories.Remove(root);
         foreach (var folder in directories)
@@ -53,18 +60,18 @@ internal static class ClosedToolInventory
                 {
                     if (remainingDirectories.Remove(path)) continue;
                 }
-                else if (files.Remove(path, out var expected))
+                else if (remainingFiles.Remove(path))
                 {
-                    if (NativeFileCustody.ReadFileStamp(item) != expected)
+                    if (NativeFileCustody.ReadFileStamp(item) != files[path])
                         throw new InvalidOperationException("The installed tool member's verified physical identity or change time differs.");
                     continue;
                 }
                 throw new InvalidOperationException("The installed tool closure contains an unexpected entry or entry kind.");
             }
         }
-        if (files.Count != 0 || remainingDirectories.Count != 0)
+        if (remainingFiles.Count != 0 || remainingDirectories.Count != 0)
             throw new InvalidOperationException("The installed tool closure is missing an expected entry.");
-        return directories;
+        return new(directories, files);
     }
 
     static string Parent(string path) => path[..path.LastIndexOf('/')];
