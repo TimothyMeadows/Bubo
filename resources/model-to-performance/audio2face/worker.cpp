@@ -297,7 +297,8 @@ int main(int argc, char** argv) {
             reinterpret_cast<std::uintptr_t>(&EVP_DigestFinal_ex),
         });
 #endif
-        const auto expected = hasDigest ? std::optional<std::string_view>(argv[required + 1]) : std::nullopt;
+        const auto explicitDigest = hasDigest ? std::optional<std::string_view>(argv[required + 1]) : std::nullopt;
+        const auto expected = streaming ? explicitDigest : offline_pcm_digest(explicitDigest);
         const auto execute = streaming ? run_stream : run_offline;
         execute(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected);
         return 0;

@@ -22,9 +22,31 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var prepared = Prepare(input, keepPlayableAudio: false, cancellation);
         var resultPath = input.Attempt + "/result.bin";
         await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation);
-        using var stream = File.OpenRead(workspace.Resolve(resultPath));
-        return Audio2FaceTrack.Decode(stream, input.Clock, input.Installation.SamplingRate,
+        using var stream = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(resultPath), requireSingleLink: true);
+        return DecodeOwnedCallbacks(stream, resultPath, input.Clock, input.Installation.SamplingRate,
             prepared.ProviderSampleCount, input.Mapping, cancellation);
+    }
+
+    internal static Audio2FaceProjection DecodeOwnedCallbacks(Stream stream, string path, Clock clock, int rate,
+        int sampleCount, Audio2FaceMap map, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!stream.CanSeek || stream.Position != 0)
+            throw new InvalidOperationException("Audio2Face callback output is missing, truncated or exceeds its byte ceiling.");
+        var length = stream.Length;
+        if (length is < 32 or > Audio2FaceTrack.MaximumOutputBytes)
+            throw new InvalidOperationException("Audio2Face callback output is missing, truncated or exceeds its byte ceiling.");
+        var bytes = new byte[(int)length];
+        try
+        {
+            if (!ReadExactSnapshot(stream, bytes, cancellation))
+                throw new InvalidOperationException("Audio2Face callback output length changed while reading its snapshot.");
+            using var snapshot = new MemoryStream(bytes, writable: false);
+            var projection = Audio2FaceTrack.Decode(snapshot, clock, rate, sampleCount, map, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            return projection with { Callbacks = new FileIdentity(path, Convert.ToHexStringLower(SHA256.HashData(bytes))) };
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
     public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
@@ -112,14 +134,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var bytes = new byte[(int)length];
         try
         {
-            for (var offset = 0; offset < bytes.Length;)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                var count = Math.Min(65_536, bytes.Length - offset);
-                wave.ReadExactly(bytes.AsSpan(offset, count));
-                offset += count;
-            }
-            if (wave.ReadByte() != -1 || Convert.ToHexStringLower(SHA256.HashData(bytes)) != sha256)
+            if (!ReadExactSnapshot(wave, bytes, cancellation) || Convert.ToHexStringLower(SHA256.HashData(bytes)) != sha256)
                 throw new InvalidOperationException("The exact WAV bytes differ from the authorized identity.");
             cancellation.ThrowIfCancellationRequested();
             revalidate?.Invoke();
@@ -127,6 +142,18 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             return PcmWave.Decode(snapshot, start, end, cancellation);
         }
         finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    static bool ReadExactSnapshot(Stream input, byte[] bytes, CancellationToken cancellation)
+    {
+        for (var offset = 0; offset < bytes.Length;)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var count = Math.Min(65_536, bytes.Length - offset);
+            input.ReadExactly(bytes.AsSpan(offset, count));
+            offset += count;
+        }
+        return input.ReadByte() == -1;
     }
 
     internal static void CreateAttemptDirectory(string directory) => PrivateAttemptDirectory.Create(directory);
@@ -163,6 +190,9 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             ["LD_PRELOAD"] = "", ["LD_AUDIT"] = "",
             ["TEMP"] = prepared.Directory, ["TMP"] = prepared.Directory, ["TMPDIR"] = prepared.Directory
         };
+        // Preserve the three-argument offline ABI. Earlier workers ignore this
+        // binding and rebuilt workers verify it against the owned PCM bytes.
+        if (!incremental) environment["BUBO_AUDIO2FACE_PCM_SHA256"] = prepared.Pcm.Sha256;
         var model = workspace.Resolve(install.Model.Path);
         var pcm = workspace.Resolve(prepared.Pcm.Path);
         var result = workspace.ResolveWrite(resultPath);

@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <istream>
 #include <limits>
@@ -31,6 +32,14 @@ struct PcmAudio {
     std::uint32_t rate;
     std::vector<float> samples;
 };
+
+inline std::optional<std::string_view> offline_pcm_digest(std::optional<std::string_view> explicitDigest) {
+    const auto* admitted = std::getenv("BUBO_AUDIO2FACE_PCM_SHA256");
+    if (!admitted) return explicitDigest;
+    const std::string_view digest(admitted);
+    require(!explicitDigest || *explicitDigest == digest, "Explicit PCM digest differs from the admitted packet digest");
+    return digest;
+}
 
 inline std::array<unsigned char, 32> pcm_sha256(std::span<const std::byte> header, std::span<const std::byte> samples) {
     std::array<unsigned char, 32> digest{};

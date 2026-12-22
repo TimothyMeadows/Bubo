@@ -26,7 +26,7 @@ Under a full-art LOCAL host selection with an explicit hash-bound media policy a
 
 Use a `speech` request with `wav`, `authorization`, `installation`, `terms` and `map` file identities, a final decoded `clock`, and the decimal-string `playableStart` and `playableEnd` in the original WAV. The result returns a private canonical speech track and run evidence. Before composition, bind the resulting track to a scoped `speech-animation` grant. The associated approved audio remains a separate game asset.
 
-The worker supports the buffered local regression profile and host-solver callbacks. The production buffered invocation remains `bubo-audio2face MODEL_JSON PCM_PACKET RESULT_PACKET`. Device-solver callbacks, diffusion and Audio2Emotion remain outside this worker profile. The GPU worker has no native run evidence in the current ARM64 fixture environment. Execute the exact worker on a compatible x64 host with a permitted WAV and inventoried SDK/model installation, then measure marked visible contacts and every required runtime preview before accepting a performance.
+The worker supports the buffered local regression profile and host-solver callbacks. The production buffered invocation remains `bubo-audio2face MODEL_JSON PCM_PACKET RESULT_PACKET`. Bubo supplies the exact prepared PCM digest in the owned worker environment. Rebuilt workers verify it before inference and historical workers still accept the same positional arguments. The direct optional `--pcm-sha256` flag must agree with the environment when both are supplied. Device-solver callbacks, diffusion and Audio2Emotion remain outside this worker profile. The GPU worker has no native run evidence in the current ARM64 fixture environment. Execute the exact worker on a compatible x64 host with a permitted WAV and inventoried SDK/model installation, then measure marked visible contacts and every required runtime preview before accepting a performance.
 
 The 60 Hz regression profile preserves signed preroll up to 30 seconds. Admission reserves enough of the canonical track's key budget for the retained preroll, any partial playable frame, and a terminal key before claiming an inference attempt.
 
@@ -61,6 +61,7 @@ Run the standalone PCM custody test with an installed OpenSSL 3 development pack
 ```bash
 c++ -std=c++20 tests/test-audio2face-pcm.cpp -lcrypto -o .bubo/audio2face-pcm-test
 .bubo/audio2face-pcm-test
+python3 tests/test-audio2face-pcm-custody.py .bubo/audio2face-pcm-test
 ```
 
 On Linux, run `bash tests/test-audio2face-linux-crypto-loader.sh` with a C++20 compiler and Python 3 to check actual loader fallback using a harmless fixture library. The test requires neither OpenSSL nor the NVIDIA SDK.

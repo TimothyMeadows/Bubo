@@ -1,5 +1,6 @@
 #include "../resources/model-to-performance/audio2face/pcm_packet.h"
 
+#include <fstream>
 #include <iostream>
 #include <sstream>
 
@@ -52,8 +53,18 @@ void test_pcm() {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc > 1) {
+            const std::string_view mode = argv[1];
+            require((mode == "--offline-fixture" && (argc == 3 || argc == 4))
+                || (mode == "--legacy-fixture" && argc == 3), "Invalid buffered PCM fixture invocation");
+            const auto explicitDigest = argc == 4 ? std::optional<std::string_view>(argv[3]) : std::nullopt;
+            const auto expected = mode == "--legacy-fixture" ? std::nullopt : offline_pcm_digest(explicitDigest);
+            std::ifstream input(argv[2], std::ios::binary);
+            read_pcm(input, expected);
+            return 0;
+        }
         test_pcm();
         std::cout << "Audio2Face PCM custody tests passed without an SDK or models.\n";
         return 0;

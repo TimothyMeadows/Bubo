@@ -187,6 +187,7 @@ var projected = Audio2FaceTrack.Decode(callbackBytes, new Clock(24_000, At(2400)
 Check(projected.Track.Kind == "speech" && projected.FirstCallback == -267 && projected.FinalCallbackEnd == 1600
     && projected.Track.Channels[0].Keys[0].Tick == At(-401) && projected.Track.Channels[0].Keys[3].Tick == At(800),
     "named provider frames retain signed pre-roll and absolute master time");
+Audio2FacePacketCaptureFixtures.VerifyOwnedCallbacks(callbackBytes.ToArray(), speechMap, Check);
 Check(Math.Abs(projected.Track.Channels[0].Keys[3].Value!.Value - .375) < 1e-6
     && Math.Abs(projected.Track.Channels[1].Keys[3].Value!.Value - .1875) < 1e-6,
     "skin and tongue maps resolve actual names across a different provider array order");

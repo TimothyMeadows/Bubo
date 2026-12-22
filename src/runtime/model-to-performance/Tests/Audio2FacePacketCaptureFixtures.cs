@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Buffers.Binary;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Bubo.Performance.Infrastructure;
@@ -77,6 +78,44 @@ static class Audio2FacePacketCaptureFixtures
             await Reject(() => attempt.VerifyClosed(2, default), "retained physical Audio2Face packet directory", check);
         }
         finally { root.Delete(recursive: true); }
+    }
+
+    internal static void VerifyOwnedCallbacks(byte[] packet, Audio2FaceMap map, Action<bool, string> check)
+    {
+        var substituted = packet.ToArray();
+        BinaryPrimitives.WriteSingleLittleEndian(substituted.AsSpan(substituted.Length - sizeof(float)), .125f);
+        using var source = new ReplacedAtSnapshotEnd(packet, substituted);
+        var clock = new Clock(24_000, new Tick(2400));
+        const string path = "attempt/result.bin";
+        var projection = Audio2FaceSpeech.DecodeOwnedCallbacks(source, path, clock, 16_000, 1600, map, default);
+        check(source.ToArray().AsSpan().SequenceEqual(substituted)
+            && projection.Callbacks == new FileIdentity(path, Convert.ToHexStringLower(SHA256.HashData(packet)))
+            && projection.Track.Channels.Single(channel => channel.Id == "jaw").Keys[^1].Value == .75,
+            "Audio2Face binds the exact callback bytes used by decoding after the original stream changes");
+
+        using var oversized = new MemoryStream();
+        oversized.SetLength(Audio2FaceTrack.MaximumOutputBytes + 1);
+        try
+        {
+            _ = Audio2FaceSpeech.DecodeOwnedCallbacks(oversized, path, clock, 16_000, 1600, map, default);
+            throw new Exception("Expected Audio2Face callback snapshot byte ceiling.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("byte ceiling", StringComparison.Ordinal))
+        { check(oversized.Position == 0, "Audio2Face rejects oversized callback snapshots before any body read"); }
+    }
+
+    sealed class ReplacedAtSnapshotEnd(byte[] original, byte[] substituted) : MemoryStream(original.ToArray())
+    {
+        public override int ReadByte()
+        {
+            var result = base.ReadByte();
+            if (result == -1)
+            {
+                Position = 0;
+                Write(substituted);
+            }
+            return result;
+        }
     }
 
     static void VerifyOwnedWave(string root, Action<bool, string> check)
