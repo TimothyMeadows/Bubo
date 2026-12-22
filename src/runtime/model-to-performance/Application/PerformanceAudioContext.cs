@@ -23,6 +23,10 @@ public static class PerformanceAudioContext
             file => IsWavePath(file) ? openWave(file) : openMetadata(file), IsPrivateWave);
         return HostExecutionContext.Load(root, path, audio, cancellation, context =>
         {
+            if (context.InspectionOnly)
+                throw new InvalidOperationException("Inspection-only context cannot execute an asset workflow");
+            if (context.MediaOnly)
+                throw new InvalidOperationException("Local-media context cannot execute an asset workflow or inspection");
             var workspace = new Workspace(context.Root, context);
             var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             var registry = context.References.ToDictionary(reference => reference.Path, comparer);
@@ -43,6 +47,8 @@ public static class PerformanceAudioContext
             var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestRef, MetadataMaximum,
                 PerformanceRequests.ValidateShape, cancellation).Value;
             PerformanceRequests.Validate(request, operation);
+            if (request.Speech is not null || request.Stream?.Profile == PerformanceService.Audio2FaceRegressionBackend)
+                RequireLocalSpeechContext(context);
             void BoundSpeech(SpeechRequest speech)
             {
                 PerformanceJson.ValidateIdentity(speech.Wav);
@@ -76,6 +82,12 @@ public static class PerformanceAudioContext
             }
             return audio with { MaximumVerifiedBytes = reference => bounds.TryGetValue(reference, out var limit) ? limit : null };
         });
+    }
+
+    internal static void RequireLocalSpeechContext(HostExecutionContext context)
+    {
+        if (context.Pipeline != "LOCAL" || !context.HasExplicitMediaStateRoot)
+            throw new InvalidOperationException("Audio2Face speech requires an explicit full-art LOCAL media policy and shared media state.");
     }
 
     public static HostExecutionContext.ReferenceVerification WaveVerification(Func<string, Stream> openWave) =>

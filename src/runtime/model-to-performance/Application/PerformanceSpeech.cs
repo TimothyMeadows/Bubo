@@ -33,8 +33,7 @@ public sealed partial class PerformanceService
     AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation,
         Action<CancellationToken>? verifyAdditionalAuthority = null, FileIdentity? liveAdmission = null)
     {
-        if (context.Pipeline != "LOCAL" || !context.HasExplicitMediaStateRoot)
-            throw new InvalidOperationException("Audio2Face speech requires an explicit full-art LOCAL media policy and shared media state.");
+        PerformanceAudioContext.RequireLocalSpeechContext(context);
         Timeline.ValidateClock(selection.Clock);
         if (selection.PlayableStart.Value < 0 || selection.PlayableEnd.Value <= selection.PlayableStart.Value
             || selection.PlayableEnd.Value - selection.PlayableStart.Value != selection.Clock.Length.Value)

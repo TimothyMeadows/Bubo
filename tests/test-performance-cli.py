@@ -131,6 +131,8 @@ def main():
         no_local = {"wav": track, "authorization": track, "installation": track, "terms": track,
                     "map": track, "clock": clock, "playableStart": "0", "playableEnd": "24000"}
         invoke("speech", speech=no_local, expected="explicit full-art LOCAL media policy")
+        invoke("stream", stream={"optIn": True, "profile": "audio2face-3d-regression", "open": track,
+                                 "endpoint": "bubo-performance-policy-first"}, expected="explicit full-art LOCAL media policy")
         invoke("setup", speech=no_local, expected="operation-inapplicable fields")
         gnm = {"backend": "gnm-head", "source": track, "installation": track, "authorization": track, "terms": track}
         invoke("poses", gnm=gnm, expected="full-art LOCAL media policy")
