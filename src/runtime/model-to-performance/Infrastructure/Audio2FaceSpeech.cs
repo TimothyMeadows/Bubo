@@ -13,7 +13,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 {
     static readonly StringComparer Comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     static readonly StringComparison Comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-    sealed record PreparedSpeech(HostNativeProcess Runner, FileIdentity[] Closure, string Directory,
+    internal sealed record PreparedSpeech(HostNativeProcess Runner, FileIdentity[] Closure, string Directory,
         FileIdentity Pcm, int ProviderSampleCount, DecodedWave? PlayableAudio);
 
     public async Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
@@ -152,6 +152,19 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     async Task RunOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
         Func<CancellationToken, Task> reserve, CancellationToken cancellation)
     {
+        await LaunchOwned(input, prepared, resultPath, incremental, token =>
+        {
+            // The guardian has already rehashed the declared files under the lease.
+            // Check the complete directory inventory again so new dependencies cannot join the launch.
+            _ = AdmitInstallation(input.Installation, token, verifyBytes: false);
+            return reserve(token);
+        }, cancellation);
+        _ = AdmitInstallation(input.Installation, cancellation);
+    }
+
+    internal Task LaunchOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+    {
         var install = input.Installation;
         var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Wav, input.Authorization, input.Map,
             prepared.Pcm })
@@ -178,14 +191,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var spec = new GpuProcessSpec(worker, arguments, prepared.Directory,
             workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
             host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));
-        await prepared.Runner.RunGpu(spec, cancellation, token =>
-        {
-            // The guardian has already rehashed the declared files under the lease.
-            // Check the complete directory inventory again so new dependencies cannot join the launch.
-            _ = AdmitInstallation(install, token, verifyBytes: false);
-            return reserve(token);
-        });
-        _ = AdmitInstallation(install, cancellation);
+        return prepared.Runner.RunGpu(spec, cancellation, reserve);
     }
 
     public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>

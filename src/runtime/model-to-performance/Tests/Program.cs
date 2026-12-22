@@ -4,6 +4,8 @@ using Hephaera.AssetProduction;
 
 if (args is ["gpu-guardian", "run", ..])
     return await GpuGuardian.Serve(args[2..]);
+if (Audio2FaceOfflineGuardianFixture.IsWorker)
+    return Audio2FaceOfflineGuardianFixture.Worker(args);
 if (args is ["--gnm-process-fixture", var processMarker])
     return await GnmOwnedProcessFixture.Worker(processMarker);
 if (args is ["--capture-process-fixture", var captureScenario])
@@ -209,6 +211,7 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400
 
 Audio2FaceStreamTests.Run(Check, Reject);
 await Audio2FacePacketCaptureFixtures.Run(Check);
+await Audio2FaceOfflineGuardianFixture.Run(Check);
 Audio2FaceElfDependencyTests.Run(Check);
 PerformanceLiveTests.Run(Check, Reject);
 await DirectoryMoveTests.Run(Check);
