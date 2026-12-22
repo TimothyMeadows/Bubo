@@ -5,7 +5,10 @@ namespace Bubo.Performance.Domain;
 public sealed record Audio2FaceBinding(string Group, string Name, string Channel, double Neutral, double Gain = 1);
 public sealed record Audio2FaceMap(string SchemaVersion, Audio2FaceBinding[] Bindings);
 public sealed record Audio2FaceProjection(Track Track, int FrameCount, FrameRate FrameRate, int ProviderRate,
-    long FirstCallback, long FinalCallbackEnd, string[] UnmappedNames);
+    long FirstCallback, long FinalCallbackEnd, string[] UnmappedNames)
+{
+    public FileIdentity? Callbacks { get; init; }
+}
 
 public static class Audio2FaceTrack
 {

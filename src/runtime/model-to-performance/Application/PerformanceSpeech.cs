@@ -21,7 +21,7 @@ public sealed partial class PerformanceService
             schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
             model = input.Installation.Model, sdkRevision = input.Installation.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
             authorization = selection.Authorization, terms = selection.Terms,
-            selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.ProviderRate,
+            selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.Callbacks, projection.ProviderRate,
             projection.FrameCount, projection.FrameRate, firstCallback = new Tick(projection.FirstCallback),
             finalCallbackEnd = new Tick(projection.FinalCallbackEnd), projection.UnmappedNames, resampler = "centered-hann-sinc-v1",
             filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
