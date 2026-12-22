@@ -56,13 +56,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var runner = new HostNativeProcess(host, new NativeProcess());
         if (host.MaxPrivateBytes is not null && !runner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("Selected Audio2Face memory ceiling cannot be enforced on this host.");
-        var closure = AdmitInstallation(install, cancellation);
-        if (keepPlayableAudio && OperatingSystem.IsLinux())
-        {
-            var crypto = Path.GetDirectoryName(install.Worker.Path) + "/libcrypto.so.3";
-            if (!closure.Any(file => file.Path == crypto))
-                throw new InvalidOperationException("The OpenSSL 3 runtime library must be inventoried next to the live Audio2Face worker.");
-        }
+        var closure = AdmitInstallation(install, cancellation, incremental: keepPlayableAudio);
         if (Overlap(input.Attempt, install.ToolRoot))
             throw new InvalidOperationException("The private Audio2Face attempt overlaps the selected installation.");
         if (Overlap(input.Wav.Path, install.ToolRoot) || Overlap(input.Wav.Path, input.Attempt))
@@ -75,16 +69,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         using (var wave = keepPlayableAudio
             ? NativePerformanceDirectoryMover.OpenPhysicalReadFile(wavePath, requireSingleLink: true)
             : new FileStream(wavePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            if (wave.Length > PcmWave.MaximumBytes || Convert.ToHexStringLower(SHA256.HashData(wave)) != input.Wav.Sha256)
-                throw new InvalidOperationException("The exact WAV identity or size changed.");
-            revalidate?.Invoke();
-            wave.Position = 0;
-            decoded = PcmWave.Decode(wave, input.PlayableStart.Value, input.PlayableEnd.Value, cancellation);
-            wave.Position = 0;
-            if (Convert.ToHexStringLower(SHA256.HashData(wave)) != input.Wav.Sha256)
-                throw new InvalidOperationException("The WAV input changed while decoding.");
-        }
+            decoded = DecodeOwnedWave(wave, input.Wav.Sha256, input.PlayableStart.Value, input.PlayableEnd.Value,
+                host.MaxPrivateBytes, cancellation, revalidate);
         try
         {
             if (decoded.Rate != input.Clock.Rate || decoded.Samples.LongLength != input.Clock.Length.Value
@@ -108,6 +94,39 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             Array.Clear(decoded.Samples);
             throw;
         }
+    }
+
+    internal static DecodedWave DecodeOwnedWave(Stream wave, string sha256, long start, long end, long? memoryBudget,
+        CancellationToken cancellation, Action? revalidate = null)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!wave.CanSeek || wave.Position != 0)
+            throw new InvalidOperationException("The exact WAV snapshot needs a seekable source at its beginning.");
+        var length = wave.Length;
+        if (length is < 44 or > PcmWave.MaximumBytes
+            || start < 0 || end <= start || end - start > 96_000L * PcmWave.MaximumSeconds)
+            throw new InvalidOperationException("The exact WAV size or playable interval is outside its bounds.");
+        if (memoryBudget is long budget && length + sizeof(float) * (end - start) > budget)
+            throw new InvalidOperationException("The bounded WAV snapshot and decoded samples exceed the declared memory budget.");
+
+        var bytes = new byte[(int)length];
+        try
+        {
+            for (var offset = 0; offset < bytes.Length;)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var count = Math.Min(65_536, bytes.Length - offset);
+                wave.ReadExactly(bytes.AsSpan(offset, count));
+                offset += count;
+            }
+            if (wave.ReadByte() != -1 || Convert.ToHexStringLower(SHA256.HashData(bytes)) != sha256)
+                throw new InvalidOperationException("The exact WAV bytes differ from the authorized identity.");
+            cancellation.ThrowIfCancellationRequested();
+            revalidate?.Invoke();
+            using var snapshot = new MemoryStream(bytes, writable: false);
+            return PcmWave.Decode(snapshot, start, end, cancellation);
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
     internal static void CreateAttemptDirectory(string directory)
@@ -171,7 +190,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         _ = AdmitInstallation(installation, cancellation, requireMatchingPlatform: false);
 
     FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true,
-        bool requireMatchingPlatform = true)
+        bool requireMatchingPlatform = true, bool incremental = false)
     {
         var platform = OperatingSystem.IsWindows() ? "win-x64" : OperatingSystem.IsLinux() ? "linux-x64" : "";
         if (install.Target is not ("win-x64" or "linux-x64") || requireMatchingPlatform
@@ -218,6 +237,16 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var workerFolder = Path.GetDirectoryName(worker.Path)!.Replace('\\', '/');
         if (!closure.ContainsKey(workerFolder + "/" + sdkName))
             throw new InvalidOperationException("The pinned SDK library must be inventoried next to the worker executable.");
+        if (install.Target == "linux-x64" && verifyBytes)
+        {
+            using var executable = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(worker.Path), requireSingleLink: true);
+            var usesCrypto = Audio2FaceElfDependencies.RequiresOpenSsl3(executable, worker.Sha256, requireMatchingPlatform, cancellation);
+            var crypto = workerFolder + "/libcrypto.so.3";
+            if ((usesCrypto || incremental) && (!closure.TryGetValue(crypto, out var entry) || entry.Path != crypto))
+                throw new InvalidOperationException("The OpenSSL 3 runtime library must be inventoried next to the Audio2Face worker.");
+            if (incremental && !usesCrypto)
+                throw new InvalidOperationException("Select a Linux incremental Audio2Face worker linked to the inventoried OpenSSL 3 runtime library.");
+        }
         if (verifyBytes) CheckRegressionModel(install.Model, closure);
         return install.Files;
     }

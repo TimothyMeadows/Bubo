@@ -13,6 +13,7 @@ static class Audio2FacePacketCaptureFixtures
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-packets-");
         try
         {
+            VerifyOwnedWave(root.FullName, check);
             var shared = Directory.CreateDirectory(Path.Combine(root.FullName, "shared")).FullName;
             const UnixFileMode ownerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             const UnixFileMode ownerDirectory = ownerFile | UnixFileMode.UserExecute;
@@ -68,6 +69,62 @@ static class Audio2FacePacketCaptureFixtures
             await Reject(() => attempt.VerifyClosed(2, default), "retained physical Audio2Face packet directory", check);
         }
         finally { root.Delete(recursive: true); }
+    }
+
+    static void VerifyOwnedWave(string root, Action<bool, string> check)
+    {
+        static byte[] Wave(float first)
+        {
+            using var buffer = new MemoryStream();
+            using var writer = new BinaryWriter(buffer);
+            writer.Write("RIFF"u8);
+            writer.Write(44);
+            writer.Write("WAVEfmt "u8);
+            writer.Write(16);
+            writer.Write((ushort)3);
+            writer.Write((ushort)1);
+            writer.Write(16_000);
+            writer.Write(64_000);
+            writer.Write((ushort)4);
+            writer.Write((ushort)32);
+            writer.Write("data"u8);
+            writer.Write(8);
+            writer.Write(first);
+            writer.Write(.25f);
+            return buffer.ToArray();
+        }
+
+        var original = Wave(.5f);
+        var replacement = Wave(-.75f);
+        var digest = Convert.ToHexStringLower(SHA256.HashData(original));
+        var file = Path.Combine(root, "audio.wav");
+        File.WriteAllBytes(file, original);
+        using (var wave = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            var result = Audio2FaceSpeech.DecodeOwnedWave(wave, digest, 0, 1, original.Length + sizeof(float), default,
+                () => File.WriteAllBytes(file, replacement));
+            check(result.Samples is [.5f] && File.ReadAllBytes(file).AsSpan().SequenceEqual(replacement),
+                "Audio2Face decodes its verified WAV snapshot after an in-place source edit at the decode boundary");
+        }
+
+        using var substituted = new MemoryStream(replacement, writable: false);
+        var verified = false;
+        try
+        {
+            _ = Audio2FaceSpeech.DecodeOwnedWave(substituted, digest, 0, 1, null, default, () => verified = true);
+            throw new Exception("Expected Audio2Face snapshot digest rejection.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("authorized identity", StringComparison.Ordinal))
+        { check(!verified, "Audio2Face rejects a substituted WAV snapshot before entering its decoder"); }
+
+        using var oversized = new MemoryStream(original, writable: false);
+        try
+        {
+            _ = Audio2FaceSpeech.DecodeOwnedWave(oversized, digest, 0, 1, original.Length + sizeof(float) - 1, default);
+            throw new Exception("Expected Audio2Face snapshot budget rejection.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("memory budget", StringComparison.Ordinal))
+        { check(oversized.Position == 0, "WAV snapshot admission counts the complete encoded file plus live decoded samples before reading"); }
     }
 
     static async Task<(Audio2FacePacketCapture Capture, string Packets)> Capture(string root, string session, Action<bool, string> check)
