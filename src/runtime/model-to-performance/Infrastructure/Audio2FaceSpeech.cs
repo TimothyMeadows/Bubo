@@ -14,6 +14,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     static readonly StringComparer Comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     static readonly StringComparison Comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
     internal TimeProvider AuthorityTime { get; init; } = TimeProvider.System;
+    internal Action<string>? ObserveLeasedInventoryEntry { get; init; }
     internal sealed record PreparedSpeech(HostNativeProcess Runner, FileIdentity[] Closure, string Directory,
         FileIdentity Pcm, int ProviderSampleCount, DecodedWave? PlayableAudio, HostExecutionContext? Scope = null,
         DateTimeOffset? Deadline = null);
@@ -207,7 +208,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         {
             // The guardian has already rehashed the declared files under the lease.
             // Check the complete directory inventory again so new dependencies cannot join the launch.
-            _ = AdmitInstallation(input.Installation, token, verifyBytes: false);
+            _ = AdmitInstallation(input.Installation, token, verifyBytes: false, observeEntry: ObserveLeasedInventoryEntry);
             verifyAuthority(token);
             return reserve(token);
         }, cancellation, crypto?.Identity, verifyAuthority);
@@ -283,7 +284,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         _ = AdmitInstallation(installation, cancellation, requireMatchingPlatform: false);
 
     FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true,
-        bool requireMatchingPlatform = true, bool incremental = false)
+        bool requireMatchingPlatform = true, bool incremental = false, Action<string>? observeEntry = null)
     {
         var platform = OperatingSystem.IsWindows() ? "win-x64" : OperatingSystem.IsLinux() ? "linux-x64" : "";
         if (install.Target is not ("win-x64" or "linux-x64") || requireMatchingPlatform
@@ -311,6 +312,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             if (!actual.Exists || actual.Length is < 1 or > 8L * 1024 * 1024 * 1024
                 || verifyBytes && workspace.HashProjectFile(entry.Path) != entry.Sha256)
                 throw new InvalidOperationException("Audio2Face dependency digest or size differs: " + entry.Path);
+            observeEntry?.Invoke(entry.Path);
         }
         if (!closure.TryGetValue(install.Worker.Path, out var worker) || worker != install.Worker
             || !closure.TryGetValue(install.Model.Path, out var model) || model != install.Model

@@ -123,7 +123,9 @@ public static class GpuGuardian
         }
     }
 
-    public static async Task<int> Serve(string[] args)
+    public static Task<int> Serve(string[] args) => Serve(args, File.OpenRead, TimeProvider.System);
+
+    internal static async Task<int> Serve(string[] args, Func<string,Stream> openReference, TimeProvider authorityTime)
     {
         GpuGuardianJob? job=null;Workspace? workspace=null;string? state=null;var retired=true;IDisposable? lease=null;IDisposable? compatibility=null;
         using var cancel=new CancellationTokenSource();
@@ -139,7 +141,7 @@ public static class GpuGuardian
             // Authenticate the exact bounded job before the first generic
             // context scan. Audio jobs retain the parent's metadata ceilings
             // and never pass the protected WAV body through this child.
-            var verification=new HostExecutionContext.ReferenceVerification(1,File.OpenRead,
+            var verification=new HostExecutionContext.ReferenceVerification(1,openReference,
                 reference=>deferWave && IsPrivateWave(reference));
             string? path=null;
             var context=HostExecutionContext.Load(options["root"],options["host-context"],verification,cancel.Token, admitted=>
@@ -187,7 +189,11 @@ public static class GpuGuardian
             Parent(job);Validate(context,job,cancellation:cancel.Token);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Guardian job changed before launch");
             var runner=new NativeProcess();
-            var native=new HostNativeProcess(context,runner);
+            var native=new HostNativeProcess(context,runner)
+            {
+                AuthorityExpiresAt=job.Process.AuthorityExpiresAt,
+                AuthorityTime=authorityTime
+            };
             cancel.Token.ThrowIfCancellationRequested();
             RequireCurrentAuthority(job.Process);
             retired=false;

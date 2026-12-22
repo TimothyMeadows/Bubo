@@ -47,13 +47,16 @@ internal static class BufferedPerformanceTests
         (Workspace Workspace, FileIdentity Request, FileIdentity? Launch) Prepare(BufferedPerformanceOpen selection,
             bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null, int timeoutSeconds = 30,
             Func<string, Stream>? openWave = null, FileIdentity? otherInput = null, Func<string, Stream>? openMetadata = null,
-            long maximumWaveBytes = PcmWave.MaximumBytes, string? oversizedMetadata = null)
+            long maximumWaveBytes = PcmWave.MaximumBytes, string? oversizedMetadata = null, string waveKind = "input",
+            Audio2FaceLiveOpen? inferred = null)
         {
-            var requestRef = Save("inputs/open.json", selection, oversizedMetadata == "open" ? 65_537 : 0);
+            var requestRef = inferred is null
+                ? Save("inputs/open.json", selection, oversizedMetadata == "open" ? 65_537 : 0)
+                : Save("inputs/open-inferred.json", inferred);
             var refs = new List<object>
             {
                 new { style.Path, style.Sha256, kind = "policy" },
-                new { selection.Wav.Path, selection.Wav.Sha256, kind = "input" },
+                new { selection.Wav.Path, selection.Wav.Sha256, kind = waveKind },
                 new { selection.Face.Path, selection.Face.Sha256, kind = "input" },
                 new { requestRef.Path, requestRef.Sha256, kind = "input" }
             };
@@ -63,7 +66,8 @@ internal static class BufferedPerformanceTests
             if (endpoint is not null)
             {
                 launch = Save("inputs/launch.json", new PerformanceRequest("bubo-performance-request/v1", "buffered-fixture",
-                    "stream", Stream: new BufferedStreamRequest(true, requestRef, endpoint)),
+                    "stream", Stream: new BufferedStreamRequest(true, requestRef, endpoint) { Profile =
+                        inferred is null ? null : PerformanceService.Audio2FaceRegressionBackend }),
                     oversizedMetadata == "dispatch" ? 65_537 : 0);
                 refs.Add(new { launch.Path, launch.Sha256, kind = "input" });
             }
@@ -94,6 +98,58 @@ internal static class BufferedPerformanceTests
         {
             var inputs = Prepare(selection, includeAdmission, maxPrivateBytes: maxPrivateBytes);
             return BufferedPerformanceTransport.Open(inputs.Workspace, inputs.Request, clock);
+        }
+
+        var roleOpens = 0;
+        var roleReads = 0;
+        Stream ObserveRoleWave(string file)
+        {
+            roleOpens++;
+            return new ObservedFile(file, () => roleReads++);
+        }
+        var wrongRole = Prepare(request, endpoint: BufferedPerformancePipe.CreateEndpoint(), openWave: ObserveRoleWave,
+            waveKind: "rights");
+        check(roleOpens > 0 && roleReads > 0, "the registered wrong-role control otherwise participates in generic reference freshness");
+        roleOpens = roleReads = 0;
+        var attemptRoot = fixture.Resolve("state/buffered-live");
+        string[] Attempts() => Directory.Exists(attemptRoot) ? Directory.GetDirectories(attemptRoot).Order(StringComparer.Ordinal).ToArray() : [];
+        var priorAttempts = Attempts();
+        const string wrongRoleError = "A matching registered host reference is required";
+        check(Rejected(() => PerformanceAudioContext.Load(root, wrongRole.Workspace.HostContext!.ContextPath,
+            "stream", wrongRole.Launch!.Path, ObserveRoleWave, default), wrongRoleError)
+            && roleOpens == 0 && roleReads == 0, "prepared CLI context rejects a WAV registered as rights before opening or reading it");
+        check(Rejected(() => BufferedPerformanceTransport.Open(wrongRole.Workspace, wrongRole.Request, clock), wrongRoleError)
+            && roleOpens == 0 && roleReads == 0, "public prepared open rejects a wrong WAV role before rescanning registered inputs");
+        var wrongRoleService = new PerformanceService(wrongRole.Workspace, wrongRole.Workspace.HostContext!,
+            new string('d', 64), null!, null!);
+        check(Rejected(() => wrongRoleService.Execute("stream", wrongRole.Launch!.Path, default).GetAwaiter().GetResult(), wrongRoleError)
+            && roleOpens == 0 && roleReads == 0 && Attempts().SequenceEqual(priorAttempts),
+            "public prepared stream rejects the wrong WAV role before writing a playback session");
+        if (streamCli is not null)
+            CliRejectsPreparedStart(streamCli, wrongRole.Workspace, wrongRole.Launch!, wrongRoleError,
+                "the real protected CLI rejects a wrong WAV role before publishing a playback session", check).GetAwaiter().GetResult();
+
+        var inferredOpenReads = 0;
+        var inferred = new Audio2FaceLiveOpen("bubo-audio2face-live-open/v1", true, ticket,
+            new SpeechRequest(wav, approval, face, approval, face, take.Clock, new Tick(2), new Tick(14)),
+            face, approval, limits);
+        var nonLocal = Prepare(request, endpoint: BufferedPerformancePipe.CreateEndpoint(), inferred: inferred,
+            openMetadata: path => path == fixture.Resolve("inputs/open-inferred.json")
+                ? new ObservedFile(path, () => inferredOpenReads++) : File.OpenRead(path));
+        check(inferredOpenReads > 0, "the non-LOCAL control contains a real registered inferred open");
+        inferredOpenReads = 0;
+        var nonLocalService = new PerformanceService(nonLocal.Workspace, nonLocal.Workspace.HostContext!,
+            new string('d', 64), null!, null!);
+        check(Rejected(() => nonLocalService.Execute("stream", nonLocal.Launch!.Path, default).GetAwaiter().GetResult(),
+                "requires an explicit full-art LOCAL media policy")
+            && inferredOpenReads == 0 && !Directory.Exists(fixture.Resolve("state/audio2face/live")),
+            "public inferred stream enforces LOCAL policy before reading the open or writing a session");
+
+        static bool Rejected(Action action, string expected)
+        {
+            try { action(); }
+            catch (InvalidOperationException error) when (error.Message.Contains(expected, StringComparison.Ordinal)) { return true; }
+            return false;
         }
 
         reject(() => Open(request with { OptIn = false }), "prepared transport requires explicit opt-in");
@@ -232,6 +288,27 @@ internal static class BufferedPerformanceTests
             { rejected = true; }
             check(rejected && rehashOpens == 2 && decodedBytes == new FileInfo(fixture.Resolve(wav.Path)).Length && rehashedBytes == 0,
                 "withdrawal in the final rehash opener follows a full authenticated WAV decode and prevents the second descriptor's first body read");
+        }
+        finally { File.WriteAllBytes(fixture.Resolve(approval.Path), admissionBytes); }
+
+        var eofPasses = 0;
+        int[] eofReadBytes = [0, 0], eofChecks = [0, 0];
+        var eofWithdrawal = Prepare(request, openWave: file =>
+        {
+            var pass = eofPasses++;
+            return new ObservedFile(file, count => eofReadBytes[pass] += count, eof: () =>
+            {
+                eofChecks[pass]++;
+                if (pass == 1) File.WriteAllText(fixture.Resolve(approval.Path), "{}");
+            });
+        });
+        try
+        {
+            check(Rejected(() => BufferedPerformanceTransport.Open(eofWithdrawal.Workspace, eofWithdrawal.Request, clock),
+                    "Host reference hash changed")
+                && eofPasses == 2 && eofReadBytes.SequenceEqual([waveBytes.Length, waveBytes.Length])
+                && eofChecks.SequenceEqual([1, 1]),
+                "prepared playback rejects revoked admission immediately after the final actual WAV EOF probe");
         }
         finally { File.WriteAllBytes(fixture.Resolve(approval.Path), admissionBytes); }
 
@@ -541,7 +618,7 @@ internal static class BufferedPerformanceTests
     static Stream OpenFixtureWave(string file) => OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
         ? NativePerformanceDirectoryMover.OpenSingleLinkInput(file) : File.OpenRead(file);
 
-    sealed class ObservedFile(string path, Action<int> read, int maximumRead = int.MaxValue)
+    sealed class ObservedFile(string path, Action<int> read, int maximumRead = int.MaxValue, Action? eof = null)
         : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1)
     {
         internal ObservedFile(string path, Action read) : this(path, _ => read()) { }
@@ -551,6 +628,13 @@ internal static class BufferedPerformanceTests
             var count = base.Read(buffer[..Math.Min(buffer.Length, maximumRead)]);
             read(count);
             return count;
+        }
+
+        public override int ReadByte()
+        {
+            var value = base.ReadByte();
+            eof?.Invoke();
+            return value;
         }
     }
 
@@ -665,11 +749,17 @@ internal static class BufferedPerformanceTests
         }
     }
 
-    static async Task CliRejectsOversizedMetadata(string cli, Workspace workspace, FileIdentity launch,
-        string role, Action<bool, string> check)
+    static Task CliRejectsOversizedMetadata(string cli, Workspace workspace, FileIdentity launch,
+        string role, Action<bool, string> check) => CliRejectsPreparedStart(cli, workspace, launch,
+            "size is outside its verified byte bounds",
+            "real CLI rejects already registered oversized prepared " + role + " before opening its playback session", check);
+
+    static async Task CliRejectsPreparedStart(string cli, Workspace workspace, FileIdentity launch,
+        string expected, string description, Action<bool, string> check)
     {
         var directory = workspace.Resolve(workspace.HostContext!.StateRoot + "/buffered-live");
-        var prior = Directory.GetDirectories(directory).Order(StringComparer.Ordinal).ToArray();
+        string[] Attempts() => Directory.Exists(directory) ? Directory.GetDirectories(directory).Order(StringComparer.Ordinal).ToArray() : [];
+        var prior = Attempts();
         using var process = StartCli(cli, workspace, launch);
         using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var stdout = process.StandardOutput.ReadToEndAsync(stopped.Token);
@@ -679,12 +769,10 @@ internal static class BufferedPerformanceTests
             await process.WaitForExitAsync(stopped.Token);
             using var packet = JsonDocument.Parse(await stdout);
             var error = await stderr;
-            const string expected = "size is outside its verified byte bounds";
             check(process.ExitCode != 0 && packet.RootElement.GetProperty("status").GetString() == "failed"
                 && packet.RootElement.GetProperty("error").GetString()!.Contains(expected, StringComparison.Ordinal)
                 && error.Contains(expected, StringComparison.Ordinal)
-                && Directory.GetDirectories(directory).Order(StringComparer.Ordinal).SequenceEqual(prior),
-                "real CLI rejects already registered oversized prepared " + role + " before opening its playback session");
+                && Attempts().SequenceEqual(prior), description);
         }
         finally
         {

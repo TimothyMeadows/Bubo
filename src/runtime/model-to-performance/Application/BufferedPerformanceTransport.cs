@@ -77,6 +77,8 @@ public sealed class BufferedPerformanceTransport : IDisposable
             || request.Limits.AudioChannels != 1 || request.PlayableStart.Value < 0
             || request.PlayableEnd.Value <= request.PlayableStart.Value)
             throw new InvalidOperationException("Select an explicit buffered live session with an exact mono playable interval.");
+        var maximumWave = PerformanceAudioContext.RequireWaveReference(context, request.Wav,
+            "The selected buffered WAV differs from its registered input identity.");
         var admission = ReadRegistered<BufferedPerformanceAdmission>(workspace, request.Admission, "rights", 65_536, memory, cancellation);
         if (admission.SchemaVersion != "bubo-buffered-live-admission/v1" || admission.Task != context.TaskId
             || admission.Purpose != Purpose || !admission.Authorized || admission.ExpiresAt <= time.GetUtcNow()
@@ -90,16 +92,12 @@ public sealed class BufferedPerformanceTransport : IDisposable
         CheckTake(take, request.Limits, length);
         memory.Reserve((length + request.Limits.Capacity + request.Limits.MaximumBlock) * sizeof(float)
             + (request.Limits.FacialCapacity + 1L) * (128 + (long)take.Channels.Length * sizeof(float)), "decoded PCM and playback queues");
-        PerformanceJson.ValidateIdentity(request.Wav);
-        if (!request.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("The selected buffered WAV differs from its registered input identity.");
         context = PerformanceAudioContext.EnsureWaveCustody(context, cancellation, metadata: new Dictionary<FileIdentity, long>
         {
             [requestRef] = 65_536,
             [request.Admission] = 65_536,
             [request.Face] = 16 * 1024 * 1024
         });
-        var maximumWave = context.RegisteredReferenceByteLimit(request.Wav.Path, "input", request.Wav.Sha256, PcmWave.MaximumBytes);
         void VerifyAdmission()
         {
             cancellation.ThrowIfCancellationRequested();
@@ -130,7 +128,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
             VerifyAdmission();
             context.VerifyBoundedReference(request.Wav.Path, "input", request.Wav.Sha256, maximumWave,
                 cancellation, minimumBytes: 44, beforeBody: VerifyAdmission);
-            cancellation.ThrowIfCancellationRequested();
+            VerifyAdmission();
             var remaining = admission.ExpiresAt - time.GetUtcNow();
             if (remaining <= TimeSpan.Zero)
                 throw new InvalidOperationException("Buffered playback authorization expired while the exact audio was loaded.");

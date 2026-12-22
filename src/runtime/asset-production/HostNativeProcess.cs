@@ -6,6 +6,8 @@ namespace Hephaera.AssetProduction;
 public sealed class HostNativeProcess(HostExecutionContext context, INativeProcess inner) : INativeProcess
 {
     public bool SupportsPrivateMemoryLimit => inner.SupportsPrivateMemoryLimit;
+    internal DateTimeOffset? AuthorityExpiresAt { get; init; }
+    internal TimeProvider AuthorityTime { get; init; } = TimeProvider.System;
 
     void Admit(string executable, string cwd, string log, int seconds, long logBytes, long? privateBytes,
         CancellationToken cancellation)
@@ -21,6 +23,8 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
         if (privateBytes is <= 0 || (context.MaxPrivateBytes is { } maximum && privateBytes > maximum))
             throw new InvalidOperationException("Native request exceeds the host memory budget; nothing launched");
         cancellation.ThrowIfCancellationRequested();
+        if (AuthorityExpiresAt is { } expiry && expiry <= AuthorityTime.GetUtcNow())
+            throw new InvalidOperationException("GPU launch authority expired");
     }
 
     public Task Run(string executable, IEnumerable<string> arguments, string cwd, string log,

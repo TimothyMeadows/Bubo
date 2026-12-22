@@ -38,9 +38,7 @@ public sealed partial class PerformanceService
         if (selection.PlayableStart.Value < 0 || selection.PlayableEnd.Value <= selection.PlayableStart.Value
             || selection.PlayableEnd.Value - selection.PlayableStart.Value != selection.Clock.Length.Value)
             throw new InvalidOperationException("Speech playable sample interval must match its declared master clock.");
-        PerformanceJson.ValidateIdentity(selection.Wav);
-        if (!selection.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Audio2Face speech expects the exact authorized WAV take.");
+        PerformanceAudioContext.RequireWaveReference(context, selection.Wav, "Audio2Face speech expects the exact authorized WAV take.");
         var grant = ReadAuthorization(selection.Authorization, selection.Wav, cancellation);
         if (grant.Scope != "speech-analysis")
             throw new InvalidOperationException("Audio2Face requires current speech-analysis rights for the exact WAV take.");
@@ -63,6 +61,7 @@ public sealed partial class PerformanceService
             VerifyPlaybackAuthority(token);
             audioContext.VerifyBoundedReference(selection.Wav.Path, "input", selection.Wav.Sha256, PcmWave.MaximumBytes,
                 token, minimumBytes: 44, beforeBody: () => VerifyPlaybackAuthority(token));
+            VerifyPlaybackAuthority(token);
             audioContext.ValidateFresh(token);
             VerifyPlaybackAuthority(token);
         }

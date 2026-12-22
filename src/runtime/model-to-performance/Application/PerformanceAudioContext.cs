@@ -51,10 +51,7 @@ public static class PerformanceAudioContext
                 RequireLocalSpeechContext(context);
             void BoundSpeech(SpeechRequest speech)
             {
-                PerformanceJson.ValidateIdentity(speech.Wav);
-                if (!IsWavePath(speech.Wav.Path))
-                    throw new InvalidOperationException("Audio2Face speech expects the exact authorized WAV take.");
-                _ = context.RegisteredReferenceByteLimit(speech.Wav.Path, "input", speech.Wav.Sha256, PcmWave.MaximumBytes);
+                RequireWaveReference(context, speech.Wav, "Audio2Face speech expects the exact authorized WAV take.");
                 foreach (var (reference, kind, limit) in SpeechReferences(speech.Installation, speech.Map, speech.Authorization, speech.Terms))
                     Bound(reference, kind, limit);
             }
@@ -69,6 +66,7 @@ public static class PerformanceAudioContext
                         cancellation: cancellation).Value;
                     Bound(open.Admission, "rights", MetadataMaximum);
                     Bound(open.Face, "input", FaceMaximum);
+                    RequireWaveReference(context, open.Wav, "The selected buffered WAV differs from its registered input identity.");
                 }
                 else if (stream.Profile == PerformanceService.Audio2FaceRegressionBackend)
                 {
@@ -82,6 +80,14 @@ public static class PerformanceAudioContext
             }
             return audio with { MaximumVerifiedBytes = reference => bounds.TryGetValue(reference, out var limit) ? limit : null };
         });
+    }
+
+    internal static long RequireWaveReference(HostExecutionContext context, FileIdentity wave, string invalidSelection)
+    {
+        PerformanceJson.ValidateIdentity(wave);
+        if (!IsWavePath(wave.Path))
+            throw new InvalidOperationException(invalidSelection);
+        return context.RegisteredReferenceByteLimit(wave.Path, "input", wave.Sha256, PcmWave.MaximumBytes);
     }
 
     internal static void RequireLocalSpeechContext(HostExecutionContext context)
