@@ -31,7 +31,7 @@ public static class PerformanceAudioContext
                 throw new InvalidOperationException("Inspection-only context cannot execute an asset workflow");
             if (context.MediaOnly)
                 throw new InvalidOperationException("Local-media context cannot execute an asset workflow or inspection");
-            privateWaves = PrivateWavePaths(context);
+            privateWaves = NativeFileCustody.RegisteredPrivateWaves(context);
             var workspace = new Workspace(context.Root, context);
             var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             var registry = context.References.ToDictionary(reference => reference.Path, comparer);
@@ -116,7 +116,7 @@ public static class PerformanceAudioContext
         var needsBounds = metadata is not null && context.References.Any(reference =>
             MetadataLimit(reference) is long bound
             && context.RegisteredReferenceByteLimit(reference.Path, reference.Kind, reference.Sha256, long.MaxValue) > bound);
-        var privateWaves = PrivateWavePaths(context);
+        var privateWaves = NativeFileCustody.RegisteredPrivateWaves(context);
         var needsAliasCheck = privateWaves.Length > 0 && !context.HasReferenceOpenValidation;
         if (!needsDeferral && !needsBounds && !needsAliasCheck) return context;
         var verification = WaveVerification(openWave ?? OpenDefaultWave) with
@@ -149,9 +149,6 @@ public static class PerformanceAudioContext
         yield return (authorization, "rights", MetadataMaximum);
         yield return (terms, "rights", MetadataMaximum);
     }
-
-    static string[] PrivateWavePaths(HostExecutionContext context) => context.References.Where(IsPrivateWave)
-        .Select(reference => Path.GetFullPath(reference.Path, context.Root)).ToArray();
 
     static bool IsPrivateWave(Bubo.Host.HostFileReference reference) => reference.Kind == "input" && IsWavePath(reference.Path);
 

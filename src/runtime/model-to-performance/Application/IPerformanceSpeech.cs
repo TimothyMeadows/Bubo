@@ -93,7 +93,7 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
         if (reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("A private WAV cannot be used as speech metadata.");
         host.VerifyBoundedReference(reference.Path, kind, reference.Sha256, maximum, cancellation);
-        return PerformanceJson.Load<T>(workspace, reference, maximum, cancellation: cancellation).Value;
+        return PerformanceJson.LoadRegistered<T>(workspace, reference, kind, maximum, cancellation: cancellation).Value;
     }
 }
 

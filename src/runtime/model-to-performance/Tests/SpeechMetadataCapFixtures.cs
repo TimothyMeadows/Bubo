@@ -54,7 +54,7 @@ internal static class SpeechMetadataCapFixtures
     static async Task VerifyCrossExtensionAlias(string parent, string? cli, Action<bool, string> check)
     {
         const string alias = "inputs/registered-sample.bin";
-        const string expected = "A registered metadata reference aliases a private WAV.";
+        const string expected = "A registered metadata reference or native dependency aliases a private WAV.";
         var selected = Path.GetFullPath(alias, parent);
         var aliasReads = 0;
         var waveOpens = 0;

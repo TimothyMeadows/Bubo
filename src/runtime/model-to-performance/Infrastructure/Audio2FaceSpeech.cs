@@ -298,6 +298,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         if (install.Files is null || install.Files.Length is < 4 or > 256)
             throw new InvalidOperationException("Audio2Face installation needs a complete finite dependency inventory.");
         var closure = new Dictionary<string, FileIdentity>(Comparer);
+        var privateWaves = NativeFileCustody.RegisteredPrivateWaves(host);
+        const long maximumDependencyBytes = 8L * 1024 * 1024 * 1024;
         var directories = new HashSet<string>(Comparer) { toolRoot };
         foreach (var entry in install.Files)
         {
@@ -308,17 +310,20 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             var parent = Path.GetDirectoryName(entry.Path)?.Replace('\\', '/');
             while (parent is not null && parent.StartsWith(toolRoot + "/", Comparison) && directories.Add(parent))
                 parent = Path.GetDirectoryName(parent)?.Replace('\\', '/');
-            var actual = new FileInfo(workspace.Resolve(entry.Path));
-            if (!actual.Exists || actual.Length is < 1 or > 8L * 1024 * 1024 * 1024
-                || verifyBytes && workspace.HashProjectFile(entry.Path) != entry.Sha256)
-                throw new InvalidOperationException("Audio2Face dependency digest or size differs: " + entry.Path);
+            var path = workspace.Resolve(entry.Path);
+            using (var actual = NativeFileCustody.OpenDistinctDependency(path, privateWaves))
+            {
+                if (actual.Length is < 1 or > maximumDependencyBytes
+                    || verifyBytes && Convert.ToHexStringLower(SHA256.HashData(actual)) != entry.Sha256)
+                    throw new InvalidOperationException("Audio2Face dependency digest or size differs: " + entry.Path);
+            }
             observeEntry?.Invoke(entry.Path);
         }
         if (!closure.TryGetValue(install.Worker.Path, out var worker) || worker != install.Worker
             || !closure.TryGetValue(install.Model.Path, out var model) || model != install.Model
             || !install.Model.Path.EndsWith("/model.json", StringComparison.Ordinal)
             || Path.GetFileName(worker.Path) != (install.Target == "win-x64" ? "bubo-audio2face.exe" : "bubo-audio2face")
-            || host.HashToolFile(workspace.Resolve(worker.Path)) != worker.Sha256)
+            || host.HashToolFile(workspace.Resolve(worker.Path), file => NativeFileCustody.OpenDistinctDependency(file, privateWaves)) != worker.Sha256)
             throw new InvalidOperationException("The registered worker executable or model configuration is missing from the exact installation.");
 
         foreach (var folder in directories)

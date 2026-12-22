@@ -383,9 +383,11 @@ public sealed class HostExecutionContext
         return OpenVerifiedReference(full);
     }
 
-    Stream OpenVerifiedReference(string full)
+    Stream OpenVerifiedReference(string full) => VerifyOpenedReference(full,
+        verification is null ? File.OpenRead(full) : verification.OpenFile(full));
+
+    Stream VerifyOpenedReference(string full, Stream stream)
     {
-        var stream = verification is null ? File.OpenRead(full) : verification.OpenFile(full);
         try
         {
             verification?.VerifyOpenedFile?.Invoke(full, stream);
@@ -442,14 +444,17 @@ public sealed class HostExecutionContext
     public void EnsureToolAllowed(string absolutePath) => _ = HashToolFile(absolutePath);
 
     /// <summary>Admit an exact registered tool and return its freshly verified digest.</summary>
-    public string HashToolFile(string absolutePath)
+    public string HashToolFile(string absolutePath) => HashToolFile(absolutePath, File.OpenRead);
+
+    public string HashToolFile(string absolutePath, Func<string, Stream> openTool)
     {
         if (!Path.IsPathFullyQualified(Separators(absolutePath)))
             throw Invalid("An absolute registered executable is required");
         var full = AbsoluteToolPath(Root, absolutePath);
         if (!tools.TryGetValue(full, out var tool))
             throw Invalid("Native executable is not registered in the host context");
-        return VerifyFile(tool.Path, tool.Sha256, "Registered tool");
+        return VerifyFile(tool.Path, tool.Sha256, "Registered tool",
+            open: path => VerifyOpenedReference(path, openTool(path)));
     }
 
     string RootPath(string path)

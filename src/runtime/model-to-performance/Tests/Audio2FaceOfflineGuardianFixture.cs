@@ -104,7 +104,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         {
             foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav",
                 "initial-withdrawal", "initial-eof-withdrawal", "leased-withdrawal", "leased-partial-withdrawal",
-                "child-final-admission-expiry", "wave-as-grant", "wave-as-installation",
+                "child-final-admission-expiry", "wave-as-grant", "wave-as-installation", "metadata-decode-alias",
+                "guardian-dependency-alias", "guardian-dependency-distinct",
                 "public-loader", "public-loader-oversized", "deferred-noop-oversized", "public-service", "public-service-hardlink",
                 "guardian-meta-installation", "guardian-meta-map", "guardian-meta-authorization", "guardian-meta-terms",
                 "native-wrong-installation", "native-wrong-map", "native-expired-grant", "native-expired-terms" })
@@ -139,6 +140,8 @@ internal static class Audio2FaceOfflineGuardianFixture
 
         var publicGenerate = mode == "public-generate";
         var nativePublic = mode.StartsWith("native-", StringComparison.Ordinal);
+        var dependencyControl = mode is "guardian-dependency-alias" or "guardian-dependency-distinct";
+        var decodeControl = mode == "metadata-decode-alias";
         var openRefusal = mode.EndsWith("-refuse", StringComparison.Ordinal);
         var growthCap = mode.EndsWith("-cap", StringComparison.Ordinal);
         var prepareWithdrawal = mode.EndsWith("-prepare-withdrawal", StringComparison.Ordinal);
@@ -152,6 +155,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         var realPreparation = publicGenerate || nativePublic;
         var workerName = (realPreparation ? "bubo-audio2face" : Image) + (OperatingSystem.IsWindows() ? ".exe" : "");
         var tool = Directory.CreateDirectory(Path.Combine(root, ToolRoot));
+        var dependencyPath = Path.Combine(tool.FullName, "ordinary-dependency.bin");
+        if (dependencyControl) WriteWave(dependencyPath);
         File.Copy(apphost, Path.Combine(tool.FullName, workerName));
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(Path.Combine(tool.FullName, workerName),
@@ -242,6 +247,10 @@ internal static class Audio2FaceOfflineGuardianFixture
             _ => ((FileIdentity?)null, 0)
         };
         var observeMetadataGrowth = false;
+        var decodeArmed = false;
+        var decodeOpens = 0;
+        var decodeHashReads = 0;
+        var decodeAliasReads = 0;
         var initialEof = 0;
         var genericReadsAfterWaveEof = 0;
         var metadataEof = 0;
@@ -252,6 +261,20 @@ internal static class Audio2FaceOfflineGuardianFixture
         {
             if (!file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
             {
+                if (decodeControl && decodeArmed && file == Path.GetFullPath(installationRef.Path, root))
+                {
+                    var pass = ++decodeOpens;
+                    return new ObservedWave(File.OpenRead(file), () =>
+                    {
+                        if (pass == 1) decodeHashReads++;
+                        else decodeAliasReads++;
+                    }, closed: () =>
+                    {
+                        if (pass != 1) return;
+                        File.Delete(file);
+                        CreateHardLink(sourcePath, file);
+                    });
+                }
                 if (mode == "initial-eof-withdrawal" && initialEof != 0 && file == Path.GetFullPath(installationRef.Path, root))
                     genericReadsAfterWaveEof++;
                 if (!observeMetadataGrowth || metadataGrowth.Item1 is not { } selected || file != Path.GetFullPath(selected.Path, root))
@@ -348,7 +371,8 @@ internal static class Audio2FaceOfflineGuardianFixture
 
         // Even a successful worker must never trigger a read of this registered
         // but unselected third-party input during any guardian freshness check.
-        using (var file = File.OpenWrite(unrelatedPath)) file.SetLength(PcmWave.MaximumBytes + 1);
+        if (!dependencyControl)
+            using (var file = File.OpenWrite(unrelatedPath)) file.SetLength(PcmWave.MaximumBytes + 1);
         if (mode is "public-service" or "public-service-hardlink")
         {
             var hardlink = mode == "public-service-hardlink";
@@ -438,6 +462,52 @@ internal static class Audio2FaceOfflineGuardianFixture
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
             clock, new Tick(0), new Tick(2), 1);
+        if (decodeControl)
+        {
+            var scope = PerformanceAudioContext.EnsureWaveCustody(host, safety.Token, metadata:
+                PerformanceAudioContext.SpeechMetadataBounds(installationRef, map, authorization, terms));
+            decodeArmed = true;
+            var rejected = false;
+            try { _ = input.BindRegisteredSelection(new Workspace(root, scope), safety.Token); }
+            catch (IOException error) when (error.Message.Contains("aliases a private WAV", StringComparison.Ordinal))
+            { rejected = true; }
+            check(rejected && decodeOpens == 2 && decodeHashReads > 0 && decodeAliasReads == 0
+                && !Directory.Exists(workspace.Resolve(attempt)),
+                "actual native speech metadata decode rejects a cross-extension WAV alias substituted on verified descriptor close before any alias body read");
+            return;
+        }
+        if (dependencyControl)
+        {
+            var alias = mode == "guardian-dependency-alias";
+            var prepared = Prepare(attempt);
+            var separate = Path.Combine(root, "inputs", "independent-audio.bin");
+            File.Copy(unrelatedPath, separate);
+            var originalDigest = Workspace.Hash(dependencyPath);
+            check(Workspace.Hash(unrelatedPath) == originalDigest && Workspace.Hash(separate) == originalDigest,
+                "the real guardian fixture holds distinct equal-byte source and dependency identities before reservation");
+            var dependencyReservations = 0;
+            var rejected = false;
+            try
+            {
+                await speech.LaunchOwned(input, prepared, result, incremental: false, _ =>
+                {
+                    dependencyReservations++;
+                    File.Delete(dependencyPath);
+                    CreateHardLink(alias ? unrelatedPath : separate, dependencyPath);
+                    return Task.CompletedTask;
+                }, safety.Token);
+            }
+            catch (InvalidOperationException error) when (error.Message.Contains("aliases a private WAV", StringComparison.Ordinal))
+            { rejected = true; }
+            var (closed, job) = ReadGuardian(root);
+            check(dependencyReservations == 1 && rejected == alias && closed.NativeRetired
+                && closed.Status == (alias ? "failed" : "succeeded")
+                && job.Process.Inputs!.Any(file => file.Path == ToolRoot + "/ordinary-dependency.bin" && file.Sha256 == originalDigest)
+                && File.Exists(workspace.Resolve(attempt + "/" + Observation)) != alias
+                && File.Exists(workspace.Resolve(result)) != alias,
+                "actual guardian verifies ordinary dependencies after lease before native launch: " + mode);
+            return;
+        }
         if (mode == "child-final-admission-expiry")
         {
             var reserved = 0;

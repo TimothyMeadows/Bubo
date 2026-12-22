@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using HostExecutionContext = Bubo.Host.HostExecutionContext;
 using Microsoft.Win32.SafeHandles;
 
 namespace Hephaera.AssetProduction;
@@ -69,6 +70,24 @@ public static class NativeFileCustody
 
     public static Stream OpenSingleLinkInput(string source) => OpenPhysicalReadFile(source, requireSingleLink: true);
 
+    internal static string[] RegisteredPrivateWaves(HostExecutionContext context) => context.References
+        .Where(reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+        .Select(reference => Path.GetFullPath(reference.Path, context.Root)).ToArray();
+
+    internal static FileStream OpenDistinctDependency(string path, IReadOnlyList<string> privateWaves)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (privateWaves.Any(wave => path.Equals(wave, comparison)))
+            throw new IOException("A private WAV cannot be read as an ordinary native dependency.");
+        var stream = OpenPhysicalReadFile(path);
+        try
+        {
+            RequireNoPrivateWaveAlias(path, stream, privateWaves);
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
+    }
+
     internal static void RequireNoPrivateWaveAlias(string path, Stream opened, IReadOnlyList<string> privateWaves)
     {
         if (privateWaves.Count == 0 || !(OperatingSystem.IsWindows() || OperatingSystem.IsLinux())) return;
@@ -85,7 +104,7 @@ public static class NativeFileCustody
             using var physical = OpenPhysicalReadFile(wave);
             var source = OpenedFileIdentity(physical.SafeFileHandle);
             if (metadata.Device == source.Device && metadata.Index == source.Index)
-                throw new IOException("A registered metadata reference aliases a private WAV.");
+                throw new IOException("A registered metadata reference or native dependency aliases a private WAV.");
         }
     }
 
