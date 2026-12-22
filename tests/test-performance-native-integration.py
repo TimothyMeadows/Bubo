@@ -472,12 +472,12 @@ def provider_policies(context):
     return references
 
 
-def provider_authority(root, case, selection, context, installation):
+def provider_authority(root, case, selection, context, installation, *, guard=None):
     def authority(reference, kind):
         require_provider_reference(context, reference, kind)
         require(not reference["path"].lower().endswith(".wav"), "A WAV cannot be an authority descriptor.")
         try:
-            value, _ = document(root, reference, 65_536)
+            value, _ = document(root, reference, 65_536, guard=guard)
         except ValueError as error:
             raise ValueError("Retained provider input failed verification: " + reference["path"]) from error
         expires = value.get("expiresAt")
@@ -519,7 +519,7 @@ def provider_authority(root, case, selection, context, installation):
 
 
 def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None, check_claim=None,
-                    retained_references=(), authenticated=()):
+                    retained_references=(), authenticated=(), guard=None):
     speech = case == "speech"
     require(not selection["installation"]["path"].lower().endswith(".wav"), "A WAV cannot be an installation descriptor.")
     if context is not None:
@@ -534,19 +534,28 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         require(tracked.setdefault(name, identity) == identity,
                 "Retained provider reference changed during qualification: " + name)
 
-    installation, _ = document(root, selection["installation"], 8_388_608, observe=track)
+    incoming_guard = guard if guard is not None else private_media_guard(root, [selection["wav"]] if speech else [])
+    source = selection if speech else document(root, selection["source"], 1_048_576, observe=track, guard=incoming_guard)[0]
+    capture_guard = (private_media_guard(root, [source["capture"][key] for key in ("original", "rgb", "timeline")])
+                     if case == "capture" else None)
+
+    def metadata_guard(*args):
+        incoming_guard(*args)
+        if capture_guard:
+            capture_guard(*args)
+
+    installation, _ = document(root, selection["installation"], 8_388_608, observe=track, guard=metadata_guard)
     def verify_authority():
         if check_dispatch:
             check_dispatch()
-        return provider_authority(root, case, selection, context, installation)
+        return provider_authority(root, case, selection, context, installation, guard=metadata_guard)
 
     grant, _ = verify_authority() if context is not None else (None, None)
-    source = selection if speech else document(root, selection["source"], 1_048_576, observe=track)[0]
     def verify_private_read():
         if check_claim:
             check_claim(source)
         if not speech:
-            document(root, selection["source"], 1_048_576)
+            document(root, selection["source"], 1_048_576, guard=metadata_guard)
         deadline = verify_authority()[1]
         recheck_references()
         return deadline
@@ -576,7 +585,7 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
             require(datetime.now(timezone.utc) < deadline, "Provider authority expired before protected media verification.")
 
     def recheck_retained_inputs():
-        document(root, selection["installation"], 8_388_608, observe=track)
+        document(root, selection["installation"], 8_388_608, observe=track, guard=metadata_guard)
         verify_protected_read()
 
     files = [(selection[key], 65_536, 1) for key in ("terms", "authorization")]
@@ -609,17 +618,17 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
             require(path_stamp(project_path(root, name)) == expected,
                     "Retained provider reference changed during qualification: " + name)
 
-    def verify_files(inventory_files, before_body=None):
+    def verify_files(inventory_files, before_body=None, file_guard=None):
         for item, bound, minimum in inventory_files:
             ref = file_ref(item)
             file = project_path(root, ref["path"])
             if rehash:
                 try:
-                    hash_file(file, ref["sha256"], bound, minimum=minimum, before_body=before_body)
+                    hash_file(file, ref["sha256"], bound, minimum=minimum, before_body=before_body, guard=file_guard)
                 except ValueError as error:
                     raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
 
-    verify_files(files)
+    verify_files(files, file_guard=metadata_guard)
     if snapshot:
         verify_files(media, verify_protected_read)
         recheck_retained_inputs()
@@ -857,10 +866,14 @@ def check_package(root, data, dispatch, track_ref, build_id, *, observe=None, gu
             "The portable package inventory differs from its sealed artifacts.")
     for key, name, authored in (("glb", "performance.glb", "authoredGlb"), ("bindings", "bindings.json", "authoredBindings")):
         member = package[key]
+        original = file_ref(bake[authored])
+        original_file = project_path(root, original["path"])
+        observe_original = (lambda identity: observe(original["path"], identity)) if observe else None
         file = project_path(folder, name)
         observe_member = (lambda identity: observe(file.relative_to(root).as_posix(), identity)) if observe else None
-        require(member["path"] == name and member["sha256"] == bake[authored]["sha256"]
-                and verification[key] == bake[authored]
+        require(member["path"] == name and member["sha256"] == original["sha256"]
+                and verification[key] == original
+                and hash_file(original_file, original["sha256"], guard=guard, observe=observe_original) == member["bytes"]
                 and hash_file(file, member["sha256"], guard=guard, observe=observe_member) == member["bytes"],
                 "A sealed package member differs from the independently loaded artifact.")
     require(path_stamp(folder) == inventory_stamp, "The portable package inventory changed during verification.")
@@ -990,7 +1003,7 @@ def qualify(options, report):
         try:
             return provider_inputs(root, options.case, selection, delivery[2]["roots"],
                 rehash=rehash, context=delivery[2], check_dispatch=check_dispatch, check_claim=check_claim,
-                retained_references=retained_references, authenticated=authenticated.items())
+                retained_references=retained_references, authenticated=authenticated.items(), guard=guard)
         except FileNotFoundError as error:
             raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
 
@@ -1060,7 +1073,7 @@ def qualify(options, report):
 
         verified_inputs, recheck_retained_inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"],
             rehash=True, context=delivery[2], check_dispatch=check_dispatch, check_claim=check_fresh_claim,
-            retained_references=(delivery[1], delivery[3], expectations_ref, *policies), authenticated=authenticated.items())
+            retained_references=(delivery[1], delivery[3], expectations_ref, *policies), authenticated=authenticated.items(), guard=guard)
         require(verified_inputs == inputs, "Native provider inputs changed before post-execution verification.")
     def report_native():
         close_evidence()
@@ -1182,8 +1195,9 @@ class Fixtures(unittest.TestCase):
                     self.assertEqual(body_opens, [])
 
     def test_secondary_dispatch_reopens_exclude_original_private_file_identity(self):
-        for replacement in (None, "request.json", "context.json"):
-            with self.subTest(replaced_after_invoke=replacement), tempfile.TemporaryDirectory() as directory:
+        for replacement, substituted in ((None, False), ("request.json", False), ("context.json", False),
+                                         ("request.json", True), ("context.json", True)):
+            with self.subTest(replaced_after_invoke=replacement, substituted=substituted), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
 
                 def put(name, value):
@@ -1204,28 +1218,42 @@ class Fixtures(unittest.TestCase):
                     "requestSha256": request["sha256"], "hostContextSha256": context["sha256"], "data": {}}
                 invoked = []
                 body_opens = []
+                body_reads = []
                 open_file = Path.open
 
                 def controlled_invoke(binary, project, arguments):
                     invoked.append(arguments)
-                    if replacement is not None:
+                    if replacement is not None and not substituted:
                         os.replace(root / private["path"], root / replacement)
                     return envelope
 
+                @contextmanager
                 def watch_reopen(file, *args, **kwargs):
                     if invoked:
                         body_opens.append(file.name)
-                    return open_file(file, *args, **kwargs)
+                    protected = invoked and substituted and file.name == replacement
+                    with open_file(root / private["path"] if protected else file, *args, **kwargs) as stream:
+                        held = mock.Mock(wraps=stream)
+
+                        def record_read(*args, **kwargs):
+                            if invoked:
+                                body_reads.append(file.name)
+                            return stream.read(*args, **kwargs)
+
+                        held.read.side_effect = record_read
+                        yield held
 
                 with mock.patch.object(sys.modules[__name__], "invoke", side_effect=controlled_invoke), \
                         mock.patch.object(Path, "open", watch_reopen):
                     if replacement is None:
                         self.assertEqual(dispatch_cli(root / "bubo", root, operation, dispatch, guard=guard), envelope)
                         self.assertEqual(body_opens, ["request.json", "context.json"])
+                        self.assertEqual(body_reads, body_opens)
                     else:
                         with self.assertRaisesRegex(ValueError, "private provider media"):
                             dispatch_cli(root / "bubo", root, operation, dispatch, guard=guard)
-                        self.assertNotIn(replacement, body_opens)
+                        self.assertEqual(replacement in body_opens, substituted)
+                        self.assertNotIn(replacement, body_reads)
                 self.assertEqual(len(invoked), 1)
 
     def assert_retained_expiry_boundaries(self, root, case, selection, context, target, private):
@@ -1577,6 +1605,74 @@ class Fixtures(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Retained provider input failed verification: rgb.bin"):
                 provider_inputs(root, "capture", choice, roots, rehash=True)
 
+    def test_retained_metadata_reopens_reject_substituted_provider_descriptors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+
+            def put(name, payload):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                path.write_bytes(raw)
+                return {"path": name, "sha256": sha256(raw).hexdigest()}
+
+            roots = {"tools": ["tools"], "state": "state", "staging": "stage", "mediaState": "media"}
+            installation = put("installation.json", {"toolRoot": "tools/provider", "modelId": "fixture", "files": [
+                put("tools/provider/model.bin", b"Synthetic model")]})
+            choice = {key: put(key + ".json", {"fixture": key}) for key in ("terms", "authorization", "map")}
+            choice.update(installation=installation, wav=put("take.wav", b"Synthetic recorded source bytes only"))
+            capture_media = {key: put(key + ".bin", ("Synthetic capture source " + key).encode())
+                             for key in ("original", "rgb", "timeline")}
+            choice["source"] = put("capture.json", {"capture": {**capture_media, "performer": "fixture"}})
+            open_file = Path.open
+            for case, metadata, media in (("speech", installation, choice["wav"]),
+                                         *(("capture", installation, ref) for ref in capture_media.values()),
+                                         *(("capture", choice["source"], ref) for ref in capture_media.values())):
+                with self.subTest(case=case, metadata=metadata["path"], protected=media["path"]):
+                    options = {}
+                    selected = choice
+                    if case == "capture":
+                        selected = {**choice, "backend": "gnm-prediction"}
+                        selected["authorization"] = put("capture-grant.json", {
+                            "schemaVersion": "bubo-gnm-source-authorization/v1", "task": "fixture", "purpose": WORKFLOW,
+                            "scope": "gnm-capture", "source": selected["source"], "original": capture_media["original"],
+                            "performer": "fixture", "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"})
+                        selected["terms"] = put("capture-terms.json", {
+                            "schemaVersion": "bubo-gnm-terms/v1", "task": "fixture", "purpose": "local-gnm-inference",
+                            "backend": "gnm-prediction", "installation": installation, "modelId": "fixture",
+                            "sharedState": roots["mediaState"], "maximumAttempts": 1, "authorized": True,
+                            "expiresAt": "2099-01-01T00:00:00Z"})
+                        options["context"] = {"task": "fixture", "roots": roots, "references": [
+                            *(dict(ref, kind="input") for ref in (installation, selected["source"], *capture_media.values())),
+                            dict(selected["authorization"], kind="consent"), dict(selected["terms"], kind="rights")]}
+                    _, recheck = provider_inputs(root, case, selected, roots, rehash=True, **options)
+                    substituted = []
+                    reads = []
+                    active = False
+
+                    @contextmanager
+                    def observe_open(file, *args, **kwargs):
+                        substitute = file == root / metadata["path"] and active
+                        if substitute:
+                            substituted.append(file)
+                        with open_file(root / media["path"] if substitute else file, *args, **kwargs) as stream:
+                            descriptor = mock.Mock(wraps=stream)
+                            if file == root / metadata["path"]:
+                                def observe_read(*args, **kwargs):
+                                    reads.append(substitute)
+                                    return stream.read(*args, **kwargs)
+                                descriptor.read.side_effect = observe_read
+                            yield descriptor
+
+                    with mock.patch.object(Path, "open", observe_open):
+                        recheck()
+                        self.assertEqual(reads, [False])
+                        active = True
+                        with self.assertRaisesRegex(ValueError, "private provider media"):
+                            recheck()
+                        self.assertEqual(substituted, [root / metadata["path"]])
+                        self.assertEqual(reads, [False], "The substituted descriptor must receive zero body reads.")
+
     def test_retained_report_rejects_an_unlisted_provider_dependency(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -1900,13 +1996,15 @@ class Fixtures(unittest.TestCase):
                 for change in ("unrelated timing failure", "fresh unrelated timing failure", "changed GLB", "changed visual artifact", "private artifact",
                                "private observation document", "fresh claim", "claim changed before observation", "closing GLB", "closing visual artifact",
                                "closing extra member", "closing visual after timing failure", "timing passed", "closing contact report",
-                               "closing probes", "closing observations document"):
+                               "closing probes", "closing observations document", "closing authored GLB",
+                               "closing authored bindings", "closing authored GLB after timing failure",
+                               "closing authored bindings after timing failure"):
                     with self.subTest(later_stage=change):
                         observed = (selection["wav"] if change == "private observation document" else
                             put("observed.json", dict(observation, artifacts=[selection["wav"] if change == "private artifact" else render])))
                         closing_change = change.startswith("closing ")
                         timing_passes = change in ("timing passed", "closing contact report", "closing probes", "closing observations document")
-                        check_timing = not closing_change or change == "closing visual after timing failure" or timing_passes
+                        check_timing = not closing_change or change.endswith("after timing failure") or timing_passes
                         timing_argv = package_argv + ["--observations", observed["path"], "--observations-sha256", observed["sha256"]]
                         if check_timing:
                             timing_argv += ["--timing-request", timing_req["path"], "--timing-context", timing_ctx["path"]]
@@ -1918,7 +2016,10 @@ class Fixtures(unittest.TestCase):
                                    "claim changed before observation": claim,
                                    "closing GLB": package_glb, "closing visual artifact": render,
                                    "closing visual after timing failure": render, "closing contact report": contact_report,
-                                   "closing probes": probes, "closing observations document": observed}.get(change)
+                                   "closing probes": probes, "closing observations document": observed,
+                                   "closing authored GLB": authored_glb, "closing authored bindings": authored_bindings,
+                                   "closing authored GLB after timing failure": authored_glb,
+                                   "closing authored bindings after timing failure": authored_bindings}.get(change)
                         changed_path = (root / changed["path"] if changed else
                                         root / "baked/portable/added.bin" if change == "closing extra member" else None)
                         original = changed_path.read_bytes() if changed_path and changed_path.exists() else None
@@ -1969,7 +2070,8 @@ class Fixtures(unittest.TestCase):
                             native_ok = change not in ("fresh claim", "claim changed before observation")
                             self.assertEqual(final["native"]["status"], ("executed" if fresh else "retained-evidence-checked")
                                              if native_ok else "failed")
-                            package_ok = native_ok and change not in ("changed GLB", "closing GLB", "closing extra member")
+                            package_ok = native_ok and not change.startswith("closing authored ") and change not in (
+                                "changed GLB", "closing GLB", "closing extra member")
                             self.assertEqual(final["package"]["status"], "verified" if package_ok else "not-run")
                             visible_ok = (change in ("unrelated timing failure", "fresh unrelated timing failure")
                                           or timing_passes and change != "closing observations document")

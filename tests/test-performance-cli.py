@@ -120,8 +120,9 @@ def main():
             host = save("context.json", dict(context, references=list(references.values())))
             dispatch = None
             if private_media:
-                prepare_secondary = runpy.run_path(str(ROOT / "tests/test-performance-native-integration.py"))["prepare_secondary_dispatch"]
-                dispatch = prepare_secondary(project, operation, identity["path"], host["path"], private_media)
+                qualifier = runpy.run_path(str(ROOT / "tests/test-performance-native-integration.py"))
+                guard = qualifier["private_media_guard"](project, private_media)
+                dispatch = qualifier["prepare_secondary_dispatch"](project, operation, identity["path"], host["path"], guard)
             result = run("model-to-performance", operation, "--api-version", "2", "--root", str(project),
                          "--host-context", host["path"], "--request", identity["path"], *extra, expected=expected)
             if not expected:
@@ -584,7 +585,7 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     try:
         invoke("verify-package", **exact_bake, private_media=(private_ref,))
     except ValueError as error:
-        assert str(error) == "A secondary qualification dispatch cannot include private provider media."
+        assert str(error) == "Qualification evidence cannot include private provider media."
     else:
         raise AssertionError("A protected provider WAV reached the native package verifier.")
     references.pop(private_ref["path"])
@@ -842,7 +843,7 @@ def qualified_contact_handoff(project, context, references, prefix, state, blend
         try:
             invoke("contact-timing", **args, private_media=(private_wav,))
         except ValueError as error:
-            assert str(error) == "A secondary qualification dispatch cannot include private provider media."
+            assert str(error) == "Qualification evidence cannot include private provider media."
             assert not timing_root.exists(), "The overlapping declaration cannot start a native timing attempt."
         else:
             raise AssertionError("A protected provider WAV reached the native contact timing verifier.")
