@@ -152,7 +152,7 @@
     "resources/model-to-performance/engines/phaserjs-performance.mjs": "2c82503737b86aef09f182ad76de1d9836fae965462b67236518aabe3b342db8",
     "resources/model-to-performance/engines/README.md": "c95c7bbc7b97d41400ec2bb2c2d63208d9dd3ec4fe965064a5c1c90524c49bc2",
     "resources/model-to-performance/engines/threejs-performance.mjs": "f1e732ebdcd16adaad7d504bee3a8d20f3865ab1bc0055aa7fdf17f2ffba92c4",
-    "resources/model-to-performance/engines/threejs-performance-review.mjs": "3194480ccbd04aa9546b2727b82c0fda3b8aceb53fe7b4396865f90773effe36",
+    "resources/model-to-performance/engines/threejs-performance-review.mjs": "68e17e93e3acfd9e72071c3da781f152fa831325e899c58b75b4eb0d3ccfff0d",
     "resources/model-to-performance/engines/unity/PerformanceFaceDriver.cs": "3072fe6070b69e0eecc5be16a52302e93e74b727254e361e35a427d161817f9e",
     "resources/model-to-performance/engines/unity/README.md": "ed616f048010c680ec0283ce65b262ee066527ffb9d421da7cb6e130b08e2c17",
     "resources/model-to-performance/engines/unreal/BuboPerformanceFaceComponent.cpp": "bf78b06ce941733da717cbef302b5d6b1505b1af4acf16cf5d6532d6912f0eaf",

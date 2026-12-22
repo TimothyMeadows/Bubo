@@ -109,6 +109,11 @@ try {
       require(preview.present().state === 'ended', 'A subsequent presentation restarted the completed take.');
       const expectedFinal = [finalWink, finalWink, finalBodyX];
       require(terminalRenders.length === 2, 'Expected two visible end frames.');
+      renderer.info.reset();
+      const slowerAfterEnd = await preview.setSpeed(0.5);
+      require(slowerAfterEnd.state === 'ended' && slowerAfterEnd.tick === normalEnd,
+        'Changing speed changed the completed take position.');
+      const audioOnlyStarted = audioContext.currentTime;
       await preview.play();
       preview.selectPass('audio-only');
       const audioOnlyDeadline = performance.now() + 4000;
@@ -120,9 +125,11 @@ try {
       } while (performance.now() < audioOnlyDeadline);
       require(audioOnlyEnd.state === 'ended' && audioOnlyEnd.tick === normalEnd && renderer.info.render.calls === 0,
         'Audio-only playback must finish at the same position without drawing the actor.');
+      const audioOnlyElapsed = audioContext.currentTime - audioOnlyStarted;
+      require(audioOnlyElapsed >= 1.8 && audioOnlyElapsed <= 4, 'Audio-only replay did not use the selected half speed.');
       renderer.info.reset();
       preview.selectPass('picture-and-audio');
-      require(terminalRenders.length === 3 && terminalRenders.every(frame => frame.drawCalls > 0
+      require(terminalRenders.length === 4 && terminalRenders.every(frame => frame.drawCalls > 0
         && frame.pose.length === expectedFinal.length
         && frame.pose.every((value, index) => Math.abs(value - expectedFinal[index]) < 1e-6)),
       'The terminal draw, following presentation and return from audio-only must show the authored facial and body pose.');
@@ -131,7 +138,7 @@ try {
       const drawCalls = renderer.info.render.calls;
       require(selectedCamera === cameras.gameplay && drawCalls > 0, 'Injected gameplay camera did not render the actor.');
       window.previewFixture = {firstPose, firstBodyX, played, paused, pausedClockAdvance, resumedAt, firstResumed,
-        normalEnd, sourceEnd: next.audio.start + normalEnd, audioOnlyEnd: audioOnlyEnd.tick, terminalRenders,
+        normalEnd, sourceEnd: next.audio.start + normalEnd, audioOnlyEnd: audioOnlyEnd.tick, audioOnlyElapsed, terminalRenders,
         drawCalls, threeRevision: THREE.REVISION,
         sampleRate: audioContext.sampleRate, packageSha256: fixture.runtime.packageSha256,
         audioSha256: fixture.localAudio.approval.sha256, engineBuildSha256: fixture.runtime.buildSha256};

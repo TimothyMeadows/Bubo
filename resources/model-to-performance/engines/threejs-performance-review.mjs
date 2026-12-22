@@ -324,11 +324,17 @@ export async function openThreePerformanceReview({
     return frame;
   }
 
+  async function scrub(sample) {
+    const wasEnded = player.inspect().state === 'ended';
+    await player.scrub(sample);
+    if (wasEnded) await player.setRate(speed);
+  }
+
   async function seek(position) {
     ready();
     const sample = range(tick(position, 'Review seek'), 0, length, 'Review seek');
     if (player.inspect().state === 'playing') await player.seek(sample);
-    else await player.scrub(sample);
+    else await scrub(sample);
     return present();
   }
 
@@ -338,7 +344,7 @@ export async function openThreePerformanceReview({
     async play() {
       ready();
       const current = player.inspect();
-      if (current.state === 'ended' || current.tick === length) await player.scrub(0);
+      if (current.state === 'ended' || current.tick === length) await scrub(0);
       await player.play();
       return present();
     },
@@ -346,8 +352,7 @@ export async function openThreePerformanceReview({
     async setSpeed(value) {
       ready();
       require(value === 0.5 || value === 1, 'Select normal or half-speed review playback.');
-      if (player.inspect().state === 'ended') await player.scrub(length);
-      await player.setRate(value);
+      if (player.inspect().state !== 'ended') await player.setRate(value);
       speed = value;
       return present();
     },
