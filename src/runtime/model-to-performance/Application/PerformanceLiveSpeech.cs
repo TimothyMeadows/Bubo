@@ -28,7 +28,9 @@ public sealed partial class PerformanceService
 
         cancellation.ThrowIfCancellationRequested();
         var folder = context.StateRoot + "/audio2face/live/" + Guid.NewGuid().ToString("N");
-        Directory.CreateDirectory(workspace.ResolveWrite(folder));
+        var evidenceDirectory = workspace.ResolveWrite(folder);
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(evidenceDirectory);
+        else Directory.CreateDirectory(evidenceDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var started = PerformanceJson.Write(workspace, folder + "/started.json", new
         {
             schemaVersion = "bubo-audio2face-live-attempt/v1", request, selection.Open, open.Ticket,
@@ -45,7 +47,8 @@ public sealed partial class PerformanceService
         string? workerAttempt = null;
         Task? reader = null;
         Task? authorityWatcher = null;
-        Task? monitor = null;
+        Task? readerMonitor = null;
+        Task? workerMonitor = null;
         Action? verifyPlaybackAuthority = null;
         Exception? failure = null;
 
@@ -59,19 +62,26 @@ public sealed partial class PerformanceService
             var remaining = admitted.ExpiresAt - (time ?? TimeProvider.System).GetUtcNow();
             if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("Incremental Audio2Face access expired before opening playback.");
             deadline.CancelAfter(remaining);
-            verifyPlaybackAuthority = admitted.VerifyPlaybackAuthority;
             authorityWatcher = WatchAuthority(admitted.VerifyPlaybackAuthority, retirement.Token);
-            worker = speech.StartLive(input, admitted.Revalidate, reserveToken =>
+            var startedWorker = speech.StartLive(input, admitted.Revalidate, reserveToken =>
             {
                 admitted.Revalidate();
                 return admitted.Speech.Reserve(reserveToken);
             }, retirement.Token);
-            var source = new Audio2FacePacketSource(worker, input, admitted.Channels, admitted.Neutral,
+            worker = startedWorker;
+            workerMonitor = InterruptOnFailure(startedWorker.Completion);
+            verifyPlaybackAuthority = () =>
+            {
+                admitted.VerifyPlaybackAuthority();
+                if (startedWorker.Completion.IsFaulted)
+                    throw new IOException("The owned Audio2Face worker failed.", startedWorker.Completion.Exception);
+            };
+            var source = new Audio2FacePacketSource(startedWorker, input, admitted.Channels, admitted.Neutral,
                 admitted.Limits.FacialCapacity, retirement);
             reader = source.Completion;
-            monitor = InterruptOnFailure(reader);
+            readerMonitor = InterruptOnFailure(reader);
             return new InferredPerformanceTransport(admitted.Ticket, input.Clock, admitted.RigFingerprint,
-                admitted.Channels, admitted.Neutral, worker.PlayableAudio.Samples, admitted.Limits, admitted.ExpiresAt,
+                admitted.Channels, admitted.Neutral, startedWorker.PlayableAudio.Samples, admitted.Limits, admitted.ExpiresAt,
                 source, time, retirement.Token);
         }
 
@@ -115,7 +125,8 @@ public sealed partial class PerformanceService
                 catch (OperationCanceledException) when (retirement.IsCancellationRequested) { }
                 catch (Exception error) { if (failure is null or OperationCanceledException) failure = error; }
             }
-            if (monitor is not null) await monitor;
+            if (readerMonitor is not null) await readerMonitor;
+            if (workerMonitor is not null) await workerMonitor;
             endpointRegistration.Dispose();
             if (worker is not null) Array.Clear(worker.PlayableAudio.Samples);
         }

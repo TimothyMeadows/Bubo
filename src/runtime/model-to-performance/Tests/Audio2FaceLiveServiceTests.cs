@@ -26,7 +26,7 @@ internal static class Audio2FaceLiveServiceTests
         var root = Directory.CreateDirectory(Path.Combine(".bubo", "live-service", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize", "policy" })
+            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -110,6 +110,34 @@ internal static class Audio2FaceLiveServiceTests
 
             check(Status(await client.Require("push-audio", sequence: 1, position: Block, frames: Block)) == "accepted",
                 "the current actor queues its next exact block");
+            if (scenario == "backpressure")
+            {
+                worker.PublishPackets();
+                await worker.ReadSecondPacket.WaitAsync(token);
+                check(!worker.ReadFullWatermark.IsCompleted,
+                    "the idle game leaves more completed callback frames than the negotiated queue can hold");
+                worker.Fail();
+                await worker.Stopping.WaitAsync(token);
+                check(!serving.IsCompleted && !worker.Retired,
+                    "the protected operation waits for retirement even when provider failure follows backpressure");
+                worker.AllowRetirement();
+                // No new game command can drain the saturated callback queue before the pipe retires.
+                check(await client.Ended(), "worker failure interrupts an idle pipe with a saturated callback queue");
+                await Reject(serving, "Synthetic provider failure under backpressure", token);
+                var outcome = ReadOutcome(fixture.Workspace);
+                check(outcome.GetProperty("terminal").GetString() == "failed" && worker.Retired && worker.AudioCleared
+                    && Progress(outcome) == new BufferedPerformanceProgress(new Tick(2 * Block), new Tick(Block), new Tick(401)),
+                    "worker failure under backpressure retains exact progress without delivering more private PCM");
+                if (!OperatingSystem.IsWindows())
+                {
+                    var attempt = Directory.EnumerateDirectories(fixture.Workspace.Resolve("state/audio2face/live")).Single();
+                    var privateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                    check(File.GetUnixFileMode(Path.GetDirectoryName(attempt)!) != privateMode
+                        && File.GetUnixFileMode(attempt) == privateMode,
+                        "the live receipt has an owner-only attempt even under a shared Unix evidence parent");
+                }
+                return;
+            }
             if (scenario is "terms" or "admission" or "oversize" or "policy")
             {
                 await RevokeAuthority(scenario, client, serving, fixture, worker, token, check);
@@ -300,7 +328,14 @@ internal static class Audio2FaceLiveServiceTests
         var speech = new SpeechRequest(wav, authorization, installation, terms, map, Clock, new(Trim), new(Trim + Duration));
         var admission = Save("admission", "rights", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", TaskId,
             "model-to-performance-audio2face-live", true, expiry, speech, rig));
-        var limits = new LivePerformanceLimits(Rate, 1, Duration, Block, 16, 100, 400, 400, 400, Duration,
+        var narrowQueue = scenario == "backpressure";
+        if (narrowQueue && !OperatingSystem.IsWindows())
+        {
+            var parent = Directory.CreateDirectory(workspace.Resolve("state/audio2face/live"));
+            File.SetUnixFileMode(parent.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        }
+        var limits = new LivePerformanceLimits(Rate, 1, Duration, Block, narrowQueue ? 3 : 16, narrowQueue ? 399 : 100, 400, 400, 400, Duration,
             TimeSpan.FromSeconds(20), LiveUnderrun.HoldThenRelease);
         var selection = new Audio2FaceLiveOpen("bubo-audio2face-live-open/v1", true, Ticket, speech, rig, admission, limits);
         var open = Save("open", "input", selection);
@@ -385,6 +420,7 @@ internal static class Audio2FaceLiveServiceTests
         static readonly long[] Ticks = [-267, 0, 267, 533, 800, 1067, 1333, 1600];
         static readonly float[] Weights = [0f, .1f, .4f, .8f, .5f, .3f, .2f];
         readonly TaskCompletionSource publish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource secondPacket = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource fullWatermark = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -398,6 +434,7 @@ internal static class Audio2FaceLiveServiceTests
         public bool AudioCleared => samples is not null && samples.All(value => value == 0);
         public int ClosedVerifications => Volatile.Read(ref closedVerifications);
         public Task Stopping => stopping.Task;
+        public Task ReadSecondPacket => secondPacket.Task;
         public Task ReadFullWatermark => fullWatermark.Task;
         public void PublishPackets() => publish.TrySetResult();
         public void FinishPackets()
@@ -406,6 +443,7 @@ internal static class Audio2FaceLiveServiceTests
             finish.TrySetResult();
         }
         public void AllowRetirement() => retire.TrySetResult();
+        public void Fail() => finish.TrySetException(new InvalidOperationException("Synthetic provider failure under backpressure."));
 
         public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
             CancellationToken cancellation) => throw new InvalidOperationException("Live fixture unexpectedly fell back to offline inference.");
@@ -475,7 +513,11 @@ internal static class Audio2FaceLiveServiceTests
                 fullWatermark.TrySetResult();
                 return null;
             }
-            if (sequence == 1) await publish.Task.WaitAsync(cancellation);
+            if (sequence == 1)
+            {
+                await publish.Task.WaitAsync(cancellation);
+                secondPacket.TrySetResult();
+            }
             var from = sequence == 0 ? 0 : 3;
             var to = sequence == 0 ? 3 : Weights.Length;
             return Bytes(writer =>
