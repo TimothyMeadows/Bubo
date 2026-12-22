@@ -89,6 +89,7 @@ REF_FIELDS = {"path", "sha256"}
 MAX_JSON = 64 * 1024 * 1024
 MAX_ASSET = 8 * 1024 * 1024 * 1024
 MAX_CALLBACK_BYTES = 8 * 1024 * 1024
+AUDIO2FACE_SDK = "1ca0f02535ed774f5dbcd724a31cd486368dc783"
 CONDITIONING_PROFILE = "audio2emotion-v2.2"
 CONDITIONING_RELEASE = "ce1358310179ed7f6b6ea63fe4fa9de5694c1b87"
 CONDITIONING_NETWORK = "92eab06c234b78ee3d5efe4762d0ac198cf39e085f942fe8e1065120e3d411b7"
@@ -539,6 +540,9 @@ def conditioning_input(root, selection, context, installation, *, guard=None, ob
     require_provider_reference(context, reference, "input")
     require(not reference["path"].lower().endswith(".wav"), "A WAV cannot be a conditioning installation descriptor.")
     installed, _ = document(root, reference, 1_048_576, guard=guard, observe=observe)
+    require(installed.get("sdkRevision") == AUDIO2FACE_SDK == installation.get("sdkRevision")
+            and installed.get("target") in ("win-x64", "linux-x64") and installed["target"] == installation.get("target"),
+            "Audio2Face and its conditioner must use the pinned NVIDIA SDK and the same supported target.")
     tool = installed["toolRoot"]
     project_path(root, tool)
     conditioned_root, speech_root = [tuple(os.path.normcase(part) for part in PurePosixPath(name).parts)
@@ -551,7 +555,6 @@ def conditioning_input(root, selection, context, installation, *, guard=None, ob
             "Internal conditioning needs its exact closed installation inventory.")
     require(installed.get("schemaVersion") == "bubo-audio2emotion-installation/v1"
             and installed.get("releaseRevision") == CONDITIONING_RELEASE
-            and installed.get("sdkRevision") == installation["sdkRevision"] and installed.get("target") == installation["target"]
             and installed["model"]["path"] == tool + "/model.json" and installed["license"]["path"] == tool + "/LICENSE"
             and installed["sourceNetwork"] == {"path": tool + "/network.onnx", "sha256": CONDITIONING_NETWORK}
             and all(installed[field] in inventory for field in ("model", "license", "sourceNetwork")),
@@ -1398,7 +1401,7 @@ class Fixtures(unittest.TestCase):
             context = {"task": "fixture", "roots": roots, "references": references}
             dependency = put("tools/face/model.json", b"fixture dependency")
             installation = {"toolRoot": "tools/face", "files": [dependency], "modelId": "fixture",
-                            "sdkRevision": "a" * 40, "target": "win-x64"}
+                            "sdkRevision": AUDIO2FACE_SDK, "target": "win-x64"}
             installed = put("inputs/face.json", installation, "input")
             wav = put("inputs/take.wav", b"synthetic private source fixture", "input")
             grant = {"task": context["task"], "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
@@ -1431,9 +1434,26 @@ class Fixtures(unittest.TestCase):
                                    "wav": wav, "installation": installed, "terms": selection["terms"]}
             claim = put(claim_name, dict(unconditioned_claim, conditioning=choice))
             dispatch = ({"speech": selection, "requestId": "fixture"}, None, context, None)
+            original_open = Path.open
+
+            def watch_open(file, *args, **kwargs):
+                self.assertNotEqual(file, root / wav["path"], "Ineligible conditioning must leave the WAV unopened.")
+                return original_open(file, *args, **kwargs)
+
             with mock.patch.dict(globals(), {"CONDITIONING_NETWORK": inventory["network.onnx"]["sha256"]}):
                 _, recheck = provider_inputs(root, "speech", selection, roots, rehash=True, context=context)
                 recheck()
+                for field, value in (("sdkRevision", "a" * 40), ("target", "win-arm64")):
+                    with self.subTest(matching_invalid_metadata=field):
+                        invalid_face = dict(installation, **{field: value})
+                        invalid_conditioner = dict(conditioning, **{field: value})
+                        invalid_choice = {**choice, "installation": put("inputs/invalid-conditioner-" + field + ".json",
+                                                                       invalid_conditioner, "input")}
+                        invalid_selection = {**selection, "conditioning": invalid_choice,
+                                             "installation": put("inputs/invalid-face-" + field + ".json", invalid_face, "input")}
+                        with mock.patch.object(Path, "open", watch_open), \
+                                self.assertRaisesRegex(ValueError, "pinned NVIDIA SDK and the same supported target"):
+                            provider_inputs(root, "speech", invalid_selection, roots, rehash=True, context=context)
                 self.assertEqual(provider_claim(root, "speech", attempt, dispatch, "b" * 64, selection), claim)
                 receipt = {"conditioning": {**choice, "releaseRevision": CONDITIONING_RELEASE,
                                             "model": conditioning["model"], "sourceNetwork": conditioning["sourceNetwork"]}}
@@ -1447,12 +1467,6 @@ class Fixtures(unittest.TestCase):
                     provider_claim(root, "speech", attempt, dispatch, "b" * 64, selection)
 
                 (root / conditioned_terms["path"]).write_bytes(b"terms withdrawn")
-                original_open = Path.open
-
-                def watch_open(file, *args, **kwargs):
-                    self.assertNotEqual(file, root / wav["path"], "A withdrawn scope must leave the WAV unopened.")
-                    return original_open(file, *args, **kwargs)
-
                 with mock.patch.object(Path, "open", watch_open), self.assertRaisesRegex(ValueError, "conditioner-terms"):
                     provider_inputs(root, "speech", selection, roots, rehash=True, context=context)
 
