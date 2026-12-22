@@ -12,7 +12,7 @@ internal sealed class GrowingWaveDescriptor(string path)
         {
             if (++LengthChecks == 2)
             {
-                using var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                using var writer = new FileStream(Name, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
                 writer.WriteByte(0);
             }
             return base.Length;
