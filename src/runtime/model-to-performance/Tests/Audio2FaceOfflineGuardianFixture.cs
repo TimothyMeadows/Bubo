@@ -332,6 +332,8 @@ internal static class Audio2FaceOfflineGuardianFixture
             {
                 if (mode.StartsWith("native-live-", StringComparison.Ordinal))
                     await speech.StartLive(input, () => { }, Reserve, safety.Token).Completion;
+                else if (mode is "native-wrong-installation" or "native-wrong-map")
+                    await speech.Generate(input, Reserve, safety.Token);
                 else
                     await speech.Generate(input, () => { }, Reserve, safety.Token);
             }
