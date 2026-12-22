@@ -529,7 +529,7 @@ internal static class Audio2FaceLiveServiceTests
         public void AllowReservation() => reservation.TrySetResult();
         public void Fail() => finish.TrySetException(new InvalidOperationException("Synthetic provider failure under backpressure."));
 
-        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
             CancellationToken cancellation) => throw new InvalidOperationException("Live fixture unexpectedly fell back to offline inference.");
 
         public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,

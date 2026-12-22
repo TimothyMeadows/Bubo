@@ -16,10 +16,10 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     internal sealed record PreparedSpeech(HostNativeProcess Runner, FileIdentity[] Closure, string Directory,
         FileIdentity Pcm, int ProviderSampleCount, DecodedWave? PlayableAudio);
 
-    public async Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+    public async Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation)
     {
-        var prepared = Prepare(input, keepPlayableAudio: false, cancellation);
+        var prepared = Prepare(input, keepPlayableAudio: false, cancellation, revalidate);
         var resultPath = input.Attempt + "/result.bin";
         await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation);
         using var stream = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(resultPath), requireSingleLink: true);
@@ -72,7 +72,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         }
     }
 
-    PreparedSpeech Prepare(SpeechNativeInput input, bool keepPlayableAudio, CancellationToken cancellation, Action? revalidate = null)
+    PreparedSpeech Prepare(SpeechNativeInput input, bool keepPlayableAudio, CancellationToken cancellation, Action revalidate)
     {
         var install = input.Installation;
         var runner = new HostNativeProcess(host, new NativeProcess());
@@ -86,11 +86,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var directory = workspace.ResolveWrite(input.Attempt);
         if (Directory.Exists(directory)) throw new InvalidOperationException("The private Audio2Face attempt already exists.");
         var wavePath = workspace.Resolve(input.Wav.Path);
-        DecodedWave decoded;
-        revalidate?.Invoke();
-        using (var wave = NativePerformanceDirectoryMover.OpenPhysicalReadFile(wavePath, requireSingleLink: true))
-            decoded = DecodeOwnedWave(wave, input.Wav.Sha256, input.PlayableStart.Value, input.PlayableEnd.Value,
-                host.MaxPrivateBytes, cancellation, revalidate);
+        var decoded = ReadAuthorizedWave(() => NativePerformanceDirectoryMover.OpenPhysicalReadFile(wavePath, requireSingleLink: true),
+            input.Wav.Sha256, input.PlayableStart.Value, input.PlayableEnd.Value, host.MaxPrivateBytes, cancellation, revalidate);
         try
         {
             if (decoded.Rate != input.Clock.Rate || decoded.Samples.LongLength != input.Clock.Length.Value
@@ -98,12 +95,14 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
                 throw new InvalidOperationException("The decoded WAV differs from the approved playable clock or live mono layout.");
             if (!decoded.Samples.Any(sample => Math.Abs(sample) > 0.00001f))
                 throw new InvalidOperationException("The selected speech take is silent.");
+            revalidate();
             var pcm = PcmWave.Resample(decoded, install.SamplingRate, cancellation);
             try
             {
+                revalidate();
                 CreateAttemptDirectory(directory);
                 var pcmPath = input.Attempt + "/audio.pcm";
-                var recordedPcm = WriteOwnedPcm(workspace.ResolveWrite(pcmPath), pcmPath, install.SamplingRate, pcm);
+                var recordedPcm = WriteOwnedPcm(workspace.ResolveWrite(pcmPath), pcmPath, install.SamplingRate, pcm, cancellation, revalidate);
                 if (!keepPlayableAudio) Array.Clear(decoded.Samples);
                 return new PreparedSpeech(runner, closure, directory, recordedPcm, pcm.Length, keepPlayableAudio ? decoded : null);
             }
@@ -120,6 +119,16 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         CancellationToken cancellation, Action? revalidate = null) =>
         PcmWave.DecodeAuthenticated(wave, sha256, start, end, memoryBudget, cancellation, revalidate);
 
+    internal static DecodedWave ReadAuthorizedWave(Func<Stream> open, string sha256, long start, long end,
+        long? memoryBudget, CancellationToken cancellation, Action revalidate)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        revalidate();
+        using var wave = open();
+        revalidate();
+        return DecodeOwnedWave(wave, sha256, start, end, memoryBudget, cancellation, revalidate);
+    }
+
     static bool ReadExactSnapshot(Stream input, byte[] bytes, CancellationToken cancellation)
     {
         for (var offset = 0; offset < bytes.Length;)
@@ -134,15 +143,20 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 
     internal static void CreateAttemptDirectory(string directory) => PrivateAttemptDirectory.Create(directory);
 
-    internal static FileIdentity WriteOwnedPcm(string outputPath, string relative, int rate, float[] pcm)
+    internal static FileIdentity WriteOwnedPcm(string outputPath, string relative, int rate, float[] pcm,
+        CancellationToken cancellation = default, Action? revalidate = null)
     {
+        cancellation.ThrowIfCancellationRequested();
+        revalidate?.Invoke();
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         using var output = new FileStream(outputPath, options);
         using var hash = SHA256.Create();
         using var hashing = new CryptoStream(output, hash, CryptoStreamMode.Write, leaveOpen: true);
         using var buffered = new BufferedStream(hashing, 64 * 1024);
-        Audio2FaceTrack.WritePcm(buffered, rate, pcm);
+        cancellation.ThrowIfCancellationRequested();
+        revalidate?.Invoke();
+        Audio2FaceTrack.WritePcm(buffered, rate, pcm, cancellation);
         buffered.Flush();
         hashing.FlushFinalBlock();
         output.Flush(flushToDisk: true);

@@ -13,7 +13,7 @@ public sealed partial class PerformanceService
         var selection = request.Speech!;
         var admitted = AdmitSpeech(selection, request.RequestId, cancellation);
         var input = admitted.Input;
-        var projection = await speech.Generate(input, admitted.Reserve, cancellation);
+        var projection = await speech.Generate(input, () => admitted.VerifyPlaybackAuthority(cancellation), admitted.Reserve, cancellation);
         admitted.Revalidate(cancellation);
         var track = PerformanceJson.Write(workspace, input.Attempt + "/speech-track.json", projection.Track);
         var evidence = PerformanceJson.Write(workspace, input.Attempt + "/receipt.json", new

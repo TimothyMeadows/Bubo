@@ -21,16 +21,21 @@ public static class Audio2FaceTrack
     public const int MaximumOutputBytes = 8 * 1024 * 1024;
     static readonly UTF8Encoding Utf8 = new(false, true);
 
-    public static void WritePcm(Stream output, int rate, float[] samples)
+    public static void WritePcm(Stream output, int rate, float[] samples) => WritePcm(output, rate, samples, default);
+
+    public static void WritePcm(Stream output, int rate, float[] samples, CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (rate is < 8000 or > 96000 || samples.Length < 1 || samples.Length > rate * PcmWave.MaximumSeconds)
             throw new InvalidOperationException("PCM worker packet length or rate is unsupported.");
         using var writer = new BinaryWriter(output, Encoding.ASCII, leaveOpen: true);
         writer.Write("BUBOPCM1"u8);
         writer.Write(rate);
         writer.Write(samples.Length);
-        foreach (var sample in samples)
+        for (var index = 0; index < samples.Length; index++)
         {
+            if ((index & 4095) == 0) cancellation.ThrowIfCancellationRequested();
+            var sample = samples[index];
             if (!float.IsFinite(sample) || Math.Abs(sample) > 1) throw new InvalidOperationException("Invalid PCM worker sample.");
             writer.Write(sample);
         }
@@ -70,7 +75,8 @@ public static class Audio2FaceTrack
         for (var frame = 0; frame < count; frame++)
         {
             if ((frame & 127) == 0) cancellation.ThrowIfCancellationRequested();
-            var position = timing.Accept(reader.ReadInt64(), reader.ReadInt64());
+            var start = reader.ReadInt64();
+            var position = timing.Accept(start, reader.ReadInt64());
             for (var channel = 0; channel < width; channel++)
             {
                 var value = ReadWeight(reader);
@@ -78,7 +84,7 @@ public static class Audio2FaceTrack
                 if (++emittedKeys > Mixer.MaximumKeys)
                     throw new InvalidOperationException("Audio2Face generated more than the supported composition source key budget.");
                 var bound = ProjectWeight(target.Binding, value);
-                if (position >= 0 && HasMotion(target.Binding, bound)) measuredMotion = true;
+                if (start >= 0 && start < format.SampleCount && HasMotion(target.Binding, bound)) measuredMotion = true;
                 target.Keys.Add(new(new Tick(position), bound));
             }
         }

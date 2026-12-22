@@ -459,7 +459,7 @@ internal static class GnmDispatchFixtures
             => executable is null ? this : Owned = new GnmOwnedProcessFixture(host, executable);
         public string VerifyBundle() => throw new InvalidOperationException("The GNM fixture never runs Blender.");
         public Task Run(string executable, string jobPath, string logPath, CancellationToken cancellation) => throw new InvalidOperationException("The GNM fixture never runs Blender.");
-        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve, CancellationToken cancellation)
             => throw new InvalidOperationException("The GNM fixture never runs Audio2Face.");
 
         public async Task<GnmWorkerResult> Generate(GnmNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)

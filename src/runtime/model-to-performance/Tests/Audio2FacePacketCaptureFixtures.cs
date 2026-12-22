@@ -15,6 +15,7 @@ static class Audio2FacePacketCaptureFixtures
         try
         {
             VerifyOwnedWave(root.FullName, check);
+            VerifyOfflineCallbackBoundaries(check);
             var shared = Directory.CreateDirectory(Path.Combine(root.FullName, "shared")).FullName;
             const UnixFileMode ownerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             const UnixFileMode ownerDirectory = ownerFile | UnixFileMode.UserExecute;
@@ -78,6 +79,56 @@ static class Audio2FacePacketCaptureFixtures
             await Reject(() => attempt.VerifyClosed(2, default), "retained physical Audio2Face packet directory", check);
         }
         finally { root.Delete(recursive: true); }
+    }
+
+    static void VerifyOfflineCallbackBoundaries(Action<bool, string> check)
+    {
+        static MemoryStream Packet(long[] positions, long moving)
+        {
+            var output = new MemoryStream();
+            using var writer = new BinaryWriter(output, System.Text.Encoding.UTF8, leaveOpen: true);
+            writer.Write("BUBOA2F1"u8);
+            writer.Write(48_000);
+            writer.Write(60);
+            writer.Write(1);
+            writer.Write(4800);
+            writer.Write(1);
+            writer.Write(positions.Length - 1);
+            writer.Write((byte)0);
+            writer.Write((byte)3);
+            writer.Write("Jaw"u8);
+            for (var index = 0; index < positions.Length - 1; index++)
+            {
+                writer.Write(positions[index]);
+                writer.Write(positions[index + 1]);
+                writer.Write(positions[index] == moving ? 1f : 0f);
+            }
+            output.Position = 0;
+            return output;
+        }
+
+        var clock = new Clock(16_000, new Tick(1600));
+        var map = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "Jaw", "jaw", 0)]);
+        foreach (var (positions, moving) in new (long[], long)[]
+        {
+            ([-1, 799, 1599, 2399, 3199, 3999, 4799, 4800], -1),
+            ([0, 800, 1600, 2400, 3200, 4000, 4800, 4801], 4800),
+            ([0, 800, 1600, 2400, 3200, 4000, 4801, 4900], 4801)
+        })
+        {
+            using var packet = Packet(positions, moving);
+            try
+            {
+                _ = Audio2FaceTrack.Decode(packet, clock, 48_000, 4800, map);
+                throw new Exception("Expected raw provider motion outside the approved half-open interval to be rejected.");
+            }
+            catch (InvalidOperationException error) when (error.Message.Contains("measurable articulation", StringComparison.Ordinal))
+            { check(true, "offline speech cannot count raw sample " + moving + " as measured even when it rounds into the master interval"); }
+        }
+        using var measured = Packet([-1, 799, 1599, 2399, 3199, 3999, 4799, 4800], 4799);
+        var projected = Audio2FaceTrack.Decode(measured, clock, 48_000, 4800, map);
+        check(projected.Track.Channels[0].Keys[^1] == new TrackKey(new Tick(1600), 1),
+            "offline speech preserves a real in-range provider callback that rounds to the master endpoint");
     }
 
     internal static void VerifyOwnedCallbacks(byte[] packet, Audio2FaceMap map, Action<bool, string> check)
@@ -146,6 +197,40 @@ static class Audio2FacePacketCaptureFixtures
         var digest = Convert.ToHexStringLower(SHA256.HashData(original));
         var file = Path.Combine(root, "audio.wav");
         File.WriteAllBytes(file, original);
+        var authorized = true;
+        var opens = 0;
+        void Revalidate()
+        {
+            if (!authorized) throw new InvalidOperationException("Offline speech source grant was withdrawn.");
+        }
+        Stream Open()
+        {
+            opens++;
+            return NativePerformanceDirectoryMover.OpenSingleLinkInput(file);
+        }
+        Revalidate();
+        // Withdrawal can occur before the installation closure has finished verifying.
+        authorized = false;
+        try
+        {
+            _ = Audio2FaceSpeech.ReadAuthorizedWave(Open, digest, 0, 1, null, default, Revalidate);
+            throw new Exception("Expected the revoked offline grant to prevent opening the WAV.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("grant was withdrawn", StringComparison.Ordinal))
+        { check(opens == 0, "offline waveform preparation rechecks withdrawn rights before opening the original WAV"); }
+
+        var rejectedPcm = Path.Combine(root, "revoked-speech.pcm");
+        try
+        {
+            _ = Audio2FaceSpeech.WriteOwnedPcm(rejectedPcm, "revoked-speech.pcm", 16_000, [.5f], default, Revalidate);
+            throw new Exception("Expected the revoked offline grant to prevent writing PCM.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("grant was withdrawn", StringComparison.Ordinal))
+        { check(!File.Exists(rejectedPcm), "offline preparation does not create a private PCM packet after the exact grant is withdrawn"); }
+
+        authorized = true;
+        var allowed = Audio2FaceSpeech.ReadAuthorizedWave(Open, digest, 0, 1, null, default, Revalidate);
+        check(opens == 1 && allowed.Samples.SequenceEqual([.5f]), "current offline authorization opens the exact physical WAV and decodes its authenticated bytes");
         using (var wave = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         {
             var result = Audio2FaceSpeech.DecodeOwnedWave(wave, digest, 0, 1, original.Length + sizeof(float), default,

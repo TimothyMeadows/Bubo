@@ -166,7 +166,7 @@ internal static class RigPublicationTests
 
     sealed class RejectProviders : IPerformanceSpeech
     {
-        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
             CancellationToken cancellation) => throw new InvalidOperationException("No speech process is supplied by this fixture.");
     }
 }
