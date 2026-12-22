@@ -40,11 +40,11 @@ public sealed partial class PerformanceService
         PerformanceJson.ValidateIdentity(selection.Wav);
         if (!selection.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Audio2Face speech expects the exact authorized WAV take.");
-        var grant = ReadAuthorization(selection.Authorization, selection.Wav);
+        var grant = ReadAuthorization(selection.Authorization, selection.Wav, cancellation);
         if (grant.Scope != "speech-analysis")
             throw new InvalidOperationException("Audio2Face requires current speech-analysis rights for the exact WAV take.");
-        var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms);
-        var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144);
+        var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms, cancellation);
+        var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144, cancellation: cancellation);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
         void CheckRights()
         {
@@ -55,23 +55,22 @@ public sealed partial class PerformanceService
         }
         void Fresh()
         {
-            CheckRights();
-            context.ValidateFresh();
+            VerifyPlaybackAuthority();
+            context.VerifyBoundedReference(selection.Wav.Path, "input", selection.Wav.Sha256, PcmWave.MaximumBytes,
+                cancellation, minimumBytes: 44);
+            context.ValidateFresh(cancellation);
             CheckRights();
         }
         void VerifyPlaybackAuthority()
         {
             CheckRights();
-            context.VerifyContextIdentity();
+            context.VerifyContextIdentity(cancellation);
             foreach (var policy in context.References.Where(reference => reference.Kind == "policy"))
                 context.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, cancellation);
             context.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, cancellation);
             context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, cancellation);
             CheckRights();
         }
-        CheckRights();
-        if (context.HashReference(selection.Wav.Path, "input") != selection.Wav.Sha256)
-            throw new InvalidOperationException("Audio2Face requires the exact registered WAV take.");
         Fresh();
         var id = Guid.NewGuid().ToString("N");
         var attempt = context.StateRoot + "/audio2face/attempts/" + id;
@@ -103,14 +102,15 @@ public sealed partial class PerformanceService
             Fresh, VerifyPlaybackAuthority, Reserve);
     }
 
-    (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef)
+    (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef,
+        CancellationToken cancellation = default)
     {
-        var install = Registered<SpeechInstallation>(installation, "input", 1_048_576);
+        var install = Registered<SpeechInstallation>(installation, "input", 1_048_576, cancellation: cancellation);
         if (install.SchemaVersion != "bubo-audio2face-installation/v1" || install.SdkRevision != SdkRevision
             || install.Profile != "regression" || !PerformanceRequests.Id().IsMatch(install.ModelId)
             || install.SamplingRate is < 8000 or > 96000)
             throw new InvalidOperationException("Select an explicitly registered exact pinned regression installation.");
-        var terms = Registered<SpeechTerms>(termsRef, "rights", 65_536);
+        var terms = Registered<SpeechTerms>(termsRef, "rights", 65_536, cancellation: cancellation);
         if (terms.SchemaVersion != "bubo-audio2face-terms/v1" || terms.Installation != installation
             || terms.Task != context.TaskId || terms.ModelId != install.ModelId || !terms.Authorized
             || terms.Purpose != "local-audio2face-inference" || terms.MaximumAttempts is < 1 or > 16

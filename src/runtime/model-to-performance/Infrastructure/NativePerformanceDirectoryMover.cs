@@ -164,6 +164,8 @@ public sealed partial class NativePerformanceDirectoryMover : IPerformanceDirect
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
+    public static Stream OpenSingleLinkInput(string source) => OpenPhysicalReadFile(source, requireSingleLink: true);
+
     internal static FileStream OpenPhysicalReadFile(string source, Action<string>? beforePhysicalOpen = null,
         bool requireSingleLink = false)
     {

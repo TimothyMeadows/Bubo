@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -26,6 +27,10 @@ public sealed class HostExecutionContext
     readonly string[] toolRoots;
     readonly Dictionary<string, HostFileReference> references;
     readonly Dictionary<string, HostFileReference> tools;
+    readonly ReferenceVerification? verification;
+
+    public sealed record ReferenceVerification(long MaximumBytes, Func<string, Stream> OpenFile,
+        Predicate<HostFileReference> DeferUntilAuthorized);
 
     public string Root { get; }
     public string TaskId { get; }
@@ -52,22 +57,29 @@ public sealed class HostExecutionContext
     public IReadOnlyList<HostFileReference> Tools { get; }
     public IReadOnlyList<string> ToolRoots => System.Array.AsReadOnly(toolRoots);
 
-    public static HostExecutionContext Load(string projectRoot, string contextPath)
+    public static HostExecutionContext Load(string projectRoot, string contextPath) => Load(projectRoot, contextPath, null, default);
+
+    public static HostExecutionContext Load(string projectRoot, string contextPath, ReferenceVerification? verification,
+        CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
+        if (verification is not null) ArgumentOutOfRangeException.ThrowIfNegativeOrZero(verification.MaximumBytes);
         var root = CanonicalRoot(projectRoot);
         var relative = ProjectRelative(root, contextPath);
         var full = Full(root, relative);
         CheckComponents(full, false);
-        var bytes = ReadBounded(full);
+        var bytes = ReadBounded(full, cancellation);
         using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 64 });
         RejectDuplicateProperties(document.RootElement);
         var value = JsonNode.Parse(bytes, documentOptions: new JsonDocumentOptions { MaxDepth = 64 }) as JsonObject
             ?? throw Invalid("Host context must be a JSON object");
-        return new HostExecutionContext(root, relative, Digest(bytes), value);
+        return new HostExecutionContext(root, relative, Digest(bytes), value, verification, cancellation);
     }
 
-    HostExecutionContext(string root, string contextPath, string contextHash, JsonObject value)
+    HostExecutionContext(string root, string contextPath, string contextHash, JsonObject value,
+        ReferenceVerification? verification, CancellationToken cancellation)
     {
+        this.verification = verification;
         Root = root;
         ContextPath = contextPath;
         ContextSha256 = contextHash;
@@ -212,62 +224,61 @@ public sealed class HostExecutionContext
         if (MediaOnly && AllowPromotion)
             throw Invalid("Media execution cannot grant asset promotion; use separate reviewed host acceptance");
 
-        ValidateFresh();
+        ValidateFresh(cancellation);
         foreach (var tool in tools.Values)
-            VerifyFile(tool.Path, tool.Sha256, "Registered tool");
+            VerifyFile(tool.Path, tool.Sha256, "Registered tool", cancellation);
     }
 
-    /// <summary>Check the originally loaded identities; never reload changed expectations.</summary>
-    public void ValidateFresh()
+    /// <summary>Check originally loaded identities; deferred private inputs require explicit verification.</summary>
+    public void ValidateFresh(CancellationToken cancellation = default)
     {
-        VerifyContextIdentity();
+        VerifyContextIdentity(cancellation);
         foreach (var reference in references.Values)
-            VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference");
+            if (verification is null || !verification.DeferUntilAuthorized(reference))
+                VerifyReference(reference, cancellation);
     }
 
     /// <summary>Verify the protected authority document without rescanning its referenced inputs.</summary>
-    public void VerifyContextIdentity()
+    public void VerifyContextIdentity(CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         CheckComponents(Root, false);
         var context = Full(Root, ContextPath);
         CheckComponents(context, false);
-        if (Digest(ReadBounded(context)) != ContextSha256)
+        if (Digest(ReadBounded(context, cancellation)) != ContextSha256)
             throw Invalid("Host context hash changed; refresh affected evidence explicitly");
     }
 
     public void RequireReference(string path, string? kind = null) => _ = HashReference(path, kind);
 
     /// <summary>Verify an exact registered reference and return the admitted byte identity.</summary>
-    public string HashReference(string path, string? kind = null)
+    public string HashReference(string path, string? kind = null, CancellationToken cancellation = default,
+        long maximumBytes = long.MaxValue)
     {
         var relative = ProjectRelative(Root, path);
         if (!references.TryGetValue(relative, out var reference) || (kind is not null && reference.Kind != kind))
             throw Invalid("A matching registered host reference is required");
-        return VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference");
+        return VerifyReference(reference, cancellation, maximumBytes);
     }
 
     /// <summary>Verify one previously admitted small metadata file without rescanning other inputs.</summary>
-    public void VerifyBoundedReference(string path, string kind, string expected, int maximumBytes,
-        CancellationToken cancellation = default)
+    public void VerifyBoundedReference(string path, string kind, string expected, long maximumBytes,
+        CancellationToken cancellation = default, long minimumBytes = 1)
     {
         cancellation.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumBytes, MaximumContextBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(minimumBytes);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(minimumBytes, maximumBytes);
         var relative = ProjectRelative(Root, path);
         if (!references.TryGetValue(relative, out var reference) || reference.Kind != kind || reference.Sha256 != expected)
             throw Invalid("A matching registered host reference is required");
-        var full = Full(Root, reference.Path);
-        CheckComponents(full, false);
-        using var stream = File.OpenRead(full);
-        var length = stream.Length;
-        if (length < 1 || length > maximumBytes) throw Invalid("Host metadata exceeds its verified byte bound");
-        var bytes = new byte[(int)length];
-        stream.ReadExactly(bytes);
-        cancellation.ThrowIfCancellationRequested();
-        if (stream.ReadByte() != -1 || Digest(bytes) != expected)
-            throw Invalid("Host reference hash changed; refresh affected evidence explicitly");
-        cancellation.ThrowIfCancellationRequested();
+        VerifyReference(reference, cancellation, maximumBytes, minimumBytes);
     }
+
+    string VerifyReference(HostFileReference reference, CancellationToken cancellation,
+        long maximumBytes = long.MaxValue, long minimumBytes = 0) =>
+        VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference", cancellation,
+            Math.Min(maximumBytes, verification?.MaximumBytes ?? long.MaxValue), minimumBytes, verification?.OpenFile);
 
     public void EnsureReadAllowed(string path) => _ = ResolveReadPath(path);
 
@@ -471,19 +482,46 @@ public sealed class HostExecutionContext
         }
     }
 
-    static string VerifyFile(string path, string expected, string label)
+    static string VerifyFile(string path, string expected, string label, CancellationToken cancellation = default,
+        long maximumBytes = long.MaxValue, long minimumBytes = 0, Func<string, Stream>? open = null)
     {
+        cancellation.ThrowIfCancellationRequested();
         CheckComponents(path, false);
         if (!File.Exists(path))
             throw Invalid(label + " is missing or is not a regular file");
-        using var stream = File.OpenRead(path);
-        var observed = Convert.ToHexStringLower(SHA256.HashData(stream));
+        using var stream = open is null ? File.OpenRead(path) : open(path);
+        var length = stream.Length;
+        if (length < minimumBytes || length > maximumBytes)
+            throw Invalid(label + " size is outside its verified byte bounds");
+        var observed = HashFileSnapshot(stream, length, cancellation);
         if (observed != expected)
             throw Invalid(label + " hash changed; refresh affected evidence explicitly");
         return observed;
     }
 
-    static byte[] ReadBounded(string path)
+    static string HashFileSnapshot(Stream stream, long length, CancellationToken cancellation)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var data = ArrayPool<byte>.Shared.Rent(65_536);
+        try
+        {
+            for (var remaining = length; remaining > 0;)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var block = data.AsSpan(0, (int)Math.Min(data.Length, remaining));
+                stream.ReadExactly(block);
+                hash.AppendData(block);
+                remaining -= block.Length;
+            }
+            cancellation.ThrowIfCancellationRequested();
+            if (stream.ReadByte() != -1) throw Invalid("Host reference changed size during verification");
+            cancellation.ThrowIfCancellationRequested();
+            return Convert.ToHexStringLower(hash.GetHashAndReset());
+        }
+        finally { ArrayPool<byte>.Shared.Return(data, clearArray: true); }
+    }
+
+    static byte[] ReadBounded(string path, CancellationToken cancellation = default)
     {
         using var stream = File.OpenRead(path);
         var initialLength = stream.Length;
@@ -494,6 +532,7 @@ public sealed class HostExecutionContext
         int count;
         while ((count = stream.Read(chunk, 0, Math.Min(chunk.Length, MaximumContextBytes + 1 - (int)buffer.Length))) > 0)
         {
+            cancellation.ThrowIfCancellationRequested();
             buffer.Write(chunk, 0, count);
             if (buffer.Length > MaximumContextBytes)
                 throw Invalid("Host context exceeds the 8 MiB JSON bound");

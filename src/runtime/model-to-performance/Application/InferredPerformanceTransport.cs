@@ -37,7 +37,7 @@ internal sealed class InferredPerformanceTransport : ILocalPerformanceTransport
     BufferedFaceFrame? preroll, pendingFace;
     long written, offered, acceptedMaster, solverRead, handed, presented, nextSequence;
     long lastObservedFace = long.MinValue, lastQueuedFace = -1;
-    bool flushed, inputCompleted, sourceEnded, closed, retired;
+    bool flushed, inputCompleted, sourceEnded, closed, retired, queuedDerivedOrigin;
     int sourceReleased;
 
     // Ownership of pcm and source transfers on successful construction.
@@ -103,11 +103,15 @@ internal sealed class InferredPerformanceTransport : ILocalPerformanceTransport
         var maximumProviderGap = (providerRate + regressionFramesPerSecond - 1) / regressionFramesPerSecond + 1;
         var maximumMasterGap = ((long)maximumProviderGap * clock.Rate + providerRate - 1) / providerRate;
 
-        // The initial synthetic pose can replace a raw frame inside MinimumFaceInterval.
+        // A synthetic origin can precede a measured callback at tick one. Allow
+        // a slot for that boundary in addition to every pose needed for look-ahead.
+        var threshold = Math.Min(limits.LookAhead, clock.Length.Value);
+        var startupFrames = 2 + (threshold - 1 + minimumMasterSpacing - 1) / minimumMasterSpacing;
+        if (limits.FacialCapacity < startupFrames)
+            throw new InvalidOperationException("The facial ring cannot retain the derived origin and measured startup frames.");
         // Before audio drains, the ring must admit the full input block containing the
         // first usable face at or after look-ahead, including the worst provider gap.
-        var firstUsableFace = Math.Max(limits.LookAhead, limits.MinimumFaceInterval);
-        var startupBlockEnd = Math.Min(clock.Length.Value, firstUsableFace + maximumMasterGap - 1 + limits.MaximumBlock - 1);
+        var startupBlockEnd = Math.Min(clock.Length.Value, threshold + maximumMasterGap - 1 + limits.MaximumBlock - 1);
         if (limits.Capacity < startupBlockEnd)
             throw new InvalidOperationException("The audio ring cannot admit the startup block at the Audio2Face cadence. Increase the audio ring capacity.");
     }
@@ -347,27 +351,25 @@ internal sealed class InferredPerformanceTransport : ILocalPerformanceTransport
                 for (var index = 0; index < zero.Length; index++)
                     zero[index] = (float)(earlier.Values[index] + (zero[index] - earlier.Values[index]) * phase);
             }
-            var admitted = QueueFace(0, zero);
-            Array.Clear(zero);
-            if (!admitted) return false;
-            // An artificial zero can land immediately before the first observed frame.
-            // The derived sample already preserves onset without exceeding the face rate bound.
-            if (tick < limits.MinimumFaceInterval && tick != pcm.LongLength)
+            try
             {
-                ClearPendingFace();
-                return true;
+                if (!AcceptFace(session.PushDerivedFaceOrigin(ticket.Session, ticket.Generation, zero), 0)) return false;
+                queuedDerivedOrigin = true;
             }
+            finally { Array.Clear(zero); }
         }
-        if (!QueueFace(tick, frame.Values)) return false;
+        if (lastQueuedFace >= 0 && !queuedDerivedOrigin && tick - lastQueuedFace < limits.MinimumFaceInterval
+            && tick != pcm.LongLength)
+            throw new InvalidDataException("Inferred facial timing exceeds the admitted presentation frame rate.");
+        if (!AcceptFace(session.PushFace(ticket.Session, ticket.Generation, tick, frame.Values), tick)) return false;
+        queuedDerivedOrigin = false;
         ClearPendingFace();
         return true;
     }
 
-    bool QueueFace(long tick, ReadOnlySpan<float> values)
+    bool AcceptFace(LiveInputResult result, long tick)
     {
-        if (lastQueuedFace >= 0 && tick - lastQueuedFace < limits.MinimumFaceInterval && tick != pcm.LongLength)
-            throw new InvalidDataException("Inferred facial timing exceeds the admitted presentation frame rate.");
-        switch (session.PushFace(ticket.Session, ticket.Generation, tick, values))
+        switch (result)
         {
             case LiveInputResult.Accepted:
                 lastQueuedFace = tick;

@@ -129,7 +129,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             if (engine[field] is not JsonValue value || !value.TryGetValue<string>(out var hash) || !Mixer.IsDigest(hash))
                 throw new InvalidOperationException("Performance requires a current resolved engine " + field + ".");
         cancellation.ThrowIfCancellationRequested();
-        var registered = context.HashReference(requestPath, "input");
+        var registered = context.HashReference(requestPath, "input", cancellation, 65_536);
         var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestPath, 65_536, PerformanceRequests.ValidateShape);
         if (request.Identity.Sha256 != registered)
             throw new InvalidOperationException("Performance dispatch request changed after protected admission.");
@@ -314,22 +314,22 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         return new Inputs(recipe, rig, sources, grants);
     }
 
-    InputAuthorization ReadAuthorization(FileIdentity reference, FileIdentity source)
+    InputAuthorization ReadAuthorization(FileIdentity reference, FileIdentity source, CancellationToken cancellation = default)
     {
         // Host admission already admits and checks both rights/consent references. Verify the
         // exact bytes, then require the kind corresponding to the scope before opening the track.
         PerformanceJson.ValidateIdentity(reference);
-        if (context.HashReference(reference.Path) != reference.Sha256)
+        if (context.HashReference(reference.Path, cancellation: cancellation, maximumBytes: 65_536) != reference.Sha256)
             throw new InvalidOperationException("Performance authorization differs from its registered host reference.");
         var value = PerformanceJson.Load<InputAuthorization>(workspace, reference, 65_536).Value;
         if (value.SchemaVersion != "bubo-performance-input-authorization/v1" || value.Task != context.TaskId
             || value.Purpose != "model-to-performance" || value.Source != source || !value.Authorized)
             throw new InvalidOperationException("Performance source authorization does not bind the exact task, use and input.");
-        context.RequireReference(reference.Path, value.Scope switch
+        context.VerifyBoundedReference(reference.Path, value.Scope switch
         {
             "capture-retarget" => "consent", "speech-animation" or "speech-analysis" or "rig-authoring" => "rights",
             _ => throw new InvalidOperationException("Unsupported performance source use scope.")
-        });
+        }, reference.Sha256, 65_536, cancellation);
         RequireUnexpired(value);
         return value;
     }
@@ -347,10 +347,10 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     }
 
     T Registered<T>(FileIdentity reference, string kind, int maximum = PerformanceJson.MaximumBytes,
-        Action<JsonElement>? validateShape = null)
+        Action<JsonElement>? validateShape = null, CancellationToken cancellation = default)
     {
         PerformanceJson.ValidateIdentity(reference);
-        if (context.HashReference(reference.Path, kind) != reference.Sha256)
+        if (context.HashReference(reference.Path, kind, cancellation, maximum) != reference.Sha256)
             throw new InvalidOperationException("Performance reference digest changed: " + reference.Path);
         return PerformanceJson.Load<T>(workspace, reference, maximum, validateShape).Value;
     }

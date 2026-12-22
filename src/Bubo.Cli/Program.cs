@@ -50,7 +50,9 @@ try
     }
     ValidateOperation(workflow, operation, options);
     var root = options.GetValueOrDefault("root") ?? throw new InvalidOperationException("Explicit --root required");
-    var context = HostExecutionContext.Load(root, options.GetValueOrDefault("host-context") ?? throw new InvalidOperationException("Explicit --host-context required"));
+    var contextPath = options.GetValueOrDefault("host-context") ?? throw new InvalidOperationException("Explicit --host-context required");
+    var context = workflow == "model-to-performance" && operation is "speech" or "stream"
+        ? LoadPerformanceAudioContext(root, contextPath) : HostExecutionContext.Load(root, contextPath);
     if (context.InspectionOnly && workflow != "blender-inspection")
         throw new InvalidOperationException("Inspection-only context cannot execute an asset workflow");
     if (context.MediaOnly && workflow != "media")
@@ -291,6 +293,23 @@ catch (Exception error)
     if (error is Bubo.Schematic.Domain.DesignValidationException invalidDesign) failure["validation"] = JsonSerializer.SerializeToNode(invalidDesign.Report, Workspace.Json);
     resultOutput.WriteLine(failure.ToJsonString(Workspace.Json));
     return 1;
+}
+
+static HostExecutionContext LoadPerformanceAudioContext(string root, string path)
+{
+    using var cancellation = new CancellationTokenSource();
+    ConsoleCancelEventHandler cancel = (_, args) => { args.Cancel = true; cancellation.Cancel(); };
+    Console.CancelKeyPress += cancel;
+    try
+    {
+        var physicalOpen = OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
+        var verification = new HostExecutionContext.ReferenceVerification(Bubo.Performance.Domain.PcmWave.MaximumBytes,
+            file => physicalOpen && file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
+                ? NativePerformanceDirectoryMover.OpenSingleLinkInput(file) : File.OpenRead(file),
+            reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+        return HostExecutionContext.Load(root, path, verification, cancellation.Token);
+    }
+    finally { Console.CancelKeyPress -= cancel; }
 }
 
 static Dictionary<string,string> ParseOptions(string[] arguments, int start)

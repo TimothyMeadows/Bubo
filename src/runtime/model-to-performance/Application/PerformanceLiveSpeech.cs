@@ -147,11 +147,11 @@ public sealed partial class PerformanceService
 
     AdmittedLiveSpeech AdmitLiveSpeech(FileIdentity openReference, string requestId, CancellationToken cancellation)
     {
-        var open = Registered<Audio2FaceLiveOpen>(openReference, "input", 65_536);
+        var open = Registered<Audio2FaceLiveOpen>(openReference, "input", 65_536, cancellation: cancellation);
         if (open.SchemaVersion != Audio2FaceLiveSchema || !open.OptIn)
             throw new InvalidOperationException("Incremental Audio2Face requires an explicit opt-in for one authorized line.");
 
-        var admission = Registered<Audio2FaceLiveAdmission>(open.Admission, "rights", 65_536);
+        var admission = Registered<Audio2FaceLiveAdmission>(open.Admission, "rights", 65_536, cancellation: cancellation);
         var now = DateTimeOffset.UtcNow;
         if (admission.SchemaVersion != Audio2FaceLiveAdmissionSchema || admission.Task != context.TaskId
             || admission.Purpose != Audio2FaceLivePurpose || !admission.Authorized || admission.ExpiresAt <= now
@@ -159,7 +159,7 @@ public sealed partial class PerformanceService
             throw new InvalidOperationException("Incremental playback requires a current decision for the exact take, inference selection and rig.");
 
         var admitted = AdmitSpeech(open.Speech, requestId, cancellation);
-        var rig = Registered<Rig>(open.Rig, "input", 1_048_576);
+        var rig = Registered<Rig>(open.Rig, "input", 1_048_576, cancellation: cancellation);
         var rigChannels = Mixer.ValidateRig(rig);
         var bindings = admitted.Input.Mapping.Bindings.OrderBy(binding => binding.Channel, StringComparer.Ordinal).ToArray();
         var channels = bindings.Select(binding => binding.Channel).ToArray();

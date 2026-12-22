@@ -92,9 +92,10 @@ public sealed class BufferedPerformanceTransport : IDisposable
         memory.Reserve((length + request.Limits.Capacity + request.Limits.MaximumBlock) * sizeof(float)
             + (request.Limits.FacialCapacity + 1L) * (128 + (long)take.Channels.Length * sizeof(float)), "decoded PCM and playback queues");
         PerformanceJson.ValidateIdentity(request.Wav);
-        if (!request.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
-            || context.HashReference(request.Wav.Path, "input") != request.Wav.Sha256)
+        if (!request.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The selected buffered WAV differs from its registered input identity.");
+        context.VerifyBoundedReference(request.Wav.Path, "input", request.Wav.Sha256, PcmWave.MaximumBytes,
+            cancellation, minimumBytes: 44);
         using var stream = new FileStream(workspace.Resolve(request.Wav.Path), FileMode.Open, FileAccess.Read, FileShare.Read);
         CheckWave(stream, request.Wav.Sha256);
         var loaded = DecodeWave(stream, request.PlayableStart.Value, request.PlayableEnd.Value,
@@ -104,7 +105,9 @@ public sealed class BufferedPerformanceTransport : IDisposable
             CheckWave(stream, request.Wav.Sha256);
             if (loaded.Rate != take.Clock.Rate || loaded.Channels != 1 || loaded.Samples.LongLength != length)
                 throw new InvalidOperationException("The exact prepared face clock and decoded mono WAV interval differ.");
-            context.ValidateFresh();
+            context.ValidateFresh(cancellation);
+            context.VerifyBoundedReference(request.Wav.Path, "input", request.Wav.Sha256, PcmWave.MaximumBytes,
+                cancellation, minimumBytes: 44);
             cancellation.ThrowIfCancellationRequested();
             var remaining = admission.ExpiresAt - time.GetUtcNow();
             if (remaining <= TimeSpan.Zero)

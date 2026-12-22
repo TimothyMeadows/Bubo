@@ -50,10 +50,24 @@ internal static class InferredPerformanceTests
             && live.ReadForPlayback(ticket, audio) == 64 && audio.All(value => Near(value, .4f)),
             "an admitted ring accepts the worst-case partial starting sequence and releases the exact audio once a face arrives");
 
-        var fastOnset = profile with { Capacity = 863, MinimumFaceInterval = 399, FacialCapacity = 4 };
+        var fastOnset = profile with { Capacity = 656, MinimumFaceInterval = 399, FacialCapacity = 3 };
         InferredPerformanceTransport.ValidateProviderCadence(clock, fastOnset, 16_000);
-        reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, fastOnset with { Capacity = 862 }, 16_000),
-            "startup allowance covers the next callback after a positive frame replaced by the synthetic zero pose");
+        reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, fastOnset with { FacialCapacity = 2 }, 16_000),
+            "startup needs room for the derived origin and two measured poses when the first is earlier than look-ahead");
+        var onsetSource = new FakeSource();
+        long Master(long provider) => Timeline.Convert(provider, 16_000, 24_000);
+        onsetSource.AddMastered(2_400, Master(-133), 0);
+        onsetSource.AddMastered(2_400, Master(133), 1);
+        onsetSource.AddMastered(2_400, Master(400), 0);
+        using var onset = Open(ticket, new TestClock(), onsetSource, samples.ToArray(), fastOnset);
+        for (var index = 0; index < 4; index++)
+            _ = onset.PushAudio(ticket, index, At(index * 64), 64);
+        for (var index = 0; index < 4; index++)
+            check(onset.ReadForPlayback(ticket, audio) == 64, "startup retains the first measured face before playing PCM");
+        var pose = new float[1];
+        check(Master(133) == 200 && onset.Present(ticket, At(0), pose) == LivePoseResult.Applied && Near(pose[0], .5f)
+            && onset.Present(ticket, At(200), pose) == LivePoseResult.Applied && Near(pose[0], 1f),
+            "a derived tick-zero key preserves the valid measured peak inside the first nominal callback interval");
         var nominalSpacing = fastOnset with { Capacity = 1024, MinimumFaceInterval = 400 };
         reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, nominalSpacing, 16_000),
             "a 266-sample 16 kHz callback can have only 399 samples between poses on the master clock");

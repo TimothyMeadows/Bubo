@@ -106,17 +106,28 @@ public sealed class PerformanceLiveSession
     }
 
     public LiveInputResult PushFace(Guid session, long generation, long tick, ReadOnlySpan<float> values)
+        => PushFace(session, generation, tick, values, derivedStart: false);
+
+    // A held or interpolated origin is a boundary key outside the measured cadence.
+    public LiveInputResult PushDerivedFaceOrigin(Guid session, long generation, ReadOnlySpan<float> values)
+        => PushFace(session, generation, 0, values, derivedStart: true);
+
+    bool lastFaceWasDerivedOrigin;
+
+    LiveInputResult PushFace(Guid session, long generation, long tick, ReadOnlySpan<float> values, bool derivedStart)
     {
         lock (sync)
         {
             if (!Active(session, generation)) return LiveInputResult.Stale;
             if ((lastFace < 0 && tick != 0) || tick <= lastFace || tick > solverRead || values.Length != neutral.Length
-                || (lastFace >= 0 && tick - lastFace < limits.MinimumFaceInterval && !(flushed && tick == written)))
+                || (lastFace >= 0 && !lastFaceWasDerivedOrigin && tick - lastFace < limits.MinimumFaceInterval
+                    && !(flushed && tick == written)))
                 throw new InvalidOperationException("Live facial clock, ordering or channel count changed.");
             if (future.Count >= limits.FacialCapacity) return LiveInputResult.Backpressure;
             CheckNormalized(values);
             future.Enqueue(new Face(tick, values.ToArray()));
             lastFace = tick;
+            lastFaceWasDerivedOrigin = derivedStart;
             return LiveInputResult.Accepted;
         }
     }

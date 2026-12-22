@@ -26,8 +26,9 @@ internal static class Audio2FaceLiveServiceTests
         var root = Directory.CreateDirectory(Path.Combine(".bubo", "live-service", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure" })
+            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
+            CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -35,7 +36,19 @@ internal static class Audio2FaceLiveServiceTests
     static async Task Exercise(string root, string scenario, Action<bool, string> check)
     {
         var endpoint = BufferedPerformancePipe.CreateEndpoint();
-        var fixture = Prepare(root, endpoint, scenario);
+        var openedWaves = 0;
+        var readWaves = 0;
+        var fixture = Prepare(root, endpoint, scenario, path =>
+        {
+            openedWaves++;
+            return new ObservedWave(path, () => readWaves++);
+        });
+        check(openedWaves == 0 && readWaves == 0, "host context loading defers protected WAV bodies until exact authorization");
+        if (scenario == "wave-too-large")
+        {
+            using var file = File.OpenWrite(fixture.Workspace.Resolve(fixture.Speech.Wav.Path));
+            file.SetLength(PcmWave.MaximumBytes + 1);
+        }
         var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos");
         var service = new PerformanceService(fixture.Workspace, fixture.Context, Build, null!, worker);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -55,16 +68,22 @@ internal static class Audio2FaceLiveServiceTests
             await client.Connect();
             check(worker.Calls == 0, "no inference worker starts merely by connecting to the protected local pipe");
 
-            if (scenario is "open" or "scope")
+            if (scenario is "open" or "scope" or "wave-too-large")
             {
                 var response = await client.Send("open", request: scenario == "open" ? fixture.AlternateOpen : fixture.Open);
-                await Reject(serving, scenario == "open"
-                    ? "exact protected buffered open request" : "current speech-analysis rights", token);
+                var expected = scenario switch
+                {
+                    "open" => "exact protected buffered open request",
+                    "scope" => "current speech-analysis rights",
+                    _ => "size is outside its verified byte bounds"
+                };
+                await Reject(serving, expected, token);
                 var outcome = ReadOutcome(fixture.Workspace);
                 check(response is null && worker.Calls == 0
                     && outcome.GetProperty("terminal").GetString() == "failed"
                     && (!outcome.TryGetProperty("workerAttempt", out var attempt) || attempt.ValueKind == JsonValueKind.Null)
-                    && Claims(fixture.Workspace) == 0,
+                    && Claims(fixture.Workspace) == 0 && readWaves == 0
+                    && openedWaves == (scenario == "wave-too-large" ? 1 : 0),
                     "rejected " + scenario + " closes the pipe without starting inference or consuming an allowance");
                 return;
             }
@@ -297,7 +316,7 @@ internal static class Audio2FaceLiveServiceTests
     sealed record Fixture(Workspace Workspace, HostExecutionContext Context, FileIdentity Request, FileIdentity Open,
         FileIdentity AlternateOpen, FileIdentity Admission, SpeechRequest Speech, FileIdentity Policy);
 
-    static Fixture Prepare(string root, string endpoint, string scenario)
+    static Fixture Prepare(string root, string endpoint, string scenario, Func<string, Stream> openWave)
     {
         Directory.CreateDirectory(Path.Combine(root, "inputs"));
         var workspace = new Workspace(root);
@@ -357,8 +376,41 @@ internal static class Audio2FaceLiveServiceTests
             references, tools = Array.Empty<object>(),
             budgets = new { timeoutSeconds = 20, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
         }));
-        var context = HostExecutionContext.Load(root, "context.json");
+        var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
+            path => path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) ? openWave(path) : File.OpenRead(path),
+            reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+        var context = HostExecutionContext.Load(root, "context.json", verification, default);
         return new(new Workspace(root, context), context, request, open, alternate, admission, speech, policy);
+    }
+
+    static void CheckWaveAdmissionCancellation(string root, Action<bool, string> check)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var reads = 0;
+        var fixture = Prepare(root, BufferedPerformancePipe.CreateEndpoint(), "wave-cancel", path =>
+            new ObservedWave(path, () => { reads++; cancellation.Cancel(); }));
+        using (var file = File.OpenWrite(fixture.Workspace.Resolve(fixture.Speech.Wav.Path)))
+            file.SetLength(256 * 1024);
+        try
+        {
+            fixture.Context.VerifyBoundedReference(fixture.Speech.Wav.Path, "input", fixture.Speech.Wav.Sha256,
+                PcmWave.MaximumBytes, cancellation.Token, minimumBytes: 44);
+            check(false, "WAV hashing must stop immediately on cancellation");
+        }
+        catch (OperationCanceledException)
+        {
+            check(reads == 1, "cancellation during the first WAV read prevents further hashing or digest acceptance");
+        }
+    }
+
+    sealed class ObservedWave(string path, Action read) : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+    {
+        public override int Read(Span<byte> buffer)
+        {
+            var count = base.Read(buffer);
+            read();
+            return count;
+        }
     }
 
     sealed class Client(string endpoint, CancellationToken cancellation) : IDisposable
