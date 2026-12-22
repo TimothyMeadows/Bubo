@@ -27,7 +27,7 @@ try
 {
     if (args is ["model-to-performance", "--help"] or ["model-to-performance", "help"])
     {
-        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, provision, init, inspect, status, prepare-rig, calibrate, speech, poses, capture, compose, bake, export, validate, verify-package, contact-qa, stream. Provision checks an existing offline installation; --execute records its exact inventory after protected authorization. Calibrate verifies diagnostic control poses. Contact QA measures calibrated probes on a verified clip. Stream uses an admitted prepared take over a local named pipe.");
+        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, provision, init, inspect, status, prepare-rig, calibrate, speech, poses, prepare-capture, capture, compose, bake, export, validate, verify-package, contact-qa, stream. Provision checks an existing offline installation; --execute records its exact inventory after protected authorization. Calibrate verifies diagnostic control poses. Contact QA measures calibrated probes on a verified clip. Stream uses an admitted prepared take over a local named pipe.");
         return 0;
     }
     if (args.Length == 0 || args is ["--help"] or ["help"])
@@ -70,7 +70,7 @@ try
             var performance = new PerformanceService(performanceWorkspace, context, runtimeBuild,
                 new BlenderPerformanceAuthoring(performanceWorkspace, context, performanceResources),
                 new Audio2FaceSpeech(performanceWorkspace, context), new GnmPerformanceWorker(performanceWorkspace, context, performanceResources),
-                new NativePerformanceDirectoryMover());
+                new NativePerformanceDirectoryMover(), new FfmpegPreparedCapture(context));
             var performanceResult = await performance.Execute(operation,
                 options.GetValueOrDefault("request") ?? throw new InvalidOperationException("Explicit --request required"),
                 performanceCancellation.Token, options.ContainsKey("execute"));

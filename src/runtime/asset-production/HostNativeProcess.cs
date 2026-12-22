@@ -39,6 +39,19 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
         return inner.RunWithLimits(executable, arguments, cwd, log, seconds, maximumPrivateBytes,
             cancellation, maximumLogBytes, environment);
     }
+    internal Task<NativeProcessIoResult> RunWithIo(string executable, IEnumerable<string> arguments, string cwd, string log, int seconds,
+        NativeExecutableLease image, NativeProcessIo io, CancellationToken cancellation, long maximumLogBytes,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        image.RequirePath(executable);
+        Admit(executable, cwd, log, seconds, maximumLogBytes, context.MaxPrivateBytes);
+        if (inner is not NativeProcess native)
+            throw new PlatformNotSupportedException("The selected native runner does not support bounded binary streams.");
+        return native.RunWithIo(executable, arguments, cwd, log, seconds, context.MaxPrivateBytes, io,
+            cancellation, maximumLogBytes, environment, (image, () => context.HashToolFile(executable)));
+    }
+
     public Task RunGpu(GpuProcessSpec request,CancellationToken cancellation=default,Func<CancellationToken,Task>? beforeStart=null)
     {
         var selected=request with {MaximumPrivateBytes=request.MaximumPrivateBytes??context.MaxPrivateBytes};

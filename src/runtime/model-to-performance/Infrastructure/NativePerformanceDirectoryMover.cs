@@ -8,7 +8,7 @@ using Microsoft.Win32.SafeHandles;
 namespace Bubo.Performance.Infrastructure;
 
 /// <summary>Moves a directory using a same-filesystem native no-replace operation.</summary>
-public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
+public sealed partial class NativePerformanceDirectoryMover : IPerformanceDirectoryMover, IPreparedCaptureCompletionStore
 {
     const long UnixEpochFileTime = 116_444_736_000_000_000;
     readonly Action? beforeWindowsRename;
@@ -46,7 +46,7 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         if (OperatingSystem.IsWindows())
         {
             using var parents = new WindowsAncestors(directory, directory, null);
-            using var handle = OpenWindowsChild(parents.Source, Path.GetFileName(directory), forMove: false);
+            using var handle = OpenWindowsChild(parents.Source, Path.GetFileName(directory), WindowsOpen.Directory);
             return IdentityWindows(handle);
         }
         using var parent = OpenLinuxParent(Path.GetDirectoryName(directory)!);
@@ -65,14 +65,22 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     {
         using var parents = new WindowsAncestors(source, destination, beforeChildOpen);
         beforeChildOpen?.Invoke(source);
-        using var handle = OpenWindowsChild(parents.Source, Path.GetFileName(source), forMove: true);
+        using var handle = OpenWindowsChild(parents.Source, Path.GetFileName(source), WindowsOpen.MoveDirectory);
         if (IdentityWindows(handle) != expected) throw new IOException("The source directory differs from its exact protected physical identity.");
         var destinationParent = parents.Destination;
         var destinationIdentity = IdentityWindows(destinationParent);
         if (destinationIdentity.Device != expected.Device)
             throw new IOException("An atomic directory move requires source and destination on the same volume.");
 
-        var bytes = Encoding.Unicode.GetBytes(Path.GetFileName(destination) + '\0');
+        if (!RenameWindowsEntry(handle, destinationParent, Path.GetFileName(destination), beforeRename)) return false;
+        if (IdentityWindows(handle) != expected || IdentityWindows(destinationParent) != destinationIdentity)
+            throw new IOException("The protected Windows source or destination parent changed during the native move.");
+        return true;
+    }
+
+    static bool RenameWindowsEntry(SafeFileHandle handle, SafeFileHandle destinationParent, string destination, Action? beforeRename = null)
+    {
+        var bytes = Encoding.Unicode.GetBytes(destination + '\0');
         // FILE_RENAME_INFORMATION places the relative UTF-16 name after the aligned destination parent handle.
         var lengthOffset = 2 * IntPtr.Size;
         var filenameOffset = lengthOffset + sizeof(uint);
@@ -86,17 +94,12 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             Marshal.Copy(bytes, 0, information + filenameOffset, bytes.Length);
             beforeRename?.Invoke();
             var status = NtSetInformationFile(handle, out _, information, (uint)size, 10 /* FileRenameInformation */);
-            if (status == 0)
-            {
-                if (IdentityWindows(handle) != expected || IdentityWindows(destinationParent) != destinationIdentity)
-                    throw new IOException("The protected Windows source or destination parent changed during the native move.");
-                return true;
-            }
+            if (status == 0) return true;
             if (status == unchecked((int)0xc0000035) /* STATUS_OBJECT_NAME_COLLISION */) return false;
             var error = unchecked((int)RtlNtStatusToDosError(status));
             if (error is 1 or 50 or 87 or 120)
-                throw new PlatformNotSupportedException("The Windows filesystem does not support a parent-handle-relative no-replace directory rename.");
-            throw MoveError("Windows parent-handle-relative directory rename failed", error);
+                throw new PlatformNotSupportedException("The Windows filesystem does not support a parent-handle-relative no-replace rename.");
+            throw MoveError("Windows parent-handle-relative rename failed", error);
         }
         finally { Marshal.FreeHGlobal(information); }
     }
@@ -115,13 +118,26 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         throw MoveError("Windows volume directory could not be opened with ownership", error);
     }
 
-    static SafeFileHandle OpenWindowsChild(SafeFileHandle parent, string name, bool forMove)
+    enum WindowsOpen { Directory, FrozenDirectory, MoveDirectory, ReadFile, PrivateSnapshot, NewOutputFile, CompletionStage, ObserveCompletion }
+
+    static SafeFileHandle OpenWindowsChild(SafeFileHandle parent, string name, WindowsOpen mode)
     {
         if (name is "" or "." or ".." || name.IndexOfAny(['\\', '/', ':', '\0']) >= 0)
             throw new IOException("A Windows directory lease requires a single canonical basename.");
-        const uint access = 0x1000a1; // SYNCHRONIZE, FILE_TRAVERSE, FILE_READ_ATTRIBUTES, FILE_LIST_DIRECTORY
-        const uint delete = 0x10000, shareRead = 1, shareReadWrite = 3, fileOpen = 1;
-        const uint options = 0x00200021; // FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FILE_DIRECTORY_FILE
+        const uint readDirectory = 0x1000a1, readFile = 0x100081, delete = 0x10000, writeData = 2;
+        const uint synchronousDirectory = 0x00200021, synchronousFile = 0x00200060, deleteOnClose = 0x1000;
+        var (access, share, disposition, options) = mode switch
+        {
+            WindowsOpen.Directory => (readDirectory, 3u, 1u, synchronousDirectory),
+            WindowsOpen.FrozenDirectory => (readDirectory, 1u, 1u, synchronousDirectory),
+            WindowsOpen.MoveDirectory => (readDirectory | delete, 1u, 1u, synchronousDirectory),
+            WindowsOpen.ReadFile => (readFile, 1u, 1u, synchronousFile),
+            WindowsOpen.PrivateSnapshot => (readFile | writeData | delete, 0u, 2u, synchronousFile | deleteOnClose),
+            WindowsOpen.NewOutputFile => (readFile | writeData, 0u, 2u, synchronousFile),
+            WindowsOpen.CompletionStage => (readFile | writeData | delete, 5u, 2u, synchronousFile),
+            WindowsOpen.ObserveCompletion => (readFile, 7u, 1u, synchronousFile),
+            _ => throw new ArgumentOutOfRangeException(nameof(mode))
+        };
         const uint objectFlags = 0x1040; // OBJ_DONT_REPARSE, OBJ_CASE_INSENSITIVE
         var length = checked((ushort)(name.Length * sizeof(char)));
         var buffer = Marshal.StringToHGlobalUni(name);
@@ -133,8 +149,8 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
                 Marshal.StructureToPtr(new UnicodeName { Length = length, MaximumLength = checked((ushort)(length + 2)), Buffer = buffer }, namePointer, false);
                 var attributes = new ObjectAttributes { Length = (uint)Marshal.SizeOf<ObjectAttributes>(),
                     RootDirectory = parent.DangerousGetHandle(), ObjectName = namePointer, Attributes = objectFlags };
-                var status = NtCreateFile(out var handle, access | (forMove ? delete : 0), ref attributes, out _,
-                    IntPtr.Zero, 0, forMove ? shareRead : shareReadWrite, fileOpen, options, IntPtr.Zero, 0);
+                var status = NtCreateFile(out var handle, access, ref attributes, out _,
+                    IntPtr.Zero, 0, share, disposition, options, IntPtr.Zero, 0);
                 GC.KeepAlive(parent);
                 if (status == 0 && !handle.IsInvalid) return handle;
                 handle?.Dispose();
@@ -146,6 +162,47 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             finally { Marshal.FreeHGlobal(namePointer); }
         }
         finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    internal static FileStream OpenPhysicalReadFile(string source, Action<string>? beforePhysicalOpen = null)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var parents = new WindowsAncestors(source, source, beforePhysicalOpen);
+            beforePhysicalOpen?.Invoke(source);
+            var handle = OpenWindowsChild(parents.Source, Path.GetFileName(source), WindowsOpen.ReadFile);
+            try
+            {
+                if (!GetFileInformationByHandle(handle, out var info) || (info.Attributes & 0x410) != 0)
+                    throw new IOException("The input must be a physical Windows file without reparse points.");
+                return new FileStream(handle, FileAccess.Read);
+            }
+            catch { handle.Dispose(); throw; }
+        }
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Protected file admission requires Windows or Linux.");
+        using var parent = OpenLinuxParent(Path.GetDirectoryName(source)!, beforePhysicalOpen);
+        beforePhysicalOpen?.Invoke(source);
+        const int nonBlocking = 0x800, closeOnExec = 0x80000;
+        var descriptor = OpenAt(parent.DangerousGetHandle(), Path.GetFileName(source), LinuxNoFollow() | nonBlocking | closeOnExec);
+        if (descriptor < 0) throw MoveError("Linux physical input could not be opened", Marshal.GetLastPInvokeError());
+        var file = new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);
+        try
+        {
+            if ((LinuxStat(file, "", 0x1000 /* AT_EMPTY_PATH */).Mode & 0xf000) != 0x8000)
+                throw new IOException("The input must be a physical regular Linux file.");
+            return new FileStream(file, FileAccess.Read);
+        }
+        catch { file.Dispose(); throw; }
+    }
+
+    internal static FileStream CreatePrivateWindowsSnapshot(string directory)
+    {
+        var path = Path.Combine(directory, "private-capture-" + Guid.NewGuid().ToString("N") + ".snapshot");
+        using var parents = new WindowsAncestors(path, path, null);
+        var handle = OpenWindowsChild(parents.Source, Path.GetFileName(path), WindowsOpen.PrivateSnapshot);
+        try { return new FileStream(handle, FileAccess.ReadWrite); }
+        catch { handle.Dispose(); throw; }
     }
 
     static PerformanceDirectoryIdentity IdentityWindows(SafeFileHandle handle)
@@ -161,10 +218,12 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     {
         readonly Dictionary<string, SafeFileHandle> handles = new(StringComparer.OrdinalIgnoreCase);
         readonly Action<string>? beforeChildOpen;
+        readonly bool freeze;
 
-        internal WindowsAncestors(string source, string destination, Action<string>? beforeChildOpen)
+        internal WindowsAncestors(string source, string destination, Action<string>? beforeChildOpen, bool freeze = false)
         {
             this.beforeChildOpen = beforeChildOpen;
+            this.freeze = freeze;
             try
             {
                 Source = Hold(Path.GetDirectoryName(source)!);
@@ -184,7 +243,7 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
             {
                 var parentHandle = Hold(parent);
                 beforeChildOpen?.Invoke(path);
-                handle = OpenWindowsChild(parentHandle, Path.GetFileName(path), forMove: false);
+                handle = OpenWindowsChild(parentHandle, Path.GetFileName(path), freeze ? WindowsOpen.FrozenDirectory : WindowsOpen.Directory);
             }
             else handle = OpenWindowsVolume(path);
             handles.Add(path, handle);
@@ -263,24 +322,20 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         catch (Exception error) when (error is IOException or PlatformNotSupportedException) { return false; }
     }
 
-    static SafeFileHandle OpenLinuxParent(string directory)
+    static SafeFileHandle OpenLinuxParent(string directory, Action<string>? beforePhysicalOpen = null)
     {
         const int pathOnly = 0x200000, closeOnExec = 0x80000;
-        // Linux arm64 declares a different O_NOFOLLOW value from the generic x64 UAPI.
-        var noFollow = RuntimeInformation.ProcessArchitecture switch
-        {
-            Architecture.Arm64 => 0x8000,
-            Architecture.X64 => 0x20000,
-            _ => throw new PlatformNotSupportedException("Native Linux directory moves require x64 or arm64.")
-        };
-        var flags = pathOnly | closeOnExec | noFollow;
+        var flags = pathOnly | closeOnExec | LinuxNoFollow();
         var descriptor = OpenAt(new IntPtr(-100) /* AT_FDCWD */, "/", flags);
         if (descriptor < 0) throw MoveError("Linux filesystem root could not be opened", Marshal.GetLastPInvokeError());
         var handle = new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);
         try
         {
+            var current = "/";
             foreach (var segment in directory.Split('/', StringSplitOptions.RemoveEmptyEntries))
             {
+                current = Path.Combine(current, segment);
+                beforePhysicalOpen?.Invoke(current);
                 descriptor = OpenAt(handle.DangerousGetHandle(), segment, flags);
                 if (descriptor < 0) throw MoveError("Linux directory ancestry could not be opened", Marshal.GetLastPInvokeError());
                 handle.Dispose();
@@ -292,6 +347,14 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         }
         catch { handle.Dispose(); throw; }
     }
+
+    // Linux arm64 declares a different O_NOFOLLOW value from x64.
+    static int LinuxNoFollow() => RuntimeInformation.ProcessArchitecture switch
+    {
+        Architecture.Arm64 => 0x8000,
+        Architecture.X64 => 0x20000,
+        _ => throw new PlatformNotSupportedException("Protected Linux file access requires x64 or arm64.")
+    };
 
     static LinuxDirectoryStat LinuxStat(SafeFileHandle parent, string name, int flags)
     {
@@ -365,10 +428,16 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
     struct LinuxDirectoryStat
     {
         [FieldOffset(0)] internal uint Mask;
+        [FieldOffset(16)] internal uint LinkCount;
         [FieldOffset(28)] internal ushort Mode;
         [FieldOffset(32)] internal ulong Inode;
+        [FieldOffset(40)] internal ulong Size;
         [FieldOffset(80)] internal long BirthSeconds;
         [FieldOffset(88)] internal uint BirthNanoseconds;
+        [FieldOffset(96)] internal long ChangeSeconds;
+        [FieldOffset(104)] internal uint ChangeNanoseconds;
+        [FieldOffset(112)] internal long WriteSeconds;
+        [FieldOffset(120)] internal uint WriteNanoseconds;
         [FieldOffset(136)] internal uint DeviceMajor;
         [FieldOffset(140)] internal uint DeviceMinor;
     }

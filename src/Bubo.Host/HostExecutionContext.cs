@@ -220,13 +220,19 @@ public sealed class HostExecutionContext
     /// <summary>Check the originally loaded identities; never reload changed expectations.</summary>
     public void ValidateFresh()
     {
+        VerifyContextIdentity();
+        foreach (var reference in references.Values)
+            VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference");
+    }
+
+    /// <summary>Verify the protected authority document without rescanning its referenced inputs.</summary>
+    public void VerifyContextIdentity()
+    {
         CheckComponents(Root, false);
         var context = Full(Root, ContextPath);
         CheckComponents(context, false);
         if (Digest(ReadBounded(context)) != ContextSha256)
             throw Invalid("Host context hash changed; refresh affected evidence explicitly");
-        foreach (var reference in references.Values)
-            VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference");
     }
 
     public void RequireReference(string path, string? kind = null) => _ = HashReference(path, kind);
