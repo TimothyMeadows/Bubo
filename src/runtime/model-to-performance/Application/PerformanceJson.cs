@@ -61,7 +61,9 @@ internal static class PerformanceJson
     {
         cancellation.ThrowIfCancellationRequested();
         ValidatePath(path);
-        using var stream = open is null ? File.OpenRead(workspace.Resolve(path)) : open();
+        using var stream = open is null
+            ? workspace.HostContext?.OpenWorkspaceFile(path) ?? File.OpenRead(workspace.Resolve(path))
+            : open();
         var length = stream.Length;
         if (length < 1 || length > maximum) throw new InvalidOperationException("Performance input byte budget exceeded.");
         var bytes = new byte[checked((int)length)];

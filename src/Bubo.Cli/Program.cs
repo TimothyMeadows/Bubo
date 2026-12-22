@@ -54,7 +54,9 @@ try
     var context = workflow == "model-to-performance" && operation is "speech" or "stream"
         ? LoadPerformanceAudioContext(root, contextPath, operation,
             options.GetValueOrDefault("request") ?? throw new InvalidOperationException("Explicit --request required"))
-        : HostExecutionContext.Load(root, contextPath);
+        : workflow == "model-to-performance" && operation is "verify-package" or "contact-timing"
+            ? LoadPerformanceQualificationContext(root, contextPath)
+            : HostExecutionContext.Load(root, contextPath);
     if (context.InspectionOnly && workflow != "blender-inspection")
         throw new InvalidOperationException("Inspection-only context cannot execute an asset workflow");
     if (context.MediaOnly && workflow != "media")
@@ -309,6 +311,36 @@ static HostExecutionContext LoadPerformanceAudioContext(string root, string path
             physicalOpen ? NativePerformanceDirectoryMover.OpenSingleLinkInput : File.OpenRead, cancellation.Token);
     }
     finally { Console.CancelKeyPress -= cancel; }
+}
+
+static HostExecutionContext LoadPerformanceQualificationContext(string root, string path)
+{
+    // The qualification parent supplies only read exclusions. These identities
+    // cannot grant a reference, authorize an operation or alter the host context.
+    var supplied = Environment.GetEnvironmentVariable("BUBO_PERFORMANCE_EXCLUDED_FILES");
+    if (supplied is null) return HostExecutionContext.Load(root, path);
+    if (supplied.Length is < 2 or > 256 || !(OperatingSystem.IsWindows() || OperatingSystem.IsLinux()))
+        throw new InvalidOperationException("The qualification file exclusion scope is invalid.");
+    var values = JsonSerializer.Deserialize<ulong[][]>(supplied);
+    if (values is null || values.Length is < 1 or > 3 || values.Any(value => value is not { Length: 2 } || value[1] == 0))
+        throw new InvalidOperationException("The qualification file exclusion scope is invalid.");
+    var excluded = values.Select(value => (value[0], value[1])).ToHashSet();
+    Stream Open(string file)
+    {
+        var stream = NativeFileCustody.OpenSingleLinkInput(file);
+        try
+        {
+            if (excluded.Contains(NativeFileCustody.PhysicalIdentity(stream)))
+                throw new IOException("Secondary qualification cannot read protected provider media.");
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
+    }
+    var verification = new HostExecutionContext.ReferenceVerification(long.MaxValue, Open, static _ => false)
+    {
+        OpenContextFile = Open
+    };
+    return HostExecutionContext.Load(root, path, verification, default);
 }
 
 static Dictionary<string,string> ParseOptions(string[] arguments, int start)

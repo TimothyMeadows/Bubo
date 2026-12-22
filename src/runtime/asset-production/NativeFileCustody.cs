@@ -22,7 +22,7 @@ public static class NativeFileCustody
         throw MoveError("Windows volume directory could not be opened with ownership", error);
     }
 
-    internal enum WindowsOpen { Directory, FrozenDirectory, MoveDirectory, ReadFile, PrivateSnapshot, NewOutputFile, CompletionStage, ObserveCompletion }
+    internal enum WindowsOpen { Directory, FrozenDirectory, MoveDirectory, ReadFile, FileIdentity, PrivateSnapshot, NewOutputFile, CompletionStage, ObserveCompletion }
 
     internal static SafeFileHandle OpenWindowsChild(SafeFileHandle parent, string name, WindowsOpen mode)
     {
@@ -36,6 +36,7 @@ public static class NativeFileCustody
             WindowsOpen.FrozenDirectory => (readDirectory, 1u, 1u, synchronousDirectory),
             WindowsOpen.MoveDirectory => (readDirectory | delete, 1u, 1u, synchronousDirectory),
             WindowsOpen.ReadFile => (readFile, 1u, 1u, synchronousFile),
+            WindowsOpen.FileIdentity => (0x100080u, 7u, 1u, synchronousFile),
             WindowsOpen.PrivateSnapshot => (readFile | writeData | delete, 0u, 2u, synchronousFile | deleteOnClose),
             WindowsOpen.NewOutputFile => (readFile | writeData, 0u, 2u, synchronousFile),
             WindowsOpen.CompletionStage => (readFile | writeData | delete, 5u, 2u, synchronousFile),
@@ -74,50 +75,78 @@ public static class NativeFileCustody
         .Where(reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
         .Select(reference => Path.GetFullPath(reference.Path, context.Root)).ToArray();
 
-    internal static FileStream OpenDistinctDependency(string path, IReadOnlyList<string> privateWaves)
+    internal static FileStream OpenDistinctDependency(string path, WaveReferenceGuard custody)
     {
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (privateWaves.Any(wave => path.Equals(wave, comparison)))
+        if (custody.IsRegisteredWave(path))
             throw new IOException("A private WAV cannot be read as an ordinary native dependency.");
         var stream = OpenPhysicalReadFile(path);
         try
         {
-            RequireNoPrivateWaveAlias(path, stream, privateWaves);
+            custody.Verify(path, stream);
             return stream;
         }
         catch { stream.Dispose(); throw; }
     }
 
-    internal static void RequireNoPrivateWaveAlias(string path, Stream opened, IReadOnlyList<string> privateWaves)
-    {
-        if (privateWaves.Count == 0 || !(OperatingSystem.IsWindows() || OperatingSystem.IsLinux())) return;
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (privateWaves.Any(wave => path.Equals(wave, comparison))) return;
-
-        if (opened is not FileStream physicalMetadata)
-            throw new IOException("A protected metadata reference requires a held physical file descriptor.");
-        var metadata = OpenedFileIdentity(physicalMetadata.SafeFileHandle);
-        using var selected = OpenPhysicalReadFile(path);
-        var named = OpenedFileIdentity(selected.SafeFileHandle);
-        var matchesSelected = metadata.Device == named.Device && metadata.Index == named.Index;
-        // A single link only proves disjointness after matching the selected pathname.
-        if (matchesSelected && metadata.Links == 1) return;
-        foreach (var wave in privateWaves)
-        {
-            using var physical = OpenPhysicalReadFile(wave);
-            var source = OpenedFileIdentity(physical.SafeFileHandle);
-            if (metadata.Device == source.Device && metadata.Index == source.Index)
-                throw new IOException("A registered metadata reference or native dependency aliases a private WAV.");
-        }
-        if (!matchesSelected)
-            throw new IOException("The held metadata descriptor differs from the selected physical file.");
-    }
-
     internal sealed class WaveReferenceGuard
     {
-        internal string[] PrivateWaves { get; set; } = [];
+        readonly Dictionary<string, (ulong Device, ulong Index)> originals =
+            new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
-        internal void Verify(string path, Stream opened) => RequireNoPrivateWaveAlias(path, opened, PrivateWaves);
+        internal string[] PrivateWaves
+        {
+            set
+            {
+                if (!(OperatingSystem.IsWindows() || OperatingSystem.IsLinux())) return;
+                foreach (var wave in value)
+                    if (!originals.ContainsKey(wave))
+                        originals.Add(wave, ReadPhysicalIdentity(wave));
+            }
+        }
+
+        internal bool IsRegisteredWave(string path) => originals.ContainsKey(path);
+        internal bool HasWaves => originals.Count != 0;
+
+        internal void Verify(string path, Stream opened)
+        {
+            if (originals.Count == 0) return;
+            var actual = PhysicalIdentity(opened);
+            if (originals.TryGetValue(path, out var original))
+            {
+                if (actual != original) throw new IOException("The registered private WAV changed its physical identity.");
+                return;
+            }
+            if (originals.ContainsValue(actual))
+                throw new IOException("A registered metadata reference or native dependency aliases a private WAV.");
+            if (actual != ReadPhysicalIdentity(path))
+                throw new IOException("The held metadata descriptor differs from the selected physical file.");
+        }
+    }
+
+    public static (ulong Device, ulong Index) PhysicalIdentity(Stream stream)
+    {
+        if (stream is not FileStream physical)
+            throw new IOException("A protected reference requires a held physical file descriptor.");
+        var identity = OpenedFileIdentity(physical.SafeFileHandle);
+        return (identity.Device, identity.Index);
+    }
+
+    static (ulong Device, ulong Index) ReadPhysicalIdentity(string source)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var parents = new WindowsAncestors(source, source, null);
+            using var handle = OpenWindowsChild(parents.Source, Path.GetFileName(source), WindowsOpen.FileIdentity);
+            var identity = OpenedFileIdentity(handle);
+            return (identity.Device, identity.Index);
+        }
+        using var parent = OpenLinuxParent(Path.GetDirectoryName(source)!, null);
+        const int pathOnly = 0x200000, closeOnExec = 0x80000;
+        var descriptor = OpenAt(parent.DangerousGetHandle(), Path.GetFileName(source), LinuxNoFollow() | pathOnly | closeOnExec);
+        if (descriptor < 0) throw MoveError("Linux physical reference could not be inspected", Marshal.GetLastPInvokeError());
+        using var file = new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);
+        var sourceIdentity = OpenedFileIdentity(file);
+        return (sourceIdentity.Device, sourceIdentity.Index);
     }
 
     static (ulong Device, ulong Index, uint Links) OpenedFileIdentity(SafeFileHandle handle)

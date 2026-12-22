@@ -361,6 +361,7 @@ public static class GpuGuardian
         var comparison=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
         var bounded=(spec.ReferenceLimits??[]).ToDictionary(item=>Path.GetFullPath(item.Path,context.Root),comparison);
         var privateWaves=spec.ParentVerifiedWave is null?[]:NativeFileCustody.RegisteredPrivateWaves(context);
+        var custody=new NativeFileCustody.WaveReferenceGuard { PrivateWaves=privateWaves };
         foreach(var file in spec.Inputs??[])
         {
             cancellation.ThrowIfCancellationRequested();
@@ -369,14 +370,14 @@ public static class GpuGuardian
                 context.VerifyBoundedReference(limit.Path,limit.Kind,file.Sha256,limit.MaximumBytes,cancellation);
                 continue;
             }
-            if(file.Sha256.Length!=64 || !file.Sha256.All(char.IsAsciiHexDigit) || InputHash(context,file.Path,privateWaves)!=file.Sha256)
+            if(file.Sha256.Length!=64 || !file.Sha256.All(char.IsAsciiHexDigit) || InputHash(context,file.Path,custody)!=file.Sha256)
                 throw new InvalidOperationException("GPU input changed while waiting for ownership");
         }
         cancellation.ThrowIfCancellationRequested();
         RequireCurrentAuthority(spec);
     }
 
-    static string InputHash(HostExecutionContext context,string path,string[] privateWaves)
+    static string InputHash(HostExecutionContext context,string path,NativeFileCustody.WaveReferenceGuard custody)
     {
         var full=Path.GetFullPath(path,context.Root);
         var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
@@ -391,13 +392,13 @@ public static class GpuGuardian
             var resources=new Workspace(bundle);
             return CheckedHash(resources.Resolve(Path.GetRelativePath(bundle,full)));
         }
-        return privateWaves.Length==0?context.HashToolFile(full):context.HashToolFile(full,
-            file=>NativeFileCustody.OpenDistinctDependency(file,privateWaves));
+        return !custody.HasWaves?context.HashToolFile(full):context.HashToolFile(full,
+            file=>NativeFileCustody.OpenDistinctDependency(file,custody));
 
         string CheckedHash(string file)
         {
-            if(privateWaves.Length==0)return Workspace.Hash(file);
-            using var stream=NativeFileCustody.OpenDistinctDependency(file,privateWaves);
+            if(!custody.HasWaves)return Workspace.Hash(file);
+            using var stream=NativeFileCustody.OpenDistinctDependency(file,custody);
             return Convert.ToHexStringLower(SHA256.HashData(stream));
         }
     }

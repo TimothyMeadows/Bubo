@@ -298,7 +298,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         if (install.Files is null || install.Files.Length is < 4 or > 256)
             throw new InvalidOperationException("Audio2Face installation needs a complete finite dependency inventory.");
         var closure = new Dictionary<string, FileIdentity>(Comparer);
-        var privateWaves = NativeFileCustody.RegisteredPrivateWaves(host);
+        var custody = new NativeFileCustody.WaveReferenceGuard { PrivateWaves = NativeFileCustody.RegisteredPrivateWaves(host) };
         const long maximumDependencyBytes = 8L * 1024 * 1024 * 1024;
         var directories = new HashSet<string>(Comparer) { toolRoot };
         foreach (var entry in install.Files)
@@ -311,7 +311,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             while (parent is not null && parent.StartsWith(toolRoot + "/", Comparison) && directories.Add(parent))
                 parent = Path.GetDirectoryName(parent)?.Replace('\\', '/');
             var path = workspace.Resolve(entry.Path);
-            using (var actual = NativeFileCustody.OpenDistinctDependency(path, privateWaves))
+            using (var actual = NativeFileCustody.OpenDistinctDependency(path, custody))
             {
                 if (actual.Length is < 1 or > maximumDependencyBytes
                     || verifyBytes && Convert.ToHexStringLower(SHA256.HashData(actual)) != entry.Sha256)
@@ -323,7 +323,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             || !closure.TryGetValue(install.Model.Path, out var model) || model != install.Model
             || !install.Model.Path.EndsWith("/model.json", StringComparison.Ordinal)
             || Path.GetFileName(worker.Path) != (install.Target == "win-x64" ? "bubo-audio2face.exe" : "bubo-audio2face")
-            || host.HashToolFile(workspace.Resolve(worker.Path), file => NativeFileCustody.OpenDistinctDependency(file, privateWaves)) != worker.Sha256)
+            || host.HashToolFile(workspace.Resolve(worker.Path), file => NativeFileCustody.OpenDistinctDependency(file, custody)) != worker.Sha256)
             throw new InvalidOperationException("The registered worker executable or model configuration is missing from the exact installation.");
 
         foreach (var folder in directories)

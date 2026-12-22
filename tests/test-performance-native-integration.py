@@ -50,6 +50,12 @@ if os.name == "nt":
         _fields_ = [("creation", ctypes.c_longlong), ("access", ctypes.c_longlong),
                     ("write", ctypes.c_longlong), ("change", ctypes.c_longlong), ("attributes", wintypes.DWORD)]
 
+    class FileIdentityInfo(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("created", wintypes.FILETIME), ("accessed", wintypes.FILETIME),
+                    ("written", wintypes.FILETIME), ("volume", wintypes.DWORD), ("size_high", wintypes.DWORD),
+                    ("size_low", wintypes.DWORD), ("links", wintypes.DWORD), ("index_high", wintypes.DWORD),
+                    ("index_low", wintypes.DWORD)]
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     open_attributes = kernel32.CreateFileW
     open_attributes.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
@@ -61,6 +67,9 @@ if os.name == "nt":
     close_handle = kernel32.CloseHandle
     close_handle.argtypes = [wintypes.HANDLE]
     close_handle.restype = wintypes.BOOL
+    get_file_identity = kernel32.GetFileInformationByHandle
+    get_file_identity.argtypes = [wintypes.HANDLE, ctypes.POINTER(FileIdentityInfo)]
+    get_file_identity.restype = wintypes.BOOL
 
     def change_time(handle):
         info = FileBasicInfo()
@@ -231,11 +240,11 @@ def hash_file(path, expected, maximum=MAX_ASSET, *, minimum=1, before_body=None,
     return size
 
 
-def invoke(binary, root, args, timeout=None):
+def invoke(binary, root, args, timeout=None, *, env=None):
     # The native CLI enforces its admitted finite budget and retires owned descendants.
     # A Python subprocess timeout would kill the CLI before that cleanup path runs.
     proc = subprocess.run([str(binary), *args], cwd=root, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+                          stderr=subprocess.DEVNULL, timeout=timeout, check=False, env=env)
     require(len(proc.stdout) <= 4 * 1024 * 1024, "The audited CLI exceeded its result bound.")
     if proc.returncode:
         try:
@@ -283,17 +292,46 @@ def prepare_dispatch(root, operation, request_path, context_path, *, guard=None,
     return request, reference, context, context_ref
 
 
-def private_media_guard(root, private_media):
-    protected_digests = {file_ref(ref)["sha256"] for ref in private_media}
-    protected_paths = {project_path(root, ref["path"]) for ref in private_media}
-    protected_files = {path_stamp(path)[:2] for path in protected_paths}
+class PrivateMediaGuard:
+    def __init__(self, root, private_media):
+        self.digests = {file_ref(ref)["sha256"] for ref in private_media}
+        self.paths = {project_path(root, ref["path"]) for ref in private_media}
+        stamps = {path: path_stamp(path) for path in self.paths}
+        self.files = {identity[:2] for identity in stamps.values()}
+        self.native_files = [self.native_identity(path, identity) for path, identity in sorted(stamps.items())]
 
-    def check(path, expected=None, identity=None):
+    @staticmethod
+    def native_identity(path, identity):
+        device, inode = identity[:2]
+        if os.name != "nt":
+            require(path_stamp(path) == identity, "Protected provider media changed while observing its physical identity.")
+            return [(os.major(device) << 32) | os.minor(device), inode]
+        handle = open_attributes(str(path), 0x80, 7, None, 3, 0x00200000, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            fields = FileIdentityInfo()
+            if not get_file_identity(handle, ctypes.byref(fields)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            require(path_stamp(path) == identity and change_time(handle) == identity[-1] and fields.links == 1,
+                    "Protected provider media changed while observing its physical identity.")
+            return [fields.volume, (fields.index_high << 32) | fields.index_low]
+        finally:
+            close_handle(handle)
+
+    def __call__(self, path, expected=None, identity=None):
         observed = path_stamp(path) if identity is None else identity
-        require(path not in protected_paths and expected not in protected_digests and observed[:2] not in protected_files,
+        require(path not in self.paths and expected not in self.digests and observed[:2] not in self.files,
                 "Qualification evidence cannot include private provider media.")
 
-    return check
+    def child_environment(self):
+        if not self.native_files:
+            return None
+        return dict(os.environ, BUBO_PERFORMANCE_EXCLUDED_FILES=json.dumps(self.native_files, separators=(",", ":")))
+
+
+def private_media_guard(root, private_media):
+    return PrivateMediaGuard(root, private_media)
 
 
 def prepare_secondary_dispatch(root, operation, request_path, context_path, guard, *, observe=None):
@@ -317,8 +355,12 @@ def check_envelope(envelope, operation, dispatch):
 
 def dispatch_cli(binary, root, operation, dispatch, *, guard=None, observe=None):
     _, request, _, context = dispatch
+    options = {}
+    if operation in ("verify-package", "contact-timing") and isinstance(guard, PrivateMediaGuard):
+        if environment := guard.child_environment():
+            options["env"] = environment
     envelope = invoke(binary, root, [WORKFLOW, operation, "--api-version", "2", "--root", str(root),
-                                     "--request", request["path"], "--host-context", context["path"]])
+                                     "--request", request["path"], "--host-context", context["path"]], **options)
     document(root, request, 65_536, guard=guard, observe=observe)
     document(root, context, 1_048_576, guard=guard, observe=observe)
     check_envelope(envelope, operation, dispatch)
@@ -991,8 +1033,8 @@ def qualify(options, report):
     speech = options.case == "speech"
     selection = delivery[0]["speech" if speech else "gnm"]
     policies = provider_policies(delivery[2])
-    private_media = [selection["wav"]] if speech else []
-    guard = private_media_guard(root, private_media) if speech else None
+    guard = (private_media_guard(root, [selection["wav"]] if speech else [])
+             if options.case != "capture" else None)
 
     def retain_capture_guard(captured):
         nonlocal guard
@@ -1197,6 +1239,93 @@ class Fixtures(unittest.TestCase):
                         qualify(argparse.Namespace(**settings), {})
                     self.assertEqual(body_opens, [])
 
+    def test_pose_qualification_reaches_portable_package_and_visible_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+
+            def put(name, value):
+                body = value if isinstance(value, bytes) else json.dumps(value).encode()
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+                return {"path": name, "sha256": sha256(body).hexdigest()}
+
+            clock = {"rate": 24_000, "length": "100"}
+            event = {"id": "left-wink", "channel": "lid-left", "earliestTick": "0", "latestTick": "1",
+                     "minimumValue": .5, "maximumValue": 1}
+            track = put("state/gnm/attempts/" + "a" * 32 + "/track.json", {"kind": "authored"})
+            receipt = put(str(PurePosixPath(track["path"]).parent / "receipt.json"), {})
+            claim = put("media/claim.json", {})
+            backend = CASES["poses"][0]
+            request = put("provider-request.json", {"schemaVersion": "bubo-performance-request/v1",
+                "requestId": "pose-fixture", "operation": "poses", "gnm": {"backend": backend}})
+            policy = put("MEDIA.md", b"Synthetic local policy.")
+            context = put("provider-context.json", {"schemaVersion": "bubo-host-context/v1", "projectRoot": str(root),
+                "roots": {"state": "state", "mediaState": "media"}, "task": "fixture", "policy": {"pipeline": "LOCAL", "media": policy},
+                "references": [dict(request, kind="input"), dict(policy, kind="policy")]})
+            expectation = put("expected.json", {"schemaVersion": EXPECTED, "case": "poses", "request": request,
+                                                "events": [event], "visibleEvents": [event]})
+            build, revision, catalogue = "1" * 64, "2" * 40, "3" * 64
+            recipe = put("baked/recipe.json", {"sources": [{"track": track}]})
+            manifest = put("baked/manifest.json", {"recipe": recipe, "runtimeBuildSha256": build})
+            visual, mapping = b"Synthetic portable geometry bytes.", b"{}"
+            glb = put("baked/authored.glb", visual)
+            bindings = put("baked/authored.json", mapping)
+            members = {"glb": dict(put("baked/runtime/performance.glb", visual), path="performance.glb", bytes=len(visual)),
+                       "bindings": dict(put("baked/runtime/bindings.json", mapping), path="bindings.json", bytes=len(mapping))}
+            package = put("baked/runtime/package.json", {"schemaVersion": "hephaera-performance-package/v1",
+                "clip": "Wink", "clock": clock, **members})
+            verification = put("baked/check.json", {"schemaVersion": "bubo-performance-blender-verification/v1",
+                "freshImport": True, "glb": glb, "bindings": bindings})
+            bake = put("baked/receipt.json", {"manifest": manifest, "verification": verification, "package": package,
+                "authoredGlb": glb, "authoredBindings": bindings})
+            package_request = put("package-request.json", {"schemaVersion": "bubo-performance-request/v1",
+                "requestId": "package-fixture", "operation": "verify-package", "manifest": manifest, "bakeReceipt": bake})
+            package_context = put("package-context.json", {"schemaVersion": "bubo-host-context/v1", "projectRoot": str(root),
+                "references": [dict(ref, kind="input") for ref in (package_request, manifest, bake)]})
+            visible = put("visual-evidence.json", {"schemaVersion": OBSERVED, "package": package, "track": track,
+                "clip": "Wink", "clock": clock, "observer": "Synthetic test observation",
+                "events": [{"id": "left-wink", "tick": "0"}], "artifacts": [put("observed.json", {"fixture": True})]})
+            data = {"operation": "poses", "stage": "inferred-track", "qualified": False, "track": track, "evidence": receipt}
+            envelope = {"schemaVersion": "bubo-execution-result/v1", "apiVersion": 2, "workflow": WORKFLOW,
+                "status": "succeeded", "operation": "poses", "requestId": "pose-fixture", "requestSha256": request["sha256"],
+                "hostContextSha256": context["sha256"], "data": data}
+            retained = put("retained.json", {"schemaVersion": REPORT, "case": "poses", "revision": revision,
+                "catalogueSha256": catalogue, "runtimeBuildSha256": build, "expectations": expectation,
+                "native": {"status": "executed", "envelope": envelope, "claim": claim}})
+            binary = root / put("bundle/bubo", b"Synthetic apphost identity.")["path"]
+            build_receipt = put("bundle/build-info.json", {"fixture": True})
+            caps = {"performance": {"schemaVersions": {"request": "bubo-performance-request/v1"},
+                                    "backends": [{"operation": "poses", "id": backend}]}}
+            for use_retained in (False, True):
+                with self.subTest(use_retained=use_retained):
+                    dispatched = []
+
+                    def synthetic_dispatch(_binary, _root, operation, _request, **_options):
+                        dispatched.append(operation)
+                        if operation == "poses":
+                            return envelope
+                        return {"data": {"stage": "baked", "valid": True, "manifest": manifest, "bakeReceipt": bake,
+                                         "verification": verification, "package": package}}
+
+                    options = argparse.Namespace(case="poses", disposable_fixture=True, root=root, bubo=binary,
+                        revision=revision, catalogue=catalogue, build_receipt_sha256=build_receipt["sha256"], request=request["path"],
+                        context=context["path"], expectations=expectation["path"], package_request=package_request["path"],
+                        package_context=package_context["path"], observations=visible["path"], observations_sha256=visible["sha256"],
+                        retained_report=retained["path"] if use_retained else None,
+                        retained_report_sha256=retained["sha256"] if use_retained else None, timing_request=None, timing_context=None,
+                        require_runtime=True)
+                    with mock.patch.object(sys, "platform", "win32"), mock.patch.object(platform, "machine", return_value="x86_64"), \
+                            mock.patch.object(sys.modules[__name__], "check_runtime", return_value=(binary, caps, build)), \
+                            mock.patch.object(sys.modules[__name__], "provider_inputs", return_value=(({}, {"clock": clock}), None)), \
+                            mock.patch.object(sys.modules[__name__], "check_provider", return_value={"track": track, "receipt": receipt, "claim": claim}), \
+                            mock.patch.object(sys.modules[__name__], "dispatch_cli", side_effect=synthetic_dispatch):
+                        report = {}
+                        qualify(options, report)
+                    self.assertEqual(dispatched, ["verify-package"] if use_retained else ["poses", "verify-package"])
+                    self.assertEqual(report["package"]["status"], "verified")
+                    self.assertEqual(report["visible"]["matchedEvents"], ["left-wink"])
+
     def test_secondary_dispatch_reopens_exclude_original_private_file_identity(self):
         for replacement, substituted in ((None, False), ("request.json", False), ("context.json", False),
                                          ("request.json", True), ("context.json", True)):
@@ -1224,7 +1353,8 @@ class Fixtures(unittest.TestCase):
                 body_reads = []
                 open_file = Path.open
 
-                def controlled_invoke(binary, project, arguments):
+                def controlled_invoke(binary, project, arguments, *, env=None):
+                    self.assertEqual(json.loads(env["BUBO_PERFORMANCE_EXCLUDED_FILES"]), guard.native_files)
                     invoked.append(arguments)
                     if replacement is not None and not substituted:
                         os.replace(root / private["path"], root / replacement)

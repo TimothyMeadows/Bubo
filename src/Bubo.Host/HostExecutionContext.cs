@@ -34,6 +34,7 @@ public sealed class HostExecutionContext
     {
         public Func<HostFileReference, long?>? MaximumVerifiedBytes { get; init; }
         public Action<string, Stream>? VerifyOpenedFile { get; init; }
+        public Func<string, Stream>? OpenContextFile { get; init; }
     }
 
     public string Root { get; }
@@ -96,7 +97,8 @@ public sealed class HostExecutionContext
         }, reference => existing.DeferUntilAuthorized(reference) || additional.DeferUntilAuthorized(reference))
         {
             MaximumVerifiedBytes = reference => Math.Min(ReferenceMaximum(existing, reference), ReferenceMaximum(additional, reference)),
-            VerifyOpenedFile = existing.VerifyOpenedFile + additional.VerifyOpenedFile
+            VerifyOpenedFile = existing.VerifyOpenedFile + additional.VerifyOpenedFile,
+            OpenContextFile = existing.OpenContextFile ?? additional.OpenContextFile
         };
         return Load(Root, ContextPath, combined, cancellation, null, ContextSha256);
     }
@@ -110,7 +112,7 @@ public sealed class HostExecutionContext
         var relative = ProjectRelative(root, contextPath);
         var full = Full(root, relative);
         CheckComponents(full, false);
-        var bytes = ReadBounded(full, cancellation);
+        var bytes = ReadBounded(full, cancellation, verification?.OpenContextFile);
         var digest = Digest(bytes);
         if (expected is not null && digest != expected)
             throw Invalid("Host context hash changed; refresh affected evidence explicitly");
@@ -301,7 +303,7 @@ public sealed class HostExecutionContext
         CheckComponents(Root, false);
         var context = Full(Root, ContextPath);
         CheckComponents(context, false);
-        if (Digest(ReadBounded(context, cancellation)) != ContextSha256)
+        if (Digest(ReadBounded(context, cancellation, verification?.OpenContextFile)) != ContextSha256)
             throw Invalid("Host context hash changed; refresh affected evidence explicitly");
     }
 
@@ -657,9 +659,11 @@ public sealed class HostExecutionContext
         finally { ArrayPool<byte>.Shared.Return(data, clearArray: true); }
     }
 
-    static byte[] ReadBounded(string path, CancellationToken cancellation = default)
+    public Stream OpenWorkspaceFile(string relative) => OpenVerifiedReference(ResolveReadPath(relative));
+
+    static byte[] ReadBounded(string path, CancellationToken cancellation = default, Func<string, Stream>? open = null)
     {
-        using var stream = File.OpenRead(path);
+        using var stream = open is null ? File.OpenRead(path) : open(path);
         var initialLength = stream.Length;
         if (initialLength is < 2 or > MaximumContextBytes)
             throw Invalid("Host context is missing or exceeds the 8 MiB JSON bound");

@@ -38,9 +38,9 @@ def main():
     command = ["dotnet", str(cli)] if cli.suffix == ".dll" else [str(cli)]
     assert cli.is_file(), "Build the CLI explicitly first."
 
-    def run(*args, expected=None):
+    def run(*args, expected=None, environment=None):
         proc = subprocess.run([*command, *args], cwd=ROOT, capture_output=True, text=True,
-                              encoding="utf-8", timeout=150)
+                              encoding="utf-8", timeout=150, env=environment)
         value = json.loads(proc.stdout)
         if expected:
             assert proc.returncode != 0 and value["status"] == "failed" and expected in value["error"], value
@@ -110,7 +110,8 @@ def main():
             "permissions": {"promotion": False, "provisioning": False},
         }
 
-        def invoke(operation, *, expected=None, extra=(), raw=None, private_media=(), return_dispatch=False, **kwargs):
+        def invoke(operation, *, expected=None, extra=(), raw=None, private_media=(), native_exclusions=(),
+                   return_dispatch=False, **kwargs):
             identity = save("inputs/request.json", dict(schemaVersion="bubo-performance-request/v1",
                                                         operation=operation, requestId="fixture-" + operation, **kwargs))
             if raw is not None:
@@ -119,12 +120,14 @@ def main():
             admit(identity)
             host = save("context.json", dict(context, references=list(references.values())))
             dispatch = guard = None
-            if private_media:
+            if private_media or native_exclusions:
                 qualifier = runpy.run_path(str(ROOT / "tests/test-performance-native-integration.py"))
-                guard = qualifier["private_media_guard"](project, private_media)
-                dispatch = qualifier["prepare_secondary_dispatch"](project, operation, identity["path"], host["path"], guard)
+                guard = qualifier["private_media_guard"](project, private_media or native_exclusions)
+                if private_media:
+                    dispatch = qualifier["prepare_secondary_dispatch"](project, operation, identity["path"], host["path"], guard)
             result = run("model-to-performance", operation, "--api-version", "2", "--root", str(project),
-                         "--host-context", host["path"], "--request", identity["path"], *extra, expected=expected)
+                         "--host-context", host["path"], "--request", identity["path"], *extra, expected=expected,
+                         environment=guard.child_environment() if guard is not None else None)
             if not expected:
                 assert result["operation"] == operation and result["workflow"] == "model-to-performance"
                 assert result["hostContextSha256"] == host["sha256"] and result["requestSha256"] == identity["sha256"]
@@ -833,6 +836,9 @@ def qualified_contact_handoff(project, context, references, prefix, state, blend
     timing_root = project / state / "contact-timing"
     assert not timing_root.exists()
     original_open = Path.open
+    refused = invoke("contact-timing", **args, native_exclusions=(probes,),
+                     expected="Secondary qualification cannot read protected provider media.")
+    assert refused["status"] == "failed" and not timing_root.exists()
 
     def check_open(file, *args, **kwargs):
         assert file != project / private_wav["path"], "The secondary qualification harness opened the private WAV."
