@@ -407,7 +407,8 @@ def provider_authority(root, case, selection, context, installation):
     return grant, deadline
 
 
-def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None, check_claim=None):
+def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None, check_claim=None,
+                    retained_references=()):
     speech = case == "speech"
     require(not selection["installation"]["path"].lower().endswith(".wav"), "A WAV cannot be an installation descriptor.")
     if context is not None:
@@ -429,7 +430,9 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
             check_claim(source)
         if not speech:
             document(root, selection["source"], 1_048_576)
-        return verify_authority()[1]
+        deadline = verify_authority()[1]
+        recheck_references()
+        return deadline
 
     if grant is not None and not speech:
         capture = source.get("capture") or {}
@@ -441,20 +444,23 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
                     "GNM capture requires an explicit valid performer in the source and grant.")
             for key in ("original", "rgb", "timeline"):
                 require_provider_reference(context, capture[key], "input")
-    if check_claim:
-        check_claim(source)
+    claim_ref = check_claim(source) if check_claim else None
     inventory = installation["files"]
     require(isinstance(inventory, list) and 0 < len(inventory) <= (256 if speech else 32_768),
             "The selected provider inventory must be bounded.")
     snapshot = tool_inventory(root, installation["toolRoot"], inventory, roots, speech) if rehash else None
     before = snapshot() if snapshot else None
 
-    def recheck_retained_inputs():
-        document(root, selection["installation"], 8_388_608)
+    def verify_protected_read():
         deadline = verify_private_read() if context is not None else None
         require(snapshot() == before, "The retained provider inventory changed during qualification.")
+        recheck_references()
         if deadline is not None:
             require(datetime.now(timezone.utc) < deadline, "Provider authority expired before protected media verification.")
+
+    def recheck_retained_inputs():
+        document(root, selection["installation"], 8_388_608)
+        verify_protected_read()
 
     files = [(selection[key], 65_536, 1) for key in ("terms", "authorization")]
     files.extend((item, MAX_ASSET, 1 if speech else 0) for item in inventory)
@@ -466,11 +472,28 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         media.extend((source["capture"][key], bound, 1) for key, bound in
                      (("original", 2 * 1024**3), ("rgb", 512 * 1024**2 + 4096), ("timeline", 2 * 1024**2)))
 
-    def verify_files(inventory_files, before_body=None, before_file=None):
+    tracked = {}
+    if rehash:
+        typed = [selection["installation"], selection["authorization"], selection["terms"], *retained_references]
+        if speech:
+            typed.append(selection["map"])
+        else:
+            typed.append(selection["source"])
+        if claim_ref is not None:
+            typed.append(claim_ref)
+        typed.extend(item for item, _, _ in media)
+        for item in typed:
+            name = file_ref(item)["path"]
+            tracked[name] = stamp(project_path(root, name).lstat())
+
+    def recheck_references():
+        for name, expected in tracked.items():
+            require(stamp(project_path(root, name).lstat()) == expected,
+                    "Retained provider reference changed during qualification: " + name)
+
+    def verify_files(inventory_files, before_body=None):
         for item, bound, minimum in inventory_files:
             ref = file_ref(item)
-            if before_file:
-                before_file()
             file = project_path(root, ref["path"])
             if rehash:
                 try:
@@ -480,7 +503,7 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
 
     verify_files(files)
     if snapshot:
-        verify_files(media, verify_private_read if context is not None else None, recheck_retained_inputs)
+        verify_files(media, verify_protected_read)
         recheck_retained_inputs()
     return (installation, source), recheck_retained_inputs if snapshot else None
 
@@ -814,8 +837,10 @@ def qualify(options, report):
         document(root, delivery[3], 1_048_576)
 
     retained_claim = check_claim = None
+    retained_references = ()
     if options.retained_report:
         retained, retained_ref = document(root, {"path": options.retained_report, "sha256": options.retained_report_sha256})
+        retained_references = (retained_ref, delivery[1], delivery[3], expectations_ref)
         require(retained["schemaVersion"] == REPORT and retained["case"] == options.case
                 and retained["runtimeBuildSha256"] == build_id and retained["revision"] == options.revision
                 and retained["catalogueSha256"] == options.catalogue and retained["expectations"] == expectations_ref
@@ -831,7 +856,8 @@ def qualify(options, report):
 
     try:
         inputs, recheck_retained_inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"],
-            rehash=options.retained_report is not None, context=delivery[2], check_dispatch=check_dispatch, check_claim=check_claim)
+            rehash=options.retained_report is not None, context=delivery[2], check_dispatch=check_dispatch, check_claim=check_claim,
+            retained_references=retained_references)
     except FileNotFoundError as error:
         raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
     named_events(expectations["events"], clock_length(inputs[1]["clock"]), source=True)
@@ -1303,7 +1329,7 @@ class Fixtures(unittest.TestCase):
                 (root / rogue).unlink()
 
                 read_packet = read_speech_callbacks
-                for changed in ("installation", "authorization", "inventory"):
+                for changed in ("installation", "authorization", "inventory", "wav"):
                     with self.subTest(changed_during_evidence=changed):
                         victim = root / (rogue if changed == "inventory" else selection[changed]["path"])
                         former = victim.read_bytes() if victim.exists() else None
@@ -1316,7 +1342,7 @@ class Fixtures(unittest.TestCase):
                             return packet
 
                         denied = {}
-                        expected = "Unexpected entry|JSON artifact identity changed|Retained provider input failed verification"
+                        expected = "Unexpected entry|JSON artifact identity changed|Retained provider (input failed verification|reference changed)"
                         try:
                             with mock.patch.object(sys.modules[__name__], "read_speech_callbacks", side_effect=mutate_after_packet), \
                                     self.assertRaisesRegex(ValueError, expected):
@@ -1328,6 +1354,43 @@ class Fixtures(unittest.TestCase):
                                 victim.unlink()
                             else:
                                 victim.write_bytes(former)
+
+                physical_inventory = tool_inventory
+                for changed in ("installation", "authorization", "wav"):
+                    with self.subTest(changed_during_closing_inventory=changed):
+                        victim = root / selection[changed]["path"]
+                        former = victim.read_bytes()
+                        consumed = []
+                        changed_after_scan = []
+
+                        def observe_packet(*args):
+                            packet = read_packet(*args)
+                            consumed.append(packet[1])
+                            return packet
+
+                        def observe_inventory(*args):
+                            physical_scan = physical_inventory(*args)
+
+                            def scan():
+                                checked = physical_scan()
+                                if consumed and not changed_after_scan:
+                                    victim.write_bytes(former + b" ")
+                                    changed_after_scan.append(victim)
+                                return checked
+
+                            return scan
+
+                        denied = {}
+                        try:
+                            with mock.patch.object(sys.modules[__name__], "read_speech_callbacks", side_effect=observe_packet), \
+                                    mock.patch.object(sys.modules[__name__], "tool_inventory", side_effect=observe_inventory), \
+                                    self.assertRaisesRegex(ValueError, "Retained provider reference changed during qualification"):
+                                qualify(options, denied)
+                            self.assertEqual(consumed, [callbacks])
+                            self.assertEqual(changed_after_scan, [victim])
+                            self.assertNotIn("native", denied)
+                        finally:
+                            victim.write_bytes(former)
 
             empty = root / tool / "unlisted-empty-directory"
             empty.mkdir()
@@ -1343,13 +1406,13 @@ class Fixtures(unittest.TestCase):
             original_hash = hash_file
 
             def grow_tool_store(path, *args, **kwargs):
-                self.assertNotEqual(path, root / selection["wav"]["path"], "Inventory changes must stop before the private WAV opens.")
                 size = original_hash(path, *args, **kwargs)
                 if path == root / dependency["path"]:
                     put(rogue, b"added while verifying the retained dependency")
                 return size
 
-            with mock.patch.object(sys.modules[__name__], "hash_file", side_effect=grow_tool_store):
+            with mock.patch.object(sys.modules[__name__], "hash_file", side_effect=grow_tool_store), \
+                    mock.patch.object(Path, "open", no_audio_open):
                 with self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory: " + rogue):
                     provider_inputs(root, "speech", selection, roots, rehash=True)
             (root / rogue).unlink()
@@ -1417,7 +1480,7 @@ class Fixtures(unittest.TestCase):
 
     def test_capture_reservation_guards_private_media(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
 
             def put(name, value):
                 raw = value if isinstance(value, bytes) else json.dumps(value).encode()
@@ -1431,7 +1494,9 @@ class Fixtures(unittest.TestCase):
             private = {key: put(key + ".bin", key.encode()) for key in ("original", "rgb", "timeline")}
             backend = CASES["capture"][0]
             installation = put("installation.json", {"toolRoot": "tools/gnm", "modelId": "fixture", "files": [model]})
-            source = put("capture.json", {"capture": dict(private, performer="synthetic-actor")})
+            clock = {"rate": 24000, "length": "24000"}
+            source = put("capture.json", {"clock": clock,
+                "capture": dict(private, performer="synthetic-actor", preset="edge_xxs", accelerator="cpu")})
             lifetime = {"task": "fixture", "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
             grant = put("consent.json", dict(lifetime, schemaVersion="bubo-gnm-source-authorization/v1", purpose=WORKFLOW,
                 scope="gnm-capture", performer="synthetic-actor", source=source, original=private["original"]))
@@ -1490,7 +1555,7 @@ class Fixtures(unittest.TestCase):
             original = root / private["original"]["path"]
             rogue = root / "tools/gnm/added-during-capture.bin"
             physical_file = held_file
-            counts = []
+            attempts, counts = [], []
 
             @contextmanager
             def observe_capture(file, *args, **kwargs):
@@ -1501,7 +1566,8 @@ class Fixtures(unittest.TestCase):
 
                     class Capture:
                         def read(self, length):
-                            data = stream.read(length)
+                            attempts.append(stream.tell())
+                            data = stream.read(min(length, 1))
                             if data and not counts:
                                 counts.append(len(data))
                                 rogue.write_bytes(b"new dependency during the original video read")
@@ -1513,7 +1579,9 @@ class Fixtures(unittest.TestCase):
                     mock.patch.object(sys.modules[__name__], "held_file", side_effect=observe_capture), \
                     self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory"):
                 provider_inputs(root, "capture", chosen, roots, rehash=True, context=context)
-            self.assertEqual(counts, [original.stat().st_size])
+            self.assertGreater(original.stat().st_size, 1)
+            self.assertEqual(attempts, [0])
+            self.assertEqual(counts, [1])
             self.assertEqual(opened, {original})
             rogue.unlink()
             opened.clear()
@@ -1541,6 +1609,84 @@ class Fixtures(unittest.TestCase):
                         with self.assertRaisesRegex(*expected):
                             verify()
                         self.assertEqual(opened, set())
+
+            track_value = {"schemaVersion": "bubo-face-track/v1", "kind": "capture", "clock": clock, "channels": [
+                {"id": "lid-left", "neutral": 0, "keys": [{"tick": "0", "value": .75}]}]}
+            track = put(attempt + "/track.json", track_value)
+            worker_track = put(attempt + "/worker-track.json", track_value)
+            worker_request = put(attempt + "/worker-request.json", {"fixture": "protected capture packet"})
+            producer = {"source": "synthetic-fixture"}
+            observations = put(attempt + "/observations.json", {"producer": producer, "capturesAudio": False,
+                "preset": "edge_xxs", "accelerator": "cpu", "workerRequestSha256": worker_request["sha256"],
+                "workerTrackSha256": worker_track["sha256"]})
+            receipt = put(attempt + "/receipt.json", {"schemaVersion": "bubo-performance-gnm/v1", "backend": backend,
+                "operation": "capture", "runtimeBuildSha256": build, "track": track, "original": private["original"],
+                "clock": clock, "qualification": "needs-native-and-runtime-qualification", "source": source,
+                "installation": installation, "terms": terms, "authorization": grant, "observations": observations,
+                "workerTrack": worker_track, "workerRequest": worker_request, "producer": producer})
+            revision, catalogue = "a" * 40, "b" * 64
+            request = put("request.json", {"schemaVersion": "bubo-performance-request/v1", "operation": "capture",
+                "requestId": request_id, "gnm": chosen})
+            context_ref = put("context.json", {**context, "schemaVersion": "bubo-host-context/v1", "projectRoot": str(root),
+                "references": [*context["references"], dict(request, kind="input")]})
+            expectations = put("expectations.json", {"schemaVersion": EXPECTED, "case": "capture", "request": request,
+                "events": [{"id": "left-wink", "channel": "lid-left", "earliestTick": "0", "latestTick": "0",
+                           "minimumValue": .5, "maximumValue": 1}]})
+            envelope = {"schemaVersion": "bubo-execution-result/v1", "apiVersion": 2, "workflow": WORKFLOW,
+                "status": "succeeded", "operation": "capture", "requestId": request_id, "requestSha256": request["sha256"],
+                "hostContextSha256": context_ref["sha256"], "data": {"operation": "capture", "stage": "inferred-track",
+                    "qualified": False, "track": track, "evidence": receipt}}
+            retained = put("retained.json", {"schemaVersion": REPORT, "case": "capture", "revision": revision,
+                "catalogueSha256": catalogue, "runtimeBuildSha256": build, "expectations": expectations,
+                "native": {"status": "executed", "envelope": envelope, "claim": claim}})
+            binary = root / put("bundle/bubo", b"fixture only")["path"]
+            build_receipt = put("bundle/build-info.json", {"fixture": True})
+            caps = {"performance": {"schemaVersions": {"request": "bubo-performance-request/v1"},
+                                    "backends": [{"operation": "capture", "id": backend}]}}
+            argv = ["fixture", "--case", "capture", "--disposable-fixture", "--root", str(root), "--bubo", str(binary),
+                "--revision", revision, "--catalogue", catalogue, "--build-receipt-sha256", build_receipt["sha256"],
+                "--request", request["path"], "--context", context_ref["path"], "--expectations", expectations["path"],
+                "--retained-report", retained["path"], "--retained-report-sha256", retained["sha256"]]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(platform, "machine", return_value="x86_64"), \
+                    mock.patch.object(sys.modules[__name__], "check_runtime", return_value=(binary, caps, build)), \
+                    mock.patch.object(sys.modules[__name__], "dispatch_cli", side_effect=AssertionError("retained checks cannot launch a worker")):
+                options = arguments()
+                report = {}
+                qualify(options, report)
+                self.assertEqual(report["native"]["status"], "retained-evidence-checked")
+                self.assertEqual(report["native"]["trackEventTicks"], {"left-wink": "0"})
+                read_document = document
+                for ref in (source, context_ref, private["rgb"]):
+                    with self.subTest(changed_during_capture_observation=ref["path"]):
+                        file = root / ref["path"]
+                        baseline = file.read_bytes()
+                        consumed = []
+                        reopened = []
+
+                        def mutate_during_worker_evidence(*args):
+                            value = read_document(*args)
+                            if args[1] == worker_track:
+                                file.write_bytes(baseline + b" ")
+                                consumed.append(value[1])
+                            return value
+
+                        def observe_late_media(name, *args, **kwargs):
+                            if consumed and name in private_paths and "r" in args[0]:
+                                reopened.append(name)
+                            return open_file(name, *args, **kwargs)
+
+                        denied = {}
+                        try:
+                            with mock.patch.object(Path, "open", observe_late_media), \
+                                    mock.patch.object(sys.modules[__name__], "document", side_effect=mutate_during_worker_evidence), \
+                                    self.assertRaisesRegex(ValueError, "JSON artifact identity changed|Retained provider reference changed"):
+                                qualify(options, denied)
+                            self.assertEqual(consumed, [worker_track])
+                            self.assertEqual(reopened, [])
+                            self.assertNotIn("native", denied)
+                        finally:
+                            file.write_bytes(baseline)
 
     def test_retained_claim_requires_original_bytes_and_selected_installation_and_terms(self):
         with tempfile.TemporaryDirectory() as directory:
