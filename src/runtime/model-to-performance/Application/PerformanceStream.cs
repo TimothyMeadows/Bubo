@@ -4,14 +4,23 @@ namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService
 {
-    async Task<object> StreamBuffered(BufferedStreamRequest selection, FileIdentity request, CancellationToken cancellation)
+    async Task<object> StreamBuffered(BufferedStreamRequest selection, FileIdentity request, string requestId, CancellationToken cancellation)
     {
         if (!selection.OptIn)
             throw new InvalidOperationException("The buffered stream operation requires explicit opt-in.");
         BufferedPerformancePipe.ValidateEndpoint(selection.Endpoint);
-        var open = Registered<BufferedPerformanceOpen>(selection.Open, "input", 65_536);
+        if (selection.Profile == Audio2FaceRegressionBackend)
+        {
+            PerformanceAudioContext.RequireLocalSpeechContext(context);
+            return await StreamInferredSpeech(selection, request, requestId, cancellation);
+        }
+        if (selection.Profile is not null)
+            throw new InvalidOperationException("Select a declared local performance stream profile.");
+        var open = Registered<BufferedPerformanceOpen>(selection.Open, "input", 65_536, cancellation: cancellation);
         if (open.SchemaVersion != "bubo-buffered-live-open/v1" || !open.OptIn)
             throw new InvalidOperationException("The registered buffered request must opt into this prepared take.");
+        PerformanceAudioContext.RequireWaveReference(context, open.Wav,
+            "The selected buffered WAV differs from its registered input identity.");
         cancellation.ThrowIfCancellationRequested();
         var folder = context.StateRoot + "/buffered-live/" + Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(workspace.ResolveWrite(folder));

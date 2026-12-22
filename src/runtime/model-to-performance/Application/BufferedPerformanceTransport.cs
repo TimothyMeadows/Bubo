@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
 
@@ -71,41 +70,71 @@ public sealed class BufferedPerformanceTransport : IDisposable
             throw new InvalidOperationException("Buffered playback requires the full art host context.");
         time ??= TimeProvider.System;
         cancellation.ThrowIfCancellationRequested();
+        var guarded = PerformanceAudioContext.GuardMetadata(context);
+        if (!ReferenceEquals(guarded, context))
+        {
+            context = guarded;
+            workspace = new Workspace(workspace.Root, context);
+        }
         var memory = new WorkingMemory(context.MaxPrivateBytes);
-        var request = ReadRegistered<BufferedPerformanceOpen>(workspace, requestRef, "input", 65_536, memory);
+        var request = ReadRegistered<BufferedPerformanceOpen>(workspace, requestRef, "input", 65_536, memory, cancellation);
         if (request.SchemaVersion != "bubo-buffered-live-open/v1" || !request.OptIn
             || request.Ticket.Session == Guid.Empty || request.Ticket.Generation < 1
             || request.Limits.AudioChannels != 1 || request.PlayableStart.Value < 0
             || request.PlayableEnd.Value <= request.PlayableStart.Value)
             throw new InvalidOperationException("Select an explicit buffered live session with an exact mono playable interval.");
-        var admission = ReadRegistered<BufferedPerformanceAdmission>(workspace, request.Admission, "rights", 65_536, memory);
+        var maximumWave = PerformanceAudioContext.RequireWaveReference(context, request.Wav,
+            "The selected buffered WAV differs from its registered input identity.");
+        var admission = ReadRegistered<BufferedPerformanceAdmission>(workspace, request.Admission, "rights", 65_536, memory, cancellation);
         if (admission.SchemaVersion != "bubo-buffered-live-admission/v1" || admission.Task != context.TaskId
             || admission.Purpose != Purpose || !admission.Authorized || admission.ExpiresAt <= time.GetUtcNow()
             || admission.Wav != request.Wav || admission.Face != request.Face
             || admission.PlayableStart != request.PlayableStart || admission.PlayableEnd != request.PlayableEnd)
             throw new InvalidOperationException("Buffered playback is missing a current decision for the exact prepared take and PCM interval.");
 
-        var take = ReadRegistered<BufferedFaceTake>(workspace, request.Face, "input", 16 * 1024 * 1024, memory);
+        var take = ReadRegistered<BufferedFaceTake>(workspace, request.Face, "input", 16 * 1024 * 1024, memory, cancellation);
         var length = request.PlayableEnd.Value - request.PlayableStart.Value;
         PerformanceLiveSession.ValidateProfile(request.Ticket.Session, request.Ticket.Generation, request.Limits, take.Neutral);
         CheckTake(take, request.Limits, length);
         memory.Reserve((length + request.Limits.Capacity + request.Limits.MaximumBlock) * sizeof(float)
             + (request.Limits.FacialCapacity + 1L) * (128 + (long)take.Channels.Length * sizeof(float)), "decoded PCM and playback queues");
-        PerformanceJson.ValidateIdentity(request.Wav);
-        if (!request.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
-            || context.HashReference(request.Wav.Path, "input") != request.Wav.Sha256)
-            throw new InvalidOperationException("The selected buffered WAV differs from its registered input identity.");
-        using var stream = new FileStream(workspace.Resolve(request.Wav.Path), FileMode.Open, FileAccess.Read, FileShare.Read);
-        CheckWave(stream, request.Wav.Sha256);
+        context = PerformanceAudioContext.EnsureWaveCustody(context, cancellation, metadata: new Dictionary<FileIdentity, long>
+        {
+            [requestRef] = 65_536,
+            [request.Admission] = 65_536,
+            [request.Face] = 16 * 1024 * 1024
+        });
+        void VerifyAdmission()
+        {
+            cancellation.ThrowIfCancellationRequested();
+            CheckExpiry();
+            context.VerifyContextIdentity(cancellation);
+            context.VerifyBoundedReference(request.Admission.Path, "rights", request.Admission.Sha256, 65_536, cancellation);
+            CheckExpiry();
+        }
+        void CheckExpiry()
+        {
+            if (admission.ExpiresAt <= time.GetUtcNow())
+                throw new InvalidOperationException("Buffered playback authorization expired while the exact audio was loaded.");
+        }
+        VerifyAdmission();
+        using var stream = context.OpenRegisteredReference(request.Wav.Path, "input", request.Wav.Sha256, cancellation);
+        VerifyAdmission();
+        var initialWaveBytes = stream.Length;
+        if (initialWaveBytes < 44 || initialWaveBytes > maximumWave)
+            throw new InvalidOperationException("The private buffered WAV exceeds its byte bounds.");
+        long? decodeBudget = context.MaxPrivateBytes is null ? null : memory.Remaining + length * sizeof(float);
         var loaded = DecodeWave(stream, request.PlayableStart.Value, request.PlayableEnd.Value,
-            admission.ExpiresAt, time, cancellation);
+            admission.ExpiresAt, time, cancellation, request.Wav.Sha256, VerifyAdmission, decodeBudget, maximumWave);
         try
         {
-            CheckWave(stream, request.Wav.Sha256);
             if (loaded.Rate != take.Clock.Rate || loaded.Channels != 1 || loaded.Samples.LongLength != length)
                 throw new InvalidOperationException("The exact prepared face clock and decoded mono WAV interval differ.");
-            context.ValidateFresh();
-            cancellation.ThrowIfCancellationRequested();
+            context.ValidateFresh(cancellation);
+            VerifyAdmission();
+            context.VerifyBoundedReference(request.Wav.Path, "input", request.Wav.Sha256, maximumWave,
+                cancellation, minimumBytes: 44, beforeBody: VerifyAdmission);
+            VerifyAdmission();
             var remaining = admission.ExpiresAt - time.GetUtcNow();
             if (remaining <= TimeSpan.Zero)
                 throw new InvalidOperationException("Buffered playback authorization expired while the exact audio was loaded.");
@@ -121,7 +150,8 @@ public sealed class BufferedPerformanceTransport : IDisposable
     }
 
     internal static DecodedWave DecodeWave(Stream stream, long start, long end, DateTimeOffset expiresAt,
-        TimeProvider time, CancellationToken cancellation)
+        TimeProvider time, CancellationToken cancellation, string? sha256 = null, Action? revalidate = null,
+        long? memoryBudget = null, long maximumWave = PcmWave.MaximumBytes)
     {
         cancellation.ThrowIfCancellationRequested();
         var remaining = expiresAt - time.GetUtcNow();
@@ -130,7 +160,8 @@ public sealed class BufferedPerformanceTransport : IDisposable
         var timerLimit = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
         using var expiry = new CancellationTokenSource(remaining <= timerLimit ? remaining : Timeout.InfiniteTimeSpan, time);
         using var decoding = CancellationTokenSource.CreateLinkedTokenSource(cancellation, expiry.Token);
-        return PcmWave.Decode(stream, start, end, decoding.Token);
+        return sha256 is null ? PcmWave.Decode(stream, start, end, decoding.Token)
+            : PcmWave.DecodeAuthenticated(stream, sha256, start, end, memoryBudget, decoding.Token, revalidate, maximumWave);
     }
 
     /// <summary>Queue an exact slice of the admitted source; retries after backpressure keep the same sequence.</summary>
@@ -323,22 +354,25 @@ public sealed class BufferedPerformanceTransport : IDisposable
 
     static bool Normalized(float value) => float.IsFinite(value) && value is >= -1 and <= 1;
 
-    static T ReadRegistered<T>(Workspace workspace, FileIdentity reference, string kind, int limit, WorkingMemory memory)
+    static T ReadRegistered<T>(Workspace workspace, FileIdentity reference, string kind, int limit, WorkingMemory memory,
+        CancellationToken cancellation)
     {
         PerformanceJson.ValidateIdentity(reference);
-        if (workspace.HostContext!.HashReference(reference.Path, kind) != reference.Sha256)
-            throw new InvalidOperationException("A buffered live identity differs from its exact registered host reference.");
+        PerformanceJson.RequireMetadataPath(reference.Path);
+        cancellation.ThrowIfCancellationRequested();
         var bytes = new FileInfo(workspace.Resolve(reference.Path)).Length;
         if (bytes is < 1 || bytes > limit)
             throw new InvalidOperationException("The buffered live JSON packet exceeds its declared file bound.");
         memory.Reserve(bytes * 16, "registered JSON packet");
-        return PerformanceJson.Load<T>(workspace, reference, (int)bytes).Value;
+        workspace.HostContext!.VerifyBoundedReference(reference.Path, kind, reference.Sha256, bytes, cancellation);
+        return PerformanceJson.LoadRegistered<T>(workspace, reference, kind, (int)bytes, cancellation: cancellation).Value;
     }
 
     sealed class WorkingMemory
     {
         readonly long limit;
         long reserved;
+        internal long Remaining => limit - reserved;
 
         internal WorkingMemory(long? limit)
         {
@@ -354,13 +388,4 @@ public sealed class BufferedPerformanceTransport : IDisposable
         }
     }
 
-    static void CheckWave(Stream stream, string digest)
-    {
-        if (stream.Length is < 44 or > PcmWave.MaximumBytes)
-            throw new InvalidOperationException("The private buffered WAV exceeds its byte bounds.");
-        stream.Position = 0;
-        if (Convert.ToHexStringLower(SHA256.HashData(stream)) != digest)
-            throw new InvalidOperationException("The exact private buffered WAV changed while reading.");
-        stream.Position = 0;
-    }
 }

@@ -60,6 +60,12 @@ The host registers the launch request as an input and supplies `operation: "stre
 
 Capability discovery reports this as `bufferedPlayback` with a local pipe and prepared mono PCM. The optional operation has no native inference or playback device qualification.
 
+## Use an incremental Audio2Face take
+
+The same pipe protocol can select an authorized completed mono WAV and the streaming-capable regression worker using `stream.profile: "audio2face-3d-regression"`. The host explicitly selects the registered `bubo-audio2face-live-open/v1` request and its live admission in a full-art LOCAL context. The opening request identifies the exact voice bytes and playable interval, the registered installation and model terms, the speech mapping, the admitted rig, and the actor-generation ticket. Use an articulation-only map for the rig and size the audio ring for a full PCM block beyond the first usable provider face frame. The 60 Hz regression admission rejects startup bounds that could fill the ring before that frame.
+
+The game sends ranges of the admitted recording rather than arbitrary new PCM. As the owned worker returns named facial values, `read-audio` exposes the corresponding playable samples. The final sample requires complete verified facial coverage. The pipe retires on authorization withdrawal, its common deadline, cancellation, or a provider failure. A closed session proves that the game reported playback through the complete admitted interval. It does not establish inference quality or audio-device latency. Only the selected `audio2FaceLive` profile loads the native worker. [Worker and setup details](../resources/model-to-performance/audio2face/README.md)
+
 ## Verify locally
 
 ```bash

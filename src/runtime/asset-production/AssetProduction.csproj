@@ -8,6 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="../../Bubo.Host/Bubo.Host.csproj" />
     <InternalsVisibleTo Include="Bubo.Performance.Infrastructure" />
+    <InternalsVisibleTo Include="Bubo.Performance.Application" />
     <InternalsVisibleTo Include="Bubo.Performance.Tests" />
   </ItemGroup>
 </Project>

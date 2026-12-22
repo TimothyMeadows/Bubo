@@ -46,6 +46,15 @@ def main():
           and performance['schemaVersions']['package'] == 'hephaera-performance-package/v1'
           and performance['schemaVersions']['calibration'] == 'bubo-performance-calibration-plan/v1',
           'additive performance operations and package identity')
+    live = performance['audio2FaceLive']
+    check('stream' in performance['operations'] and live['operation'] == 'stream'
+          and live['profile'] == 'audio2face-3d-regression' and live['transport'] == 'local-named-pipe'
+          and live['endpointPrefix'] == performance['bufferedPlayback']['endpointPrefix']
+          and live['input'] == 'authorized-completed-mono-wav' and live['requiresStreamingWorkerBuild'] is True
+          and live['terminalClaim'] is True
+          and set(live['supportedTargets']) == {'win-x64', 'linux-x64'}
+          and all(live[key] is False for key in ('installed', 'verified', 'smokeTested', 'qualified', 'liveSynthesis')),
+          'incremental provider capability is opt-in and makes no qualification claim')
     check({'Bubo.Performance.Domain.dll', 'Bubo.Performance.Application.dll', 'Bubo.Performance.Infrastructure.dll'}
           <= set(capabilities['build']['assemblies']), 'performance assemblies have exact build identities')
     check(all(len(value)==64 for value in capabilities['build']['assemblies'].values()),'all shipped assemblies have build identities')

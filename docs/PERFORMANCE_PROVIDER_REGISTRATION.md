@@ -2,6 +2,8 @@
 
 Use registration to verify the declared file inventory for Audio2Face regression, GNM Head or GNM Prediction. Bubo hashes the files in a declared local tool store and verifies the registered executable and model entries. The receipt identifies the selected target. Running that target requires compatible hardware and a separately authorized source and operation. Downloads, installation, GPU smoke tests and production qualification are separate work.
 
+Run `python tests/test-performance-native-integration.py --help` for the opt-in verification of one registered speech, poses or capture case in a disposable project. Supply the exact published apphost and build receipt, its expected revision and catalogue, the matching API 2 request and protected context, and the fixture's independent expectations. The harness reads the actual native track and attempt receipt. A later invocation can bind the retained result to the exact baked package, independent visible observations and measured speech timing. Its CPU-only `--self-test` validates the evidence checks. Native execution and exact package evidence each have their own status. Model quality and game-asset approval still use the project's separate review.
+
 `doctor` and a `setup` request without a selection report prerequisites. A `setup` request with a `registration` field or a `provision` request without `--execute` checks the existing files and authorization without writing a receipt. `provision --execute` also requires `permissions.provisioning: true` in the protected host context. Only the host supplies this context.
 
 ```bash

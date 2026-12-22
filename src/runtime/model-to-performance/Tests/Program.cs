@@ -3,7 +3,9 @@ using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
 
 if (args is ["gpu-guardian", "run", ..])
-    return await GpuGuardian.Serve(args[2..]);
+    return await Audio2FaceOfflineGuardianFixture.ServeGuardian(args[2..]);
+if (Audio2FaceOfflineGuardianFixture.IsWorker)
+    return Audio2FaceOfflineGuardianFixture.Worker(args);
 if (args is ["--gnm-process-fixture", var processMarker])
     return await GnmOwnedProcessFixture.Worker(processMarker);
 if (args is ["--capture-process-fixture", var captureScenario])
@@ -33,6 +35,13 @@ void Reject(Action action, string name)
 }
 
 static Tick At(long value) => new(value);
+if (args is ["--audio2face-native-wide", var packetRoot])
+{
+    Audio2FaceStreamTests.RunNativeWide(Path.GetFullPath(packetRoot), Check);
+    Console.WriteLine($"PASS: {assertions} assertions on actual native Audio2Face wide packets.");
+    return 0;
+}
+
 var clock = new Clock(24_000, At(96_000));
 var film = new FrameRate(60, 1);
 Check(Timeline.Samples(clock, film).SequenceEqual(Enumerable.Range(0, 241).Select(frame => frame * 400L)), "four seconds at 60 Hz includes the terminal sample");
@@ -166,6 +175,11 @@ using var pcmPacket = new MemoryStream();
 Audio2FaceTrack.WritePcm(pcmPacket, 16_000, downsample);
 Check(pcmPacket.Length == 16 + 4 * downsample.Length && pcmPacket.ToArray().AsSpan(0, 8).SequenceEqual("BUBOPCM1"u8),
     "bounded worker PCM packet has the expected little-endian wire format");
+var longOfflineAudio = new DecodedWave(16_000, 1, 1_600_000, new float[1_600_000]);
+Reject(() => PcmWave.Resample(longOfflineAudio, 48_000, default, 16 * 1024 * 1024),
+    "offline upsampling rejects a combined PCM allocation above the host budget before allocating its output");
+Reject(() => PcmWave.Resample(longOfflineAudio, 16_000, default, 8 * 1024 * 1024),
+    "same-rate offline copying also reserves the original PCM and its derived copy");
 
 var speechMap = new Audio2FaceMap("bubo-audio2face-map/v1", [
     new("skin", "jawOpen", "jaw", 0),
@@ -187,6 +201,7 @@ var projected = Audio2FaceTrack.Decode(callbackBytes, new Clock(24_000, At(2400)
 Check(projected.Track.Kind == "speech" && projected.FirstCallback == -267 && projected.FinalCallbackEnd == 1600
     && projected.Track.Channels[0].Keys[0].Tick == At(-401) && projected.Track.Channels[0].Keys[3].Tick == At(800),
     "named provider frames retain signed pre-roll and absolute master time");
+Audio2FacePacketCaptureFixtures.VerifyOwnedCallbacks(callbackBytes.ToArray(), speechMap, Check);
 Check(Math.Abs(projected.Track.Channels[0].Keys[3].Value!.Value - .375) < 1e-6
     && Math.Abs(projected.Track.Channels[1].Keys[3].Value!.Value - .1875) < 1e-6,
     "skin and tongue maps resolve actual names across a different provider array order");
@@ -206,17 +221,23 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(silent: true), new Clock(24_
 Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400)), 16_000, 1600,
     speechMap with { Bindings = [speechMap.Bindings[0] with { Name = "wrongName" }] }), "missing provider pose name is rejected");
 
+Audio2FaceStreamTests.Run(Check, Reject);
+await Audio2FacePacketCaptureFixtures.Run(Check);
+await Audio2FaceOfflineGuardianFixture.Run(Check);
+Audio2FaceElfDependencyTests.Run(Check);
 PerformanceLiveTests.Run(Check, Reject);
 await DirectoryMoveTests.Run(Check);
 RigPublicationTests.Run(Check, Reject);
 ExpressionResidualTests.Run(Check, Reject);
 await Audio2FaceRegistrationTests.Run(Check);
+await Audio2FaceLiveServiceTests.Run(Check);
 await GnmDispatchFixtures.Run(Check);
 PreparedCaptureFixtures.Run(Check, Reject);
 ContactTimingFixtures.Run(Check, Reject);
 await PreparedCaptureProtectionFixtures.Run(Check);
 var streamCli = args is ["--stream-cli", var selectedCli] ? Path.GetFullPath(selectedCli) : null;
 BufferedPerformanceTests.Run(Check, Reject, streamCli);
+await SpeechMetadataCapFixtures.Run(Check, streamCli);
 Console.WriteLine($"PASS: {assertions} model-to-performance CPU assertions.");
 return 0;
 

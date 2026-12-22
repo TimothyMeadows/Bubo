@@ -1,4 +1,5 @@
 using Bubo.Host;
+using System.Text.Json.Serialization;
 using HostExecutionContext = Bubo.Host.HostExecutionContext;
 namespace Hephaera.AssetProduction;
 
@@ -34,5 +35,16 @@ public interface INativeProcess
 /// <summary>Trusted compiled callers construct jobs; recipe callbacks are never serialized.</summary>
 public sealed record GpuProcessSpec(string Executable,string[] Arguments,string WorkingDirectory,string Log,int TimeoutSeconds,
     long MaximumLogBytes,long? MaximumPrivateBytes,IReadOnlyDictionary<string,string>? Environment=null,
-    IReadOnlyList<GpuInputIdentity>? Inputs=null,string? CompatibilityLock=null,int MaximumWaitSeconds=300);
+    IReadOnlyList<GpuInputIdentity>? Inputs=null,string? CompatibilityLock=null,int MaximumWaitSeconds=300)
+{
+    // The worker consumes derived PCM. The parent verifies the exact WAV under
+    // the lease in its reservation callback, with the original authority.
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+    public GpuInputIdentity? ParentVerifiedWave { get; init; }
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? AuthorityExpiresAt { get; init; }
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+    public GpuReferenceLimit[]? ReferenceLimits { get; init; }
+}
 public sealed record GpuInputIdentity(string Path,string Sha256);
+public sealed record GpuReferenceLimit(string Path,string Kind,string Sha256,long MaximumBytes);

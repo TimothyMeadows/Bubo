@@ -18,11 +18,15 @@ public sealed record GpuGuardianOutcome(string SchemaVersion,string Id,string St
 public static class GpuGuardian
 {
     const string Protocol="bubo-gpu-guardian/v1";
+    const string DeferWave="defer-private-wave-inputs";
     static readonly JsonSerializerOptions Json=new() {PropertyNamingPolicy=JsonNamingPolicy.CamelCase,UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow,MaxDepth=32};
 
     public static async Task Run(HostExecutionContext context,GpuProcessSpec spec,CancellationToken cancellation,Func<CancellationToken,Task>? beforeStart=null)
     {
         cancellation.ThrowIfCancellationRequested();
+        RequireParentWaveAuthority(context,spec,beforeStart);
+        if(spec.ParentVerifiedWave is not null)
+            spec=spec with {ReferenceLimits=CollectReferenceLimits(context)};
         var apphost=Apphost();
         var workspace=new Workspace(context.Root,context);
         var id=Guid.NewGuid().ToString("N");var state=context.StateRoot+"/gpu-guardian/"+id;
@@ -37,6 +41,11 @@ public static class GpuGuardian
         var info=new ProcessStartInfo(linux?"/usr/bin/setsid":apphost) {WorkingDirectory=context.Root,UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true};
         if(linux) info.ArgumentList.Add(apphost);
         foreach(var arg in new[]{"gpu-guardian","run","--api-version","2","--root",context.Root,"--host-context",context.ContextPath,"--job",jobPath,"--job-sha256",jobSha}) info.ArgumentList.Add(arg);
+        if(spec.ParentVerifiedWave is not null)
+        {
+            info.ArgumentList.Add("--"+DeferWave);
+            info.ArgumentList.Add("1");
+        }
         using var process=Process.Start(info) ?? throw new InvalidOperationException("GPU guardian did not start");
         using var sending=new SemaphoreSlim(1,1);
         using var stopped=new CancellationTokenSource();
@@ -71,7 +80,7 @@ public static class GpuGuardian
             // The guardian has just checked the complete queued identity set under
             // its lease. Avoid repeating a multi-minute inventory in the bounded
             // start handshake; it rechecks the inputs after the callback as well.
-            context.ValidateFresh();Validate(context,job,validateInputs:false);
+            Validate(context,job,validateInputs:false,cancellation:deadline.Token);
             if(beforeStart is not null)
             {
                 using var callbackCancellation=CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
@@ -85,6 +94,7 @@ public static class GpuGuardian
                 }
             }
             deadline.Token.ThrowIfCancellationRequested();
+            RequireCurrentAuthority(spec);
             await Send("start "+id);
             var text=await ReadLine(process.StandardOutput,deadline.Token);
             var outcome=JsonSerializer.Deserialize<GpuGuardianOutcome>(text,Json) ?? throw new InvalidOperationException("Missing guardian outcome");
@@ -113,7 +123,9 @@ public static class GpuGuardian
         }
     }
 
-    public static async Task<int> Serve(string[] args)
+    public static Task<int> Serve(string[] args) => Serve(args, File.OpenRead, TimeProvider.System);
+
+    internal static async Task<int> Serve(string[] args, Func<string,Stream> openReference, TimeProvider authorityTime)
     {
         GpuGuardianJob? job=null;Workspace? workspace=null;string? state=null;var retired=true;IDisposable? lease=null;IDisposable? compatibility=null;
         using var cancel=new CancellationTokenSource();
@@ -123,38 +135,77 @@ public static class GpuGuardian
             var options=new Dictionary<string,string>(StringComparer.Ordinal);
             for(var i=0;i<args.Length;i+=2)
                 if(i+1>=args.Length || !args[i].StartsWith("--",StringComparison.Ordinal) || !options.TryAdd(args[i][2..],args[i+1])) throw new InvalidOperationException("Invalid guardian options");
-            if(options.Count!=5 || options.GetValueOrDefault("api-version")!="2") throw new InvalidOperationException("Explicit guardian APIv2 and exact job arguments required");
-            var context=HostExecutionContext.Load(options["root"],options["host-context"]);
-            workspace=new Workspace(context.Root,context);
-            var path=workspace.Resolve(options["job"]);
-            byte[] snapshot;
-            using(var input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
+            var deferWave=options.Remove(DeferWave,out var waveMode);
+            if(options.Count!=5 || options.GetValueOrDefault("api-version")!="2" || deferWave && waveMode!="1")
+                throw new InvalidOperationException("Explicit guardian APIv2 and exact job arguments required");
+            // Authenticate the exact bounded job before the first generic
+            // context scan. Audio jobs retain the parent's metadata ceilings
+            // and never pass the protected WAV body through this child.
+            var verification=new HostExecutionContext.ReferenceVerification(1,openReference,
+                reference=>deferWave && IsPrivateWave(reference))
             {
-                if(input.Length is <2 or >16777216)throw new InvalidOperationException("Guardian job must contain2bytes..16MiB");
-                snapshot=new byte[checked((int)input.Length)];input.ReadExactly(snapshot);
-                if(input.ReadByte()!=-1)throw new InvalidOperationException("Guardian job changed while reading");
-            }
-            if(Convert.ToHexStringLower(SHA256.HashData(snapshot))!=options["job-sha256"])throw new InvalidOperationException("Guardian job hash changed");
-            job=JsonSerializer.Deserialize<GpuGuardianJob>(snapshot,Json) ?? throw new InvalidOperationException("Missing guardian job");
-            if(job.SchemaVersion!=Protocol || job.Root!=context.Root || job.ContextPath!=context.ContextPath || job.ContextSha256!=context.ContextSha256
-                || job.Id.Length!=32 || !job.Id.All(char.IsAsciiHexDigit)) throw new InvalidOperationException("Guardian job/context identity mismatch");
-            state=context.StateRoot+"/gpu-guardian/"+job.Id;
-            if(workspace.Relative(path)!=state+"/job.json")throw new InvalidOperationException("Guardian job must use its canonical task state");
-            Parent(job);
-            Validate(context,job,validateInputs:false);
+                OpenContextFile=deferWave?NativeFileCustody.OpenSingleLinkInput:null
+            };
+            var guard=new NativeFileCustody.WaveReferenceGuard();
+            string? path=null;
+            var context=HostExecutionContext.Load(options["root"],options["host-context"],verification,cancel.Token, admitted=>
+            {
+                var candidateWorkspace=new Workspace(admitted.Root,admitted);
+                path=candidateWorkspace.Resolve(options["job"]);
+                var relative=candidateWorkspace.Relative(path);
+                var prefix=admitted.StateRoot+"/gpu-guardian/";
+                const string suffix="/job.json";
+                if(!relative.StartsWith(prefix,StringComparison.Ordinal) || !relative.EndsWith(suffix,StringComparison.Ordinal)
+                    || relative.Length!=prefix.Length+32+suffix.Length)
+                    throw new InvalidOperationException("Guardian job must use its canonical task state");
+                var parsed=ReadJob(path,options["job-sha256"]);
+                if(parsed.SchemaVersion!=Protocol || parsed.Root!=admitted.Root || parsed.ContextPath!=admitted.ContextPath
+                    || parsed.ContextSha256!=admitted.ContextSha256 || parsed.Id.Length!=32 || !parsed.Id.All(char.IsAsciiHexDigit)
+                    || relative!=prefix+parsed.Id+suffix)
+                    throw new InvalidOperationException("Guardian job/context identity mismatch");
+                Parent(parsed);
+                if(deferWave!=(parsed.Process.ParentVerifiedWave is not null))
+                    throw new InvalidOperationException("Guardian private WAV policy does not match the protected job");
+                job=parsed;
+                state=prefix+parsed.Id;
+                workspace=candidateWorkspace;
+                if(deferWave)
+                    guard.PrivateWaves=NativeFileCustody.RegisteredPrivateWaves(admitted);
+                var limits=AdmitReferenceLimits(admitted,parsed.Process);
+                RequireCurrentAuthority(parsed.Process);
+                if(parsed.Process.AuthorityExpiresAt is { } expires)
+                {
+                    var remaining=expires-DateTimeOffset.UtcNow;
+                    if(remaining<=TimeSpan.Zero)throw new InvalidOperationException("GPU launch authority expired");
+                    if(remaining.TotalMilliseconds<uint.MaxValue-1)cancel.CancelAfter(remaining);
+                }
+                return verification with
+                {
+                    MaximumVerifiedBytes=reference=>limits.TryGetValue(reference,out var limit)?limit:null,
+                    VerifyOpenedFile=deferWave?guard.Verify:null
+                };
+            });
+            if(job is null || workspace is null || state is null || path is null)
+                throw new InvalidOperationException("Missing authenticated guardian job");
+            Validate(context,job,validateInputs:false,cancellation:cancel.Token);
             var start=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var control=Control(job,start,cancel);
             lease=await GpuLease.Acquire(job.Process.MaximumWaitSeconds,cancel.Token);
-            context.ValidateFresh();Parent(job);Validate(context,job,cancellation:cancel.Token);
+            Parent(job);Validate(context,job,cancellation:cancel.Token);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Queued guardian job changed");
             compatibility=job.Process.CompatibilityLock is { } legacy?workspace.Lock(legacy):null;
             await Emit(new(Protocol,job.Id,"leased",true,null));
             await start.Task.WaitAsync(TimeSpan.FromSeconds(Math.Min(30,context.TimeoutSeconds)),cancel.Token);
-            context.ValidateFresh();Parent(job);Validate(context,job,cancellation:cancel.Token);
+            Parent(job);Validate(context,job,cancellation:cancel.Token);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Guardian job changed before launch");
             var runner=new NativeProcess();
-            var native=new HostNativeProcess(context,runner);
+            var native=new HostNativeProcess(context,runner)
+            {
+                AuthorityExpiresAt=job.Process.AuthorityExpiresAt,
+                AuthorityTime=authorityTime
+            };
             cancel.Token.ThrowIfCancellationRequested();
+            RequireCurrentAuthority(job.Process);
             retired=false;
             try
             {
@@ -230,9 +281,74 @@ public static class GpuGuardian
         JsonSerializer.Serialize(output,value,Json);output.Flush(true);
     }
 
+    static GpuGuardianJob ReadJob(string path,string expected)
+    {
+        using var input=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+        var length=input.Length;
+        if(length is <2 or >16777216)throw new InvalidOperationException("Guardian job must contain2bytes..16MiB");
+        var snapshot=new byte[checked((int)length)];input.ReadExactly(snapshot);
+        if(input.ReadByte()!=-1)throw new InvalidOperationException("Guardian job changed while reading");
+        if(Convert.ToHexStringLower(SHA256.HashData(snapshot))!=expected)throw new InvalidOperationException("Guardian job hash changed");
+        return JsonSerializer.Deserialize<GpuGuardianJob>(snapshot,Json) ?? throw new InvalidOperationException("Missing guardian job");
+    }
+
+    static GpuReferenceLimit[] CollectReferenceLimits(HostExecutionContext context)=>
+        context.References.Where(reference=>!IsPrivateWave(reference))
+            .Select(reference=>new GpuReferenceLimit(reference.Path,reference.Kind,reference.Sha256,
+                context.RegisteredReferenceByteLimit(reference.Path,reference.Kind,reference.Sha256,long.MaxValue)))
+            .Where(limit=>limit.MaximumBytes!=long.MaxValue).ToArray();
+
+    static Dictionary<Bubo.Host.HostFileReference,long> AdmitReferenceLimits(HostExecutionContext context,GpuProcessSpec spec)
+    {
+        var limits=spec.ReferenceLimits??[];
+        if(limits.Length>4096 || spec.ParentVerifiedWave is null && (limits.Length!=0 || spec.AuthorityExpiresAt is not null))
+            throw new InvalidOperationException("Unexpected guardian reference limits");
+        var registered=context.References.ToHashSet();
+        var result=new Dictionary<Bubo.Host.HostFileReference,long>();
+        foreach(var limit in limits)
+        {
+            var reference=new Bubo.Host.HostFileReference(limit.Path,limit.Sha256,limit.Kind);
+            if(limit.MaximumBytes<=0 || !registered.Contains(reference) || IsPrivateWave(reference)
+                || !result.TryAdd(reference,limit.MaximumBytes))
+                throw new InvalidOperationException("Guardian metadata limit does not match an exact registered reference");
+        }
+        return result;
+    }
+
+    static void RequireCurrentAuthority(GpuProcessSpec spec)
+    {
+        if(spec.AuthorityExpiresAt is { } expires && expires<=DateTimeOffset.UtcNow)
+            throw new InvalidOperationException("GPU launch authority expired");
+    }
+
+    internal static void RequireParentWaveAuthority(HostExecutionContext context,GpuProcessSpec spec,Func<CancellationToken,Task>? beforeStart)
+    {
+        if(spec.ParentVerifiedWave is null)return;
+        if(beforeStart is null)throw new InvalidOperationException("Parent-owned WAV verification requires a reservation callback");
+        ValidateWaveIdentity(context,spec);
+    }
+
+    static bool IsWavePath(string path)=>path.EndsWith(".wav",StringComparison.OrdinalIgnoreCase);
+    static bool IsPrivateWave(Bubo.Host.HostFileReference reference)=>reference.Kind=="input" && IsWavePath(reference.Path);
+
+    static void ValidateWaveIdentity(HostExecutionContext context,GpuProcessSpec spec)
+    {
+        if(spec.ParentVerifiedWave is not { } wave)return;
+        var declared=spec.Inputs??[];
+        if(declared.Count>65536)throw new InvalidOperationException("GPU input identity set exceeds its bound");
+        var pathComparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
+        var privateWaves=NativeFileCustody.RegisteredPrivateWaves(context).ToHashSet(pathComparer);
+        if(!IsWavePath(wave.Path) || declared.Any(file=>privateWaves.Contains(Path.GetFullPath(file.Path,context.Root))))
+            throw new InvalidOperationException("Private WAV files cannot be ordinary guardian inputs");
+        context.RequireDeferredReference(wave.Path,"input",wave.Sha256);
+    }
+
     static void Validate(HostExecutionContext context,GpuGuardianJob job,bool validateInputs=true,CancellationToken cancellation=default)
     {
-        context.ValidateFresh();
+        cancellation.ThrowIfCancellationRequested();
+        ValidateWaveIdentity(context,job.Process);
+        RequireCurrentAuthority(job.Process);
+        context.ValidateFresh(cancellation);
         if(context.InspectionOnly)throw new InvalidOperationException("Read-only inspection cannot claim GPU production ownership");
         var spec=job.Process;
         context.EnsureToolAllowed(spec.Executable);
@@ -245,31 +361,49 @@ public static class GpuGuardian
         if(spec.CompatibilityLock is { } legacy)context.EnsureWriteAllowed(legacy);
         if(spec.Inputs is {Count:>65536})throw new InvalidOperationException("GPU input identity set exceeds its bound");
         if(!validateInputs)return;
+        var comparison=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
+        var bounded=(spec.ReferenceLimits??[]).ToDictionary(item=>Path.GetFullPath(item.Path,context.Root),comparison);
+        var privateWaves=spec.ParentVerifiedWave is null?[]:NativeFileCustody.RegisteredPrivateWaves(context);
+        var custody=new NativeFileCustody.WaveReferenceGuard { PrivateWaves=privateWaves };
         foreach(var file in spec.Inputs??[])
         {
             cancellation.ThrowIfCancellationRequested();
-            if(file.Sha256.Length!=64 || !file.Sha256.All(char.IsAsciiHexDigit) || InputHash(context,file.Path)!=file.Sha256)
+            if(bounded.TryGetValue(Path.GetFullPath(file.Path,context.Root),out var limit))
+            {
+                context.VerifyBoundedReference(limit.Path,limit.Kind,file.Sha256,limit.MaximumBytes,cancellation);
+                continue;
+            }
+            if(file.Sha256.Length!=64 || !file.Sha256.All(char.IsAsciiHexDigit) || InputHash(context,file.Path,custody)!=file.Sha256)
                 throw new InvalidOperationException("GPU input changed while waiting for ownership");
         }
         cancellation.ThrowIfCancellationRequested();
+        RequireCurrentAuthority(spec);
     }
 
-    static string InputHash(HostExecutionContext context,string path)
+    static string InputHash(HostExecutionContext context,string path,NativeFileCustody.WaveReferenceGuard custody)
     {
         var full=Path.GetFullPath(path,context.Root);
         var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
         bool Within(string child,string root)=>child.Equals(Path.TrimEndingDirectorySeparator(root),comparison)
             || child.StartsWith(Path.TrimEndingDirectorySeparator(root)+Path.DirectorySeparatorChar,comparison);
-        if(Within(full,context.Root))return Workspace.Hash(context.ResolveReadPath(path));
+        if(Within(full,context.Root))return CheckedHash(context.ResolveReadPath(path));
         var bundle=Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
         if(Within(full,bundle))
         {
             // Fixed runtime resources live beside this exact built apphost,
             // outside a caller's project. No sibling-source search is allowed.
             var resources=new Workspace(bundle);
-            return resources.HashFile(resources.Resolve(Path.GetRelativePath(bundle,full)));
+            return CheckedHash(resources.Resolve(Path.GetRelativePath(bundle,full)));
         }
-        return context.HashToolFile(full);
+        return !custody.HasWaves?context.HashToolFile(full):context.HashToolFile(full,
+            file=>NativeFileCustody.OpenDistinctDependency(file,custody));
+
+        string CheckedHash(string file)
+        {
+            if(!custody.HasWaves)return Workspace.Hash(file);
+            using var stream=NativeFileCustody.OpenDistinctDependency(file,custody);
+            return Convert.ToHexStringLower(SHA256.HashData(stream));
+        }
     }
 
     static string Apphost()

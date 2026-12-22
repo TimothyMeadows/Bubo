@@ -10,7 +10,22 @@ namespace Bubo.Performance.Application;
 public sealed record BufferedPipeOutcome(string Terminal, BufferedPerformanceTicket? Ticket,
     BufferedPerformanceProgress? Progress);
 
-/// <summary>One opt-in prepared line over a current-user-only, local, bounded named pipe.</summary>
+internal interface ILocalPerformanceTransport : IDisposable
+{
+    BufferedPerformanceInfo Info { get; }
+    BufferedAudioAck PushAudio(BufferedPerformanceTicket active, long sequence, Tick start, int count);
+    int ReadForPlayback(BufferedPerformanceTicket active, Span<float> target);
+    LivePoseResult Present(BufferedPerformanceTicket active, Tick played, Span<float> pose);
+    Tick Flush(BufferedPerformanceTicket active);
+    bool Cancel(BufferedPerformanceTicket active);
+    bool Close(BufferedPerformanceTicket active);
+    BufferedPerformanceProgress Progress();
+}
+
+internal delegate ILocalPerformanceTransport OpenLocalPerformanceTransport(
+    Workspace workspace, FileIdentity request, TimeProvider? time, CancellationToken cancellation);
+
+/// <summary>One opt-in line over a current-user-only, local, bounded named pipe.</summary>
 public static class BufferedPerformancePipe
 {
     public const string EndpointPrefix = "bubo-face-";
@@ -35,9 +50,11 @@ public static class BufferedPerformancePipe
 
     internal static async Task<BufferedPipeOutcome> ServeOnce(Workspace workspace, string endpoint,
         TimeProvider? time, CancellationToken cancellation, FileIdentity? expectedOpen,
-        Action<BufferedPerformanceProgress>? retainProgress)
+        Action<BufferedPerformanceProgress>? retainProgress, OpenLocalPerformanceTransport? openTransport = null,
+        Action? verifyAuthority = null, Action<string>? verifyTerminal = null)
     {
         ValidateEndpoint(endpoint);
+        CheckTransportSelection(expectedOpen, openTransport);
         var context = workspace.HostContext ?? throw new InvalidOperationException("The local port requires protected host admission.");
         if (context.InspectionOnly || context.MediaOnly)
             throw new InvalidOperationException("The local port requires full art host context.");
@@ -48,24 +65,35 @@ public static class BufferedPerformancePipe
             : new NamedPipeServerStream(endpoint, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 4096, 4096);
         await pipe.WaitForConnectionAsync(overall.Token);
-        return await ServeConnected(workspace, pipe, time, overall.Token, expectedOpen, retainProgress);
+        return await ServeConnected(workspace, pipe, time, overall.Token, expectedOpen, retainProgress, openTransport,
+            verifyAuthority, verifyTerminal);
     }
 
     internal static async Task<BufferedPipeOutcome> ServeConnected(Workspace workspace, Stream pipe, TimeProvider? time,
-        CancellationToken overall, FileIdentity? expectedOpen, Action<BufferedPerformanceProgress>? retainProgress)
+        CancellationToken overall, FileIdentity? expectedOpen, Action<BufferedPerformanceProgress>? retainProgress,
+        OpenLocalPerformanceTransport? openTransport = null, Action? verifyAuthority = null, Action<string>? verifyTerminal = null)
     {
+        CheckTransportSelection(expectedOpen, openTransport);
         var input = new CommandReader();
         var packet = await input.Read(pipe, overall);
         if (packet is null) return new BufferedPipeOutcome("disconnected", null, null);
         var open = DecodeCommand(packet, opening: true).Request!;
         if (expectedOpen is not null && open != expectedOpen)
             throw new InvalidOperationException("The first local command must select the exact protected buffered open request.");
-        using var transport = BufferedPerformanceTransport.Open(workspace, open, time, overall);
-        return await RunSession(pipe, input, transport, overall, retainProgress);
+        using var transport = openTransport is null
+            ? new PreparedTransport(BufferedPerformanceTransport.Open(workspace, open, time, overall))
+            : openTransport(workspace, open, time, overall);
+        return await RunSession(pipe, input, transport, overall, retainProgress, verifyAuthority, verifyTerminal);
     }
 
-    static async Task<BufferedPipeOutcome> RunSession(Stream pipe, CommandReader input, BufferedPerformanceTransport transport,
-        CancellationToken overall, Action<BufferedPerformanceProgress>? retainProgress)
+    static void CheckTransportSelection(FileIdentity? expectedOpen, OpenLocalPerformanceTransport? openTransport)
+    {
+        if (openTransport is not null && expectedOpen is null)
+            throw new InvalidOperationException("A selected local transport requires an exact protected open request.");
+    }
+
+    static async Task<BufferedPipeOutcome> RunSession(Stream pipe, CommandReader input, ILocalPerformanceTransport transport,
+        CancellationToken overall, Action<BufferedPerformanceProgress>? retainProgress, Action? verifyAuthority, Action<string>? verifyTerminal)
     {
         long delivered = 0;
         BufferedPerformanceProgress Progress() => transport.Progress() with { HandedToPlayback = new Tick(delivered) };
@@ -78,11 +106,13 @@ public static class BufferedPerformancePipe
             session.CancelAfter(transport.Info.Lifetime);
             var token = session.Token;
             var maximumBlock = Math.Min(MaximumWireFrames, transport.Info.MaximumBlock);
+            verifyAuthority?.Invoke();
             await Send(pipe, new Reply(ResponseSchema, "open", "accepted", new { transport.Info, maximumWireFrames = maximumBlock }), token);
 
             while (await input.Read(pipe, token) is { } packet)
             {
                 var command = DecodeCommand(packet);
+                if (command.Ticket == transport.Info.Ticket && command.Operation != "cancel") verifyAuthority?.Invoke();
                 Reply result;
                 int audioFrames;
                 try { result = Execute(transport, command, maximumBlock, out audioFrames); }
@@ -91,9 +121,13 @@ public static class BufferedPerformancePipe
                     audioFrames = 0;
                     result = new Reply(ResponseSchema, command.Operation, "rejected", Error: "invalid-command-or-state");
                 }
+                if (audioFrames != 0 || result is { Operation: "close" or "present", Status: "accepted" })
+                    verifyAuthority?.Invoke();
+                var terminal = result is { Operation: "cancel" or "close", Status: "accepted" };
+                if (terminal) verifyTerminal?.Invoke(result.Operation);
                 await Send(pipe, result, token);
                 delivered += audioFrames;
-                if (result.Status == "accepted" && result.Operation is ("cancel" or "close"))
+                if (terminal)
                     return new BufferedPipeOutcome(result.Operation == "close" ? "closed" : "canceled",
                         transport.Info.Ticket, Progress());
             }
@@ -147,7 +181,7 @@ public static class BufferedPerformancePipe
     static int UnixSocketPathBytes(string temporaryRoot, string endpoint) =>
         Encoding.UTF8.GetByteCount(Path.Combine(temporaryRoot, "CoreFxPipe_" + endpoint));
 
-    static Reply Execute(BufferedPerformanceTransport transport, Command command, int maximumBlock, out int audioFrames)
+    static Reply Execute(ILocalPerformanceTransport transport, Command command, int maximumBlock, out int audioFrames)
     {
         audioFrames = 0;
         var ticket = command.Ticket!;
@@ -193,6 +227,22 @@ public static class BufferedPerformancePipe
                 throw new NotSupportedException("A validated buffered operation has no handler.");
         }
         return new Reply(ResponseSchema, command.Operation, status, result);
+    }
+
+    sealed class PreparedTransport(BufferedPerformanceTransport transport) : ILocalPerformanceTransport
+    {
+        public BufferedPerformanceInfo Info => transport.Info;
+        public BufferedAudioAck PushAudio(BufferedPerformanceTicket active, long sequence, Tick start, int count) =>
+            transport.PushAudio(active, sequence, start, count);
+        public int ReadForPlayback(BufferedPerformanceTicket active, Span<float> target) =>
+            transport.ReadForPlayback(active, target);
+        public LivePoseResult Present(BufferedPerformanceTicket active, Tick played, Span<float> pose) =>
+            transport.Present(active, played, pose);
+        public Tick Flush(BufferedPerformanceTicket active) => transport.Flush(active);
+        public bool Cancel(BufferedPerformanceTicket active) => transport.Cancel(active);
+        public bool Close(BufferedPerformanceTicket active) => transport.Close(active);
+        public BufferedPerformanceProgress Progress() => transport.Progress();
+        public void Dispose() => transport.Dispose();
     }
 
     static async Task Send(Stream pipe, Reply reply, CancellationToken token)

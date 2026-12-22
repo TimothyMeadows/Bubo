@@ -371,7 +371,7 @@ public sealed partial class PerformanceService
     long ReadFile(string path, FileIdentity reference)
     {
         PerformanceJson.ValidateIdentity(reference);
-        using var stream = File.OpenRead(workspace.Resolve(path));
+        using var stream = context.OpenWorkspaceFile(path);
         var length = stream.Length;
         if (length is < 1 or > ArtifactLimit || Convert.ToHexStringLower(SHA256.HashData(stream)) != reference.Sha256
             || stream.Position != length || stream.Length != length)
@@ -382,7 +382,7 @@ public sealed partial class PerformanceService
     PackageFile CopyArtifact(FileIdentity source, string destination)
     {
         var length = ReadFile(source.Path, source);
-        using (var input = File.OpenRead(workspace.Resolve(source.Path)))
+        using (var input = context.OpenWorkspaceFile(source.Path))
         using (var output = new FileStream(workspace.ResolveWrite(destination), FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             var buffer = new byte[64 * 1024];

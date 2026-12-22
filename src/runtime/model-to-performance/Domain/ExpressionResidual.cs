@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Numerics;
+
 namespace Bubo.Performance.Domain;
 
 public static partial class Mixer
@@ -6,7 +9,7 @@ public static partial class Mixer
     public const string RecipeV2 = "bubo-performance-recipe/v2";
     public const string ResidualSchema = "bubo-performance-expression-residual/v1";
     public const int MaximumResidualRules = 32;
-    const double MinimumClosureSpan = .001;
+    const int MinimumClosureDecimalPlaces = 3;
     const double MaximumResidualInterpolationError = .00025;
 
     static void ValidateResidualProfile(Recipe recipe)
@@ -45,7 +48,7 @@ public static partial class Mixer
                 throw new InvalidOperationException("The declared speech closure signal must support the selected threshold above calibrated neutral.");
             // Avoid turning the float precision of the delivered weight into a
             // large discontinuity in the residual mask near calibrated neutral.
-            if (rule.ClosureThreshold < closure.Neutral + MinimumClosureSpan)
+            if (!HasMinimumClosureSpan(closure.Neutral, rule.ClosureThreshold))
                 throw new InvalidOperationException("The speech closure threshold must be at least 0.001 above calibrated neutral.");
             if (!sources.TryGetValue(rule.ExpressionSource, out var expression)
                 || !expression.Channels.TryGetValue(rule.Channel, out var expressionTrack))
@@ -57,6 +60,27 @@ public static partial class Mixer
             result.Add(rule.Channel, new BoundResidual(rule, closure, speech, closureTrack, speechTrack, expression, expressionTrack));
         }
         return result;
+    }
+
+    static bool HasMinimumClosureSpan(double neutral, double threshold)
+    {
+        // Compare the round-trip decimal values without rounding their difference back to a double.
+        var (baseValue, basePlaces) = RoundTripDecimal(neutral);
+        var (limitValue, limitPlaces) = RoundTripDecimal(threshold);
+        var scale = Math.Max(MinimumClosureDecimalPlaces, Math.Max(basePlaces, limitPlaces));
+        var difference = limitValue * BigInteger.Pow(10, scale - limitPlaces) - baseValue * BigInteger.Pow(10, scale - basePlaces);
+        return difference >= BigInteger.Pow(10, scale - MinimumClosureDecimalPlaces);
+    }
+
+    static (BigInteger Value, int DecimalPlaces) RoundTripDecimal(double value)
+    {
+        var culture = CultureInfo.InvariantCulture;
+        var scientific = value.ToString("R", culture).Split('E');
+        var exponent = scientific.Length == 1 ? 0 : int.Parse(scientific[1], culture);
+        var significand = scientific[0].Split('.');
+        var fraction = significand.Length == 1 ? string.Empty : significand[1];
+        var decimalPlaces = fraction.Length - exponent;
+        return (BigInteger.Parse(significand[0] + fraction, culture), decimalPlaces);
     }
 
     static bool UnsignedShape(RigChannel channel, string region) => channel.Region == region

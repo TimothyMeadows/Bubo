@@ -23,26 +23,63 @@ internal static class PerformanceJson
 
     internal static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
+    internal static void RequireMetadataPath(string path)
+    {
+        if (path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("A private WAV cannot be used as a performance metadata descriptor.");
+    }
+
     internal static Packet<T> Load<T>(Workspace workspace, FileIdentity reference, int maximum = MaximumBytes,
-        Action<JsonElement>? validateShape = null)
+        Action<JsonElement>? validateShape = null, CancellationToken cancellation = default)
+        => LoadIdentified<T>(workspace, reference, maximum, validateShape, cancellation, null);
+
+    internal static Packet<T> LoadRegistered<T>(Workspace workspace, FileIdentity reference, string kind,
+        int maximum, Action<JsonElement>? validateShape = null, CancellationToken cancellation = default)
+    {
+        RequireMetadataPath(reference.Path);
+        maximum = checked((int)workspace.HostContext!.RegisteredReferenceByteLimit(reference.Path, kind, reference.Sha256, maximum));
+        return LoadIdentified<T>(workspace, reference, maximum, validateShape, cancellation,
+            () => workspace.HostContext!.OpenRegisteredReference(reference.Path, kind, reference.Sha256, cancellation));
+    }
+
+    static Packet<T> LoadIdentified<T>(Workspace workspace, FileIdentity reference, int maximum,
+        Action<JsonElement>? validateShape, CancellationToken cancellation, Func<Stream>? open)
     {
         ValidateIdentity(reference);
-        var result = Load<T>(workspace, reference.Path, maximum, validateShape);
+        var result = Read<T>(workspace, reference.Path, maximum, validateShape, cancellation, open);
         if (result.Identity != reference)
             throw new InvalidOperationException("Performance reference digest changed: " + reference.Path);
         return result;
     }
 
     internal static Packet<T> Load<T>(Workspace workspace, string path, int maximum = MaximumBytes,
-        Action<JsonElement>? validateShape = null)
+        Action<JsonElement>? validateShape = null, CancellationToken cancellation = default)
+        => Read<T>(workspace, path, maximum, validateShape, cancellation, null);
+
+    static Packet<T> Read<T>(Workspace workspace, string path, int maximum, Action<JsonElement>? validateShape,
+        CancellationToken cancellation, Func<Stream>? open)
     {
+        cancellation.ThrowIfCancellationRequested();
         ValidatePath(path);
-        using var stream = File.OpenRead(workspace.Resolve(path));
-        if (stream.Length < 1 || stream.Length > maximum) throw new InvalidOperationException("Performance input byte budget exceeded.");
-        var bytes = new byte[checked((int)stream.Length)];
-        stream.ReadExactly(bytes);
+        using var stream = open is null
+            ? workspace.HostContext?.OpenWorkspaceFile(path) ?? File.OpenRead(workspace.Resolve(path))
+            : open();
+        var length = stream.Length;
+        if (length < 1 || length > maximum) throw new InvalidOperationException("Performance input byte budget exceeded.");
+        var bytes = new byte[checked((int)length)];
+        for (var offset = 0; offset < bytes.Length;)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var count = stream.Read(bytes.AsSpan(offset, Math.Min(65_536, bytes.Length - offset)));
+            if (count == 0) throw new EndOfStreamException("Performance input ended before its recorded length.");
+            offset += count;
+        }
+        cancellation.ThrowIfCancellationRequested();
         if (stream.ReadByte() != -1) throw new InvalidOperationException("Performance input changed while being read.");
-        return new Packet<T>(new FileIdentity(path, Hash(bytes)), Decode<T>(bytes, validateShape));
+        cancellation.ThrowIfCancellationRequested();
+        var packet = new Packet<T>(new FileIdentity(path, Hash(bytes)), Decode<T>(bytes, validateShape));
+        cancellation.ThrowIfCancellationRequested();
+        return packet;
     }
 
     internal static T Decode<T>(byte[] bytes, Action<JsonElement>? validateShape = null)

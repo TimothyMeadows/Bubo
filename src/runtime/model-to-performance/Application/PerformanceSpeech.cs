@@ -1,50 +1,147 @@
+using System.Text.Json.Nodes;
 using Bubo.Performance.Domain;
 
 namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService
 {
-    const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
-
-    async Task<object> GenerateSpeech(PerformanceRequest request, CancellationToken cancellation)
+    internal const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
+    internal TimeProvider SpeechTime { get; init; } = TimeProvider.System;
+    sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
+        Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority,
+        Func<CancellationToken, Task> Reserve, Func<FileIdentity?> VerifyIssuedClaim)
     {
-        if (context.Pipeline != "LOCAL" || !context.HasExplicitMediaStateRoot)
-            throw new InvalidOperationException("Audio2Face speech requires an explicit full-art LOCAL media policy and shared media state.");
+        internal FileIdentity VerifyClaim() => VerifyIssuedClaim()
+            ?? throw new InvalidOperationException("Audio2Face output requires the original attempt reservation.");
+    }
+
+    async Task<object> GenerateSpeech(PerformanceRequest request, FileIdentity requestReference, CancellationToken cancellation)
+    {
         var selection = request.Speech!;
+        var admitted = AdmitSpeech(selection, request.RequestId, new SpeechDispatchMetadata(requestReference), cancellation);
+        var input = admitted.Input;
+        var projection = await speech.Generate(input, () => admitted.VerifyPlaybackAuthority(cancellation), admitted.Reserve, cancellation);
+        admitted.Revalidate(cancellation);
+        var claim = admitted.VerifyClaim();
+        var track = PerformanceJson.Write(workspace, input.Attempt + "/speech-track.json", projection.Track);
+        var provisional = PerformanceJson.Write(workspace, input.Attempt + "/receipt.pending.json", new
+        {
+            schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
+            model = input.Installation.Model, sdkRevision = input.Installation.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
+            authorization = selection.Authorization, terms = selection.Terms, claim,
+            selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.Callbacks, projection.ProviderRate,
+            projection.FrameCount, projection.FrameRate, firstCallback = new Tick(projection.FirstCallback),
+            finalCallbackEnd = new Tick(projection.FinalCallbackEnd), projection.UnmappedNames, resampler = "centered-hann-sinc-v1",
+            filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
+        });
+        var evidence = PublishProviderReceipt(provisional, input.Attempt, () =>
+        {
+            admitted.VerifyPlaybackAuthority(cancellation);
+            _ = admitted.VerifyClaim();
+        }, cancellation);
+        return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
+    }
+
+    FileIdentity PublishProviderReceipt(FileIdentity pending, string attempt, Action verifyAuthorityAndClaim,
+        CancellationToken cancellation)
+    {
+        const int maximumReceiptBytes = 2_097_152;
+        var published = new FileIdentity(attempt + "/receipt.json", pending.Sha256);
+        verifyAuthorityAndClaim();
+        _ = PerformanceJson.Load<JsonObject>(workspace, pending, maximumReceiptBytes, cancellation: cancellation);
+        File.Move(workspace.Resolve(pending.Path), workspace.ResolveWrite(published.Path));
+        try
+        {
+            verifyAuthorityAndClaim();
+            _ = PerformanceJson.Load<JsonObject>(workspace, published, maximumReceiptBytes, cancellation: cancellation);
+            verifyAuthorityAndClaim();
+            return published;
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                // Only the exact receipt we wrote may return to staging. A conflicting
+                // file or a failure during retirement must keep the original error intact.
+                _ = PerformanceJson.Load<JsonObject>(workspace, published, maximumReceiptBytes);
+                File.Move(workspace.Resolve(published.Path), workspace.ResolveWrite(pending.Path));
+            }
+            catch (Exception retirement)
+            {
+                failure.Data["bubo-provider-receipt-retirement-failure"] = retirement.GetType().Name;
+            }
+            throw;
+        }
+    }
+
+    AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, SpeechDispatchMetadata dispatch, CancellationToken cancellation,
+        Action<CancellationToken>? verifyAdditionalAuthority = null, FileIdentity? liveAdmission = null)
+    {
+        PerformanceAudioContext.RequireLocalSpeechContext(context);
         Timeline.ValidateClock(selection.Clock);
         if (selection.PlayableStart.Value < 0 || selection.PlayableEnd.Value <= selection.PlayableStart.Value
             || selection.PlayableEnd.Value - selection.PlayableStart.Value != selection.Clock.Length.Value)
             throw new InvalidOperationException("Speech playable sample interval must match its declared master clock.");
-        PerformanceJson.ValidateIdentity(selection.Wav);
-        if (!selection.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Audio2Face speech expects the exact authorized WAV take.");
-        var grant = ReadAuthorization(selection.Authorization, selection.Wav);
-        if (grant.Scope != "speech-analysis" || context.HashReference(selection.Wav.Path, "input") != selection.Wav.Sha256)
+        PerformanceAudioContext.RequireWaveReference(context, selection.Wav, "Audio2Face speech expects the exact authorized WAV take.");
+        var grant = ReadAuthorization(selection.Authorization, selection.Wav, cancellation);
+        if (grant.Scope != "speech-analysis")
             throw new InvalidOperationException("Audio2Face requires current speech-analysis rights for the exact WAV take.");
-        var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms);
-        var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144);
+        var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms, cancellation);
+        var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144, cancellation: cancellation);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
-        void Fresh()
+        var audioContext = PerformanceAudioContext.EnsureWaveCustody(context, cancellation, metadata:
+            PerformanceAudioContext.SpeechMetadataBounds(selection.Installation, selection.Map, selection.Authorization,
+                selection.Terms, liveAdmission, dispatch));
+        void CheckRights(CancellationToken token)
         {
-            cancellation.ThrowIfCancellationRequested();
-            context.ValidateFresh();
-            RequireUnexpired(grant);
-            if (terms.ExpiresAt <= DateTimeOffset.UtcNow)
+            token.ThrowIfCancellationRequested();
+            var now = SpeechTime.GetUtcNow();
+            if (grant.ExpiresAt <= now)
+                throw new InvalidOperationException("The performance source authorization expired.");
+            if (terms.ExpiresAt <= now)
                 throw new InvalidOperationException("Audio2Face installation authorization expired.");
         }
-        Fresh();
+        void Fresh(CancellationToken token)
+        {
+            VerifyPlaybackAuthority(token);
+            audioContext.VerifyBoundedReference(selection.Wav.Path, "input", selection.Wav.Sha256, PcmWave.MaximumBytes,
+                token, minimumBytes: 44, beforeBody: () => VerifyPlaybackAuthority(token));
+            VerifyPlaybackAuthority(token);
+            audioContext.ValidateFresh(token);
+            VerifyPlaybackAuthority(token);
+        }
+        void VerifyPlaybackAuthority(CancellationToken token)
+        {
+            CheckRights(token);
+            audioContext.VerifyContextIdentity(token);
+            foreach (var policy in audioContext.References.Where(reference => reference.Kind == "policy"))
+                audioContext.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, token);
+            audioContext.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, token);
+            audioContext.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, token);
+            CheckRights(token);
+            verifyAdditionalAuthority?.Invoke(token);
+            CheckRights(token);
+        }
+        Fresh(cancellation);
         var id = Guid.NewGuid().ToString("N");
         var attempt = context.StateRoot + "/audio2face/attempts/" + id;
         var claims = context.MediaStateRoot + "/model-to-performance/audio2face/" + selection.Wav.Sha256;
         var input = new SpeechNativeInput(attempt, install, selection.Installation, selection.Terms, selection.Wav,
             selection.Authorization, selection.Map, mapping, selection.Clock, selection.PlayableStart, selection.PlayableEnd,
-            terms.MaximumAttempts);
-        var projection = await speech.Generate(input, token =>
+            terms.MaximumAttempts) { LiveAdmission = liveAdmission, DispatchMetadata = dispatch };
+        var reservationWrite = new object();
+        FileIdentity? reserved = null;
+        Task Reserve(CancellationToken providerCancellation)
         {
+            using var reservationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation, providerCancellation);
+            var token = reservationCancellation.Token;
+            Fresh(token);
             token.ThrowIfCancellationRequested();
-            Fresh();
             Directory.CreateDirectory(workspace.ResolveWrite(claims));
             using var ownership = workspace.Lock(claims + "/claim.lock");
+            token.ThrowIfCancellationRequested();
+            lock (reservationWrite)
+                if (reserved is not null) throw new InvalidOperationException("This Audio2Face attempt already has a reservation.");
             var allowance = claims + "/allowance.json";
             if (!File.Exists(workspace.Resolve(allowance)))
                 _ = PerformanceJson.Write(workspace, allowance, input.MaximumAttempts);
@@ -52,36 +149,38 @@ public sealed partial class PerformanceService
             if (original is < 1 or > 16 || Directory.EnumerateFiles(workspace.Resolve(claims), "claim-*.json")
                     .Take(Math.Min(original, input.MaximumAttempts)).Count() >= Math.Min(original, input.MaximumAttempts))
                 throw new InvalidOperationException("The immutable Audio2Face attempt allowance for this source is exhausted.");
-            _ = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
+            VerifyPlaybackAuthority(token);
+            lock (reservationWrite)
             {
-                task = context.TaskId, attempt, request.RequestId, selection.Wav, selection.Installation, selection.Terms,
-                runtimeBuildSha256 = buildSha256, reservedAt = DateTimeOffset.UtcNow
-            });
+                token.ThrowIfCancellationRequested();
+                reserved = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
+                {
+                    task = context.TaskId, attempt, RequestId = requestId, selection.Wav, selection.Installation, selection.Terms,
+                    runtimeBuildSha256 = buildSha256, reservedAt = DateTimeOffset.UtcNow
+                });
+            }
             return Task.CompletedTask;
-        }, cancellation);
-        Fresh();
-        var track = PerformanceJson.Write(workspace, attempt + "/speech-track.json", projection.Track);
-        var evidence = PerformanceJson.Write(workspace, attempt + "/receipt.json", new
+        }
+        FileIdentity? VerifyIssuedClaim()
         {
-            schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
-            model = install.Model, sdkRevision = install.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
-            authorization = selection.Authorization, terms = selection.Terms,
-            selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.ProviderRate,
-            projection.FrameCount, projection.FrameRate, firstCallback = new Tick(projection.FirstCallback),
-            finalCallbackEnd = new Tick(projection.FinalCallbackEnd), projection.UnmappedNames, resampler = "centered-hann-sinc-v1",
-            filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
-        });
-        return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
+            FileIdentity? claim;
+            lock (reservationWrite) claim = reserved;
+            if (claim is not null) _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
+            return claim;
+        }
+        return new AdmittedSpeech(input, grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt,
+            Fresh, VerifyPlaybackAuthority, Reserve, VerifyIssuedClaim);
     }
 
-    (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef)
+    (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef,
+        CancellationToken cancellation = default)
     {
-        var install = Registered<SpeechInstallation>(installation, "input", 1_048_576);
+        var install = Registered<SpeechInstallation>(installation, "input", 1_048_576, cancellation: cancellation);
         if (install.SchemaVersion != "bubo-audio2face-installation/v1" || install.SdkRevision != SdkRevision
             || install.Profile != "regression" || !PerformanceRequests.Id().IsMatch(install.ModelId)
             || install.SamplingRate is < 8000 or > 96000)
             throw new InvalidOperationException("Select an explicitly registered exact pinned regression installation.");
-        var terms = Registered<SpeechTerms>(termsRef, "rights", 65_536);
+        var terms = Registered<SpeechTerms>(termsRef, "rights", 65_536, cancellation: cancellation);
         if (terms.SchemaVersion != "bubo-audio2face-terms/v1" || terms.Installation != installation
             || terms.Task != context.TaskId || terms.ModelId != install.ModelId || !terms.Authorized
             || terms.Purpose != "local-audio2face-inference" || terms.MaximumAttempts is < 1 or > 16

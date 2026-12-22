@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Bubo.Host;
@@ -43,7 +44,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     const string CompositionName = "receipt.json";
     const string ManifestSchema = "bubo-performance-manifest/v1";
     const string CompositionSchema = "bubo-performance-composition/v1";
-    const string Audio2FaceRegressionBackend = "audio2face-3d-regression";
+    internal const string Audio2FaceRegressionBackend = "audio2face-3d-regression";
 
     public static bool Supports(string operation) => PerformanceRequests.Operations.Contains(operation);
 
@@ -57,7 +58,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
             ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
             ["captureSelection"] = CaptureSelectionSchema, ["contactTimingAnnotations"] = ContactTimingAnnotationSchema,
-            ["contactTiming"] = ContactTimingSchema, ["rigPreparation"] = RigPreparationSchema
+            ["contactTiming"] = ContactTimingSchema, ["rigPreparation"] = RigPreparationSchema,
+            ["audio2FaceLiveOpen"] = Audio2FaceLiveSchema, ["audio2FaceLiveAdmission"] = Audio2FaceLiveAdmissionSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["directoryMove"] = new JsonObject
@@ -75,6 +77,18 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["operation"] = "stream", ["profile"] = "prepared-mono-pcm", ["transport"] = "local-named-pipe",
             ["endpointPrefix"] = BufferedPerformancePipe.EndpointPrefix, ["providerInference"] = false
+        },
+        ["audio2FaceLive"] = new JsonObject
+        {
+            ["operation"] = "stream", ["profile"] = Audio2FaceRegressionBackend,
+            ["input"] = "authorized-completed-mono-wav", ["transport"] = "local-named-pipe",
+            ["endpointPrefix"] = BufferedPerformancePipe.EndpointPrefix,
+            ["supportedTargets"] = new JsonArray("win-x64", "linux-x64"),
+            ["platformSupported"] = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                == System.Runtime.InteropServices.Architecture.X64 && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()),
+            ["terminalClaim"] = true,
+            ["requiresStreamingWorkerBuild"] = true, ["installed"] = false, ["verified"] = false,
+            ["smokeTested"] = false, ["qualified"] = false, ["liveSynthesis"] = false
         },
         ["backends"] = new JsonArray(new JsonObject
         {
@@ -105,7 +119,20 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     public Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation) =>
         Execute(operation, requestPath, cancellation, execute: false);
 
-    public async Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation, bool execute)
+    public Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation, bool execute)
+    {
+        if (operation is "speech" or "stream" && !execute && !context.InspectionOnly && !context.MediaOnly)
+        {
+            var scoped = PerformanceAudioContext.GuardMetadata(context);
+            if (!ReferenceEquals(scoped, context))
+                return new PerformanceService(new Workspace(workspace.Root, scoped), scoped, buildSha256, authoring, speech,
+                    gnm, directoryMover, captureDecoder) { SpeechTime = SpeechTime, ObserveLiveTerminalReply = ObserveLiveTerminalReply }
+                    .ExecuteCore(operation, requestPath, cancellation, execute);
+        }
+        return ExecuteCore(operation, requestPath, cancellation, execute);
+    }
+
+    async Task<PerformanceExecution<object>> ExecuteCore(string operation, string requestPath, CancellationToken cancellation, bool execute)
     {
         if (execute && operation != "provision")
             throw new InvalidOperationException("Execute is valid only on the performance provision operation.");
@@ -117,21 +144,21 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             if (engine[field] is not JsonValue value || !value.TryGetValue<string>(out var hash) || !Mixer.IsDigest(hash))
                 throw new InvalidOperationException("Performance requires a current resolved engine " + field + ".");
         cancellation.ThrowIfCancellationRequested();
-        var registered = context.HashReference(requestPath, "input");
-        var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestPath, 65_536, PerformanceRequests.ValidateShape);
-        if (request.Identity.Sha256 != registered)
-            throw new InvalidOperationException("Performance dispatch request changed after protected admission.");
+        PerformanceJson.RequireMetadataPath(requestPath);
+        var registered = context.HashReference(requestPath, "input", cancellation, 65_536);
+        var request = PerformanceJson.LoadRegistered<PerformanceRequest>(workspace, new(requestPath, registered), "input", 65_536,
+            PerformanceRequests.ValidateShape, cancellation);
         PerformanceRequests.Validate(request.Value, operation);
         var data = operation switch
         {
             "setup" or "provision" when request.Value.Registration is not null =>
                 RegisterInstallation(request.Value, request.Identity, execute, cancellation),
             "doctor" or "setup" => Diagnostics(operation),
-            "speech" => await GenerateSpeech(request.Value, cancellation),
+            "speech" => await GenerateSpeech(request.Value, request.Identity, cancellation),
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
             "prepare-capture" => await PrepareCapture(request.Value, request.Identity, cancellation),
             "prepare-rig-copy" => await PrepareRigCopy(request.Value, request.Identity, cancellation),
-            "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
+            "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, request.Value.RequestId, cancellation),
             "move-directory" => MoveDirectory(request.Value.DirectoryMove!, cancellation),
             "init" => Initialize(request.Value, cancellation),
             "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "calibrate" or "bake" or "export" or "verify-package" or "contact-qa" or "contact-timing" =>
@@ -244,9 +271,15 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         if (!inventory.SequenceEqual(new[] { CurvesName, CompositionName }, StringComparer.Ordinal))
             throw new InvalidOperationException("Unexpected composition directory inventory.");
         var receipt = PerformanceJson.Load<CompositionReceipt>(workspace, directory + "/" + CompositionName, 65_536);
-        var identity = new FileIdentity(directory + "/" + CurvesName, PerformanceJson.Hash(PerformanceJson.Encode(curves)));
+        var expectedCurves = PerformanceJson.Encode(curves);
+        var identity = new FileIdentity(directory + "/" + CurvesName, PerformanceJson.Hash(expectedCurves));
         var expected = new CompositionReceipt(CompositionSchema, manifestRef, identity, curves.RigFingerprint, curves.Channels.Length);
-        if (receipt.Value != expected || workspace.HashProjectFile(identity.Path) != identity.Sha256)
+        if (receipt.Value != expected)
+            throw new InvalidOperationException("The saved performance composition differs from its exact current inputs.");
+        using var savedCurves = context.OpenWorkspaceFile(identity.Path);
+        if (savedCurves.Length != expectedCurves.LongLength
+            || Convert.ToHexStringLower(SHA256.HashData(savedCurves)) != identity.Sha256
+            || savedCurves.Position != savedCurves.Length)
             throw new InvalidOperationException("The saved performance composition differs from its exact current inputs.");
         return new { manifest = manifestRef, mode = manifest.Mode, stage = "composed", curves = identity, composition = receipt.Identity, valid = true };
     }
@@ -254,10 +287,11 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     Manifest ReadManifest(FileIdentity reference, bool requireCurrentBuild)
     {
         PerformanceJson.ValidateIdentity(reference);
+        PerformanceJson.RequireMetadataPath(reference.Path);
         // Host registers the immutable manifest separately from the native-owned stage directories.
         if (context.HashReference(reference.Path, "input") != reference.Sha256)
             throw new InvalidOperationException("Performance manifest differs from its registered host reference.");
-        var manifest = PerformanceJson.Load<Manifest>(workspace, reference, 65_536).Value;
+        var manifest = PerformanceJson.LoadRegistered<Manifest>(workspace, reference, "input", 65_536).Value;
         _ = VersionIdentity(manifest.Directory);
         if (manifest.SchemaVersion != ManifestSchema || manifest.Task != context.TaskId
             || reference.Path != manifest.Directory + "/" + ManifestName
@@ -302,22 +336,26 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         return new Inputs(recipe, rig, sources, grants);
     }
 
-    InputAuthorization ReadAuthorization(FileIdentity reference, FileIdentity source)
+    InputAuthorization ReadAuthorization(FileIdentity reference, FileIdentity source, CancellationToken cancellation = default)
     {
-        // Host admission already admits and checks both rights/consent references. Verify the
-        // exact bytes, then require the kind corresponding to the scope before opening the track.
         PerformanceJson.ValidateIdentity(reference);
-        if (context.HashReference(reference.Path) != reference.Sha256)
-            throw new InvalidOperationException("Performance authorization differs from its registered host reference.");
-        var value = PerformanceJson.Load<InputAuthorization>(workspace, reference, 65_536).Value;
+        PerformanceJson.RequireMetadataPath(reference.Path);
+        var registeredKind = context.RegisteredReferenceKind(reference.Path, reference.Sha256);
+        if (registeredKind is not ("rights" or "consent"))
+            throw new InvalidOperationException("Performance authorization must be a registered rights or consent reference.");
+        context.VerifyBoundedReference(reference.Path, registeredKind, reference.Sha256, 65_536, cancellation);
+        var value = PerformanceJson.LoadRegistered<InputAuthorization>(workspace, reference, registeredKind, 65_536,
+            cancellation: cancellation).Value;
         if (value.SchemaVersion != "bubo-performance-input-authorization/v1" || value.Task != context.TaskId
             || value.Purpose != "model-to-performance" || value.Source != source || !value.Authorized)
             throw new InvalidOperationException("Performance source authorization does not bind the exact task, use and input.");
-        context.RequireReference(reference.Path, value.Scope switch
+        var requiredKind = value.Scope switch
         {
             "capture-retarget" => "consent", "speech-animation" or "speech-analysis" or "rig-authoring" => "rights",
             _ => throw new InvalidOperationException("Unsupported performance source use scope.")
-        });
+        };
+        if (requiredKind != registeredKind)
+            throw new InvalidOperationException("Performance authorization does not match its registered scope.");
         RequireUnexpired(value);
         return value;
     }
@@ -335,12 +373,13 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     }
 
     T Registered<T>(FileIdentity reference, string kind, int maximum = PerformanceJson.MaximumBytes,
-        Action<JsonElement>? validateShape = null)
+        Action<JsonElement>? validateShape = null, CancellationToken cancellation = default)
     {
         PerformanceJson.ValidateIdentity(reference);
-        if (context.HashReference(reference.Path, kind) != reference.Sha256)
+        PerformanceJson.RequireMetadataPath(reference.Path);
+        if (context.HashReference(reference.Path, kind, cancellation, maximum) != reference.Sha256)
             throw new InvalidOperationException("Performance reference digest changed: " + reference.Path);
-        return PerformanceJson.Load<T>(workspace, reference, maximum, validateShape).Value;
+        return PerformanceJson.LoadRegistered<T>(workspace, reference, kind, maximum, validateShape, cancellation).Value;
     }
 
     void CheckFresh(Inputs inputs, CancellationToken cancellation)

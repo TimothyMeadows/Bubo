@@ -13,48 +13,247 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 {
     static readonly StringComparer Comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     static readonly StringComparison Comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    internal TimeProvider AuthorityTime { get; init; } = TimeProvider.System;
+    internal Action<string>? ObserveLeasedInventoryEntry { get; init; }
+    internal sealed record PreparedSpeech(HostNativeProcess Runner, FileIdentity[] Closure, string Directory,
+        FileIdentity Pcm, int ProviderSampleCount, DecodedWave? PlayableAudio, HostExecutionContext? Scope = null,
+        DateTimeOffset? Deadline = null);
 
-    public async Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+    sealed record NativeSpeechAdmission(SpeechNativeInput Input, HostExecutionContext Scope, Action<CancellationToken> Verify,
+        DateTimeOffset Deadline);
+
+    public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+        CancellationToken cancellation) => GenerateOwned(input, null, reserve, cancellation);
+
+    public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+        CancellationToken cancellation) => GenerateOwned(input, revalidate, reserve, cancellation);
+
+    async Task<Audio2FaceProjection> GenerateOwned(SpeechNativeInput input, Action? additional,
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+    {
+        var admission = AdmitSpeech(input, additional, cancellation);
+        input = admission.Input;
+        var prepared = Prepare(admission, keepPlayableAudio: false, cancellation);
+        var resultPath = input.Attempt + "/result.bin";
+        await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation, admission.Verify);
+        using var stream = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(resultPath), requireSingleLink: true);
+        return DecodeOwnedCallbacks(stream, resultPath, input.Clock, input.Installation.SamplingRate,
+            prepared.ProviderSampleCount, input.Mapping, cancellation);
+    }
+
+    internal static Audio2FaceProjection DecodeOwnedCallbacks(Stream stream, string path, Clock clock, int rate,
+        int sampleCount, Audio2FaceMap map, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!stream.CanSeek || stream.Position != 0)
+            throw new InvalidOperationException("Audio2Face callback output is missing, truncated or exceeds its byte ceiling.");
+        var length = stream.Length;
+        if (length is < 32 or > Audio2FaceTrack.MaximumOutputBytes)
+            throw new InvalidOperationException("Audio2Face callback output is missing, truncated or exceeds its byte ceiling.");
+        var bytes = new byte[(int)length];
+        try
+        {
+            if (!ReadExactSnapshot(stream, bytes, cancellation))
+                throw new InvalidOperationException("Audio2Face callback output length changed while reading its snapshot.");
+            using var snapshot = new MemoryStream(bytes, writable: false);
+            var projection = Audio2FaceTrack.Decode(snapshot, clock, rate, sampleCount, map, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            return projection with { Callbacks = new FileIdentity(path, Convert.ToHexStringLower(SHA256.HashData(bytes))) };
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation)
     {
+        var admission = AdmitSpeech(input, revalidate, cancellation);
+        input = admission.Input;
+        var prepared = Prepare(admission, keepPlayableAudio: true, cancellation);
+        try
+        {
+            var packetDirectory = input.Attempt + "/packets";
+            var packets = new Audio2FacePacketCapture(workspace.ResolveWrite(packetDirectory));
+            var completion = RunOwned(input, prepared, packetDirectory, incremental: true, reserve, cancellation, admission.Verify);
+            return new Audio2FaceLiveWorker(prepared.PlayableAudio!, prepared.ProviderSampleCount, packetDirectory,
+                completion, packets.Read, async (count, token) =>
+            {
+                await completion.WaitAsync(token);
+                await packets.VerifyClosed(count, token);
+            });
+        }
+        catch
+        {
+            Array.Clear(prepared.PlayableAudio!.Samples);
+            throw;
+        }
+    }
+
+    NativeSpeechAdmission AdmitSpeech(SpeechNativeInput input, Action? additional, CancellationToken cancellation)
+    {
+        _ = host.RegisteredReferenceByteLimit(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes);
+        var scope = ScopeSpeech(input, cancellation);
+        scope.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
+        var scopedWorkspace = new Workspace(scope.Root, scope);
+        var bound = input.BindRegisteredSelection(scopedWorkspace, cancellation);
+        var authority = bound.BindAuthority(scopedWorkspace, cancellation, additional, out var deadline, AuthorityTime);
+        return new(bound, scope, authority, deadline);
+    }
+
+    HostExecutionContext ScopeSpeech(SpeechNativeInput input, CancellationToken cancellation)
+    {
+        var rig = input.LiveAdmission is { } reference
+            ? PerformanceAudioContext.ReadSpeechAdmissionRig(host, input, reference, cancellation) : null;
+        return PerformanceAudioContext.EnsureWaveCustody(host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput,
+            PerformanceAudioContext.SpeechMetadataBounds(input.InstallationRef, input.Map, input.Authorization, input.Terms,
+                input.LiveAdmission, input.DispatchMetadata, rig));
+    }
+
+    PreparedSpeech Prepare(NativeSpeechAdmission admission, bool keepPlayableAudio, CancellationToken cancellation)
+    {
+        var input = admission.Input;
+        var scope = admission.Scope;
+        void Revalidate() => admission.Verify(cancellation);
         var install = input.Installation;
-        var runner = new HostNativeProcess(host, new NativeProcess());
-        if (host.MaxPrivateBytes is not null && !runner.SupportsPrivateMemoryLimit)
+        var runner = new HostNativeProcess(scope, new NativeProcess());
+        if (scope.MaxPrivateBytes is not null && !runner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("Selected Audio2Face memory ceiling cannot be enforced on this host.");
-        var closure = AdmitInstallation(install, cancellation);
+        var closure = AdmitInstallation(install, cancellation, incremental: keepPlayableAudio);
         if (Overlap(input.Attempt, install.ToolRoot))
             throw new InvalidOperationException("The private Audio2Face attempt overlaps the selected installation.");
         if (Overlap(input.Wav.Path, install.ToolRoot) || Overlap(input.Wav.Path, input.Attempt))
             throw new InvalidOperationException("Authorized audio overlaps the worker installation or attempt.");
         var directory = workspace.ResolveWrite(input.Attempt);
         if (Directory.Exists(directory)) throw new InvalidOperationException("The private Audio2Face attempt already exists.");
-        var wavePath = workspace.Resolve(input.Wav.Path);
-        DecodedWave decoded;
-        using (var wave = new FileStream(wavePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        var maximumWave = scope.RegisteredReferenceByteLimit(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes);
+        var decoded = ReadAuthorizedWave(() => scope.OpenRegisteredReference(input.Wav.Path, "input", input.Wav.Sha256, cancellation),
+            input.Wav.Sha256, input.PlayableStart.Value, input.PlayableEnd.Value, scope.MaxPrivateBytes, cancellation, Revalidate, maximumWave);
+        try
         {
-            if (wave.Length > PcmWave.MaximumBytes || Convert.ToHexStringLower(SHA256.HashData(wave)) != input.Wav.Sha256)
-                throw new InvalidOperationException("The exact WAV identity or size changed.");
-            wave.Position = 0;
-            decoded = PcmWave.Decode(wave, input.PlayableStart.Value, input.PlayableEnd.Value, cancellation);
-            wave.Position = 0;
-            if (Convert.ToHexStringLower(SHA256.HashData(wave)) != input.Wav.Sha256)
-                throw new InvalidOperationException("The WAV input changed while decoding.");
+            if (decoded.Rate != input.Clock.Rate || decoded.Samples.LongLength != input.Clock.Length.Value
+                || keepPlayableAudio && decoded.Channels != 1)
+                throw new InvalidOperationException("The decoded WAV differs from the approved playable clock or live mono layout.");
+            if (!decoded.Samples.Any(sample => Math.Abs(sample) > 0.00001f))
+                throw new InvalidOperationException("The selected speech take is silent.");
+            Revalidate();
+            var pcm = PcmWave.Resample(decoded, install.SamplingRate, cancellation, scope.MaxPrivateBytes);
+            try
+            {
+                Revalidate();
+                CreateAttemptDirectory(directory);
+                var pcmPath = input.Attempt + "/audio.pcm";
+                var recordedPcm = WriteOwnedPcm(workspace.ResolveWrite(pcmPath), pcmPath, install.SamplingRate, pcm, cancellation, Revalidate);
+                if (!keepPlayableAudio) Array.Clear(decoded.Samples);
+                return new PreparedSpeech(runner, closure, directory, recordedPcm, pcm.Length, keepPlayableAudio ? decoded : null,
+                    scope, admission.Deadline);
+            }
+            finally { Array.Clear(pcm); }
         }
-        if (decoded.Rate != input.Clock.Rate)
-            throw new InvalidOperationException("Decoded WAV sample rate differs from the approved playable clock.");
-        if (!decoded.Samples.Any(sample => Math.Abs(sample) > 0.00001f))
-            throw new InvalidOperationException("The selected speech take is silent.");
-        var pcm = PcmWave.Resample(decoded, install.SamplingRate, cancellation);
-        Directory.CreateDirectory(directory);
-        var pcmPath = input.Attempt + "/audio.pcm";
-        using (var output = new FileStream(workspace.ResolveWrite(pcmPath), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        catch
         {
-            Audio2FaceTrack.WritePcm(output, install.SamplingRate, pcm);
-            output.Flush(flushToDisk: true);
+            Array.Clear(decoded.Samples);
+            throw;
         }
-        var resultPath = input.Attempt + "/result.bin";
-        var inputs = closure.Concat(new[] { input.InstallationRef, input.Terms, input.Wav, input.Authorization, input.Map,
-            new FileIdentity(pcmPath, workspace.HashProjectFile(pcmPath)) })
+    }
+
+    internal static DecodedWave DecodeOwnedWave(Stream wave, string sha256, long start, long end, long? memoryBudget,
+        CancellationToken cancellation, Action? revalidate = null, long maximumWave = PcmWave.MaximumBytes) =>
+        PcmWave.DecodeAuthenticated(wave, sha256, start, end, memoryBudget, cancellation, revalidate, maximumWave);
+
+    internal static DecodedWave ReadAuthorizedWave(Func<Stream> open, string sha256, long start, long end,
+        long? memoryBudget, CancellationToken cancellation, Action revalidate, long maximumWave = PcmWave.MaximumBytes)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        revalidate();
+        using var wave = open();
+        revalidate();
+        if (wave.Length > maximumWave)
+            throw new InvalidOperationException("The private WAV exceeds its registered byte limit.");
+        return DecodeOwnedWave(wave, sha256, start, end, memoryBudget, cancellation, revalidate, maximumWave);
+    }
+
+    static bool ReadExactSnapshot(Stream input, byte[] bytes, CancellationToken cancellation)
+    {
+        for (var offset = 0; offset < bytes.Length;)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var count = Math.Min(65_536, bytes.Length - offset);
+            input.ReadExactly(bytes.AsSpan(offset, count));
+            offset += count;
+        }
+        return input.ReadByte() == -1;
+    }
+
+    internal static void CreateAttemptDirectory(string directory) => PrivateAttemptDirectory.Create(directory);
+
+    internal static FileIdentity WriteOwnedPcm(string outputPath, string relative, int rate, float[] pcm,
+        CancellationToken cancellation = default, Action? revalidate = null)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        revalidate?.Invoke();
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        using var output = new FileStream(outputPath, options);
+        using var hash = SHA256.Create();
+        using var hashing = new CryptoStream(output, hash, CryptoStreamMode.Write, leaveOpen: true);
+        using var buffered = new BufferedStream(hashing, 64 * 1024);
+        cancellation.ThrowIfCancellationRequested();
+        revalidate?.Invoke();
+        Audio2FaceTrack.WritePcm(buffered, rate, pcm, cancellation);
+        buffered.Flush();
+        hashing.FlushFinalBlock();
+        output.Flush(flushToDisk: true);
+        return new FileIdentity(relative, Convert.ToHexStringLower(hash.Hash!));
+    }
+
+    async Task RunOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation, Action<CancellationToken> verifyAuthority)
+    {
+        using var crypto = BindLinuxCrypto(input.Installation.Worker, prepared.Closure, cancellation);
+        await LaunchOwned(input, prepared, resultPath, incremental, token =>
+        {
+            // The guardian has already rehashed the declared files under the lease.
+            // Check the complete directory inventory again so new dependencies cannot join the launch.
+            _ = AdmitInstallation(input.Installation, token, verifyBytes: false, observeEntry: ObserveLeasedInventoryEntry);
+            verifyAuthority(token);
+            return reserve(token);
+        }, cancellation, crypto?.Identity, verifyAuthority);
+        _ = AdmitInstallation(input.Installation, cancellation);
+    }
+
+    NativePerformanceDirectoryMover.Audio2FaceCryptoLease? BindLinuxCrypto(FileIdentity worker, FileIdentity[] dependencies,
+        CancellationToken cancellation)
+    {
+        if (!OperatingSystem.IsLinux()) return null;
+        using var executable = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(worker.Path), requireSingleLink: true);
+        if (!Audio2FaceElfDependencies.RequiresOpenSsl3(executable, worker.Sha256, requireElf: true, cancellation)) return null;
+        var folder = Path.GetDirectoryName(worker.Path)!.Replace('\\', '/');
+        var companion = dependencies.SingleOrDefault(entry => entry.Path == folder + "/libcrypto.so.3")
+            ?? throw new InvalidOperationException("The OpenSSL 3 runtime library must be inventoried next to the Audio2Face worker.");
+        return NativePerformanceDirectoryMover.HoldAudio2FaceCrypto(workspace.Resolve(companion.Path), companion.Sha256, cancellation);
+    }
+
+    internal Task LaunchOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation, string? linuxCryptoIdentity = null,
+        Action<CancellationToken>? verifyAuthority = null)
+    {
+        var install = input.Installation;
+        var scoped = prepared.Scope ?? ScopeSpeech(input, cancellation);
+        scoped.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
+        var scopedWorkspace = new Workspace(scoped.Root, scoped);
+        verifyAuthority ??= token => input.RevalidateAuthority(scopedWorkspace, token);
+        var runner = prepared.Scope is not null || ReferenceEquals(scoped, host) ? prepared.Runner : new HostNativeProcess(scoped, new NativeProcess());
+        async Task VerifyAndReserve(CancellationToken token)
+        {
+            void VerifyAuthority() => verifyAuthority(token);
+            VerifyAuthority();
+            scoped.VerifyBoundedReference(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes,
+                token, minimumBytes: 44, beforeBody: VerifyAuthority);
+            VerifyAuthority();
+            await reserve(token);
+            VerifyAuthority();
+        }
+        var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Authorization, input.Map,
+            prepared.Pcm })
             .Select(reference => new GpuInputIdentity(reference.Path, reference.Sha256)).ToArray();
         var worker = workspace.Resolve(install.Worker.Path);
         var binaryDirectory = Path.GetDirectoryName(worker)!;
@@ -64,28 +263,33 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             ["PATH"] = OperatingSystem.IsWindows() ? binaryDirectory + Path.PathSeparator + Environment.SystemDirectory : "/usr/bin:/bin",
             ["LD_LIBRARY_PATH"] = OperatingSystem.IsLinux() ? binaryDirectory : "",
             ["LD_PRELOAD"] = "", ["LD_AUDIT"] = "",
-            ["TEMP"] = directory, ["TMP"] = directory, ["TMPDIR"] = directory
+            ["TEMP"] = prepared.Directory, ["TMP"] = prepared.Directory, ["TMPDIR"] = prepared.Directory
         };
-        var spec = new GpuProcessSpec(worker, [workspace.Resolve(install.Model.Path), workspace.Resolve(pcmPath), workspace.ResolveWrite(resultPath)],
-            directory, workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
-            host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));
-        await runner.RunGpu(spec, cancellation, token =>
+        if (OperatingSystem.IsLinux()) environment["BUBO_AUDIO2FACE_LIBCRYPTO_IDENTITY"] = linuxCryptoIdentity ?? "";
+        // Preserve the three-argument offline ABI. Earlier workers ignore this
+        // binding and rebuilt workers verify it against the owned PCM bytes.
+        if (!incremental) environment["BUBO_AUDIO2FACE_PCM_SHA256"] = prepared.Pcm.Sha256;
+        var model = workspace.Resolve(install.Model.Path);
+        var pcm = workspace.Resolve(prepared.Pcm.Path);
+        var result = workspace.ResolveWrite(resultPath);
+        string[] arguments = incremental
+            ? ["--stream", model, pcm, result, "--pcm-sha256", prepared.Pcm.Sha256]
+            : [model, pcm, result];
+        var spec = new GpuProcessSpec(worker, arguments, prepared.Directory,
+            workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
+            host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds))
         {
-            // The guardian has already rehashed the declared files under the lease.
-            // Check the complete directory inventory again so new dependencies cannot join the launch.
-            _ = AdmitInstallation(install, token, verifyBytes: false);
-            return reserve(token);
-        });
-        _ = AdmitInstallation(install, cancellation);
-        using var stream = File.OpenRead(workspace.Resolve(resultPath));
-        return Audio2FaceTrack.Decode(stream, input.Clock, install.SamplingRate, pcm.Length, input.Mapping, cancellation);
+            ParentVerifiedWave = new(input.Wav.Path, input.Wav.Sha256),
+            AuthorityExpiresAt = prepared.Deadline
+        };
+        return runner.RunGpu(spec, cancellation, VerifyAndReserve);
     }
 
     public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
         _ = AdmitInstallation(installation, cancellation, requireMatchingPlatform: false);
 
     FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true,
-        bool requireMatchingPlatform = true)
+        bool requireMatchingPlatform = true, bool incremental = false, Action<string>? observeEntry = null)
     {
         var platform = OperatingSystem.IsWindows() ? "win-x64" : OperatingSystem.IsLinux() ? "linux-x64" : "";
         if (install.Target is not ("win-x64" or "linux-x64") || requireMatchingPlatform
@@ -99,6 +303,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         if (install.Files is null || install.Files.Length is < 4 or > 256)
             throw new InvalidOperationException("Audio2Face installation needs a complete finite dependency inventory.");
         var closure = new Dictionary<string, FileIdentity>(Comparer);
+        var custody = new NativeFileCustody.WaveReferenceGuard { PrivateWaves = NativeFileCustody.RegisteredPrivateWaves(host) };
+        const long maximumDependencyBytes = 8L * 1024 * 1024 * 1024;
         var directories = new HashSet<string>(Comparer) { toolRoot };
         foreach (var entry in install.Files)
         {
@@ -109,16 +315,20 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             var parent = Path.GetDirectoryName(entry.Path)?.Replace('\\', '/');
             while (parent is not null && parent.StartsWith(toolRoot + "/", Comparison) && directories.Add(parent))
                 parent = Path.GetDirectoryName(parent)?.Replace('\\', '/');
-            var actual = new FileInfo(workspace.Resolve(entry.Path));
-            if (!actual.Exists || actual.Length is < 1 or > 8L * 1024 * 1024 * 1024
-                || verifyBytes && workspace.HashProjectFile(entry.Path) != entry.Sha256)
-                throw new InvalidOperationException("Audio2Face dependency digest or size differs: " + entry.Path);
+            var path = workspace.Resolve(entry.Path);
+            using (var actual = NativeFileCustody.OpenDistinctDependency(path, custody))
+            {
+                if (actual.Length is < 1 or > maximumDependencyBytes
+                    || verifyBytes && Convert.ToHexStringLower(SHA256.HashData(actual)) != entry.Sha256)
+                    throw new InvalidOperationException("Audio2Face dependency digest or size differs: " + entry.Path);
+            }
+            observeEntry?.Invoke(entry.Path);
         }
         if (!closure.TryGetValue(install.Worker.Path, out var worker) || worker != install.Worker
             || !closure.TryGetValue(install.Model.Path, out var model) || model != install.Model
             || !install.Model.Path.EndsWith("/model.json", StringComparison.Ordinal)
             || Path.GetFileName(worker.Path) != (install.Target == "win-x64" ? "bubo-audio2face.exe" : "bubo-audio2face")
-            || host.HashToolFile(workspace.Resolve(worker.Path)) != worker.Sha256)
+            || host.HashToolFile(workspace.Resolve(worker.Path), file => NativeFileCustody.OpenDistinctDependency(file, custody)) != worker.Sha256)
             throw new InvalidOperationException("The registered worker executable or model configuration is missing from the exact installation.");
 
         foreach (var folder in directories)
@@ -132,14 +342,24 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var workerFolder = Path.GetDirectoryName(worker.Path)!.Replace('\\', '/');
         if (!closure.ContainsKey(workerFolder + "/" + sdkName))
             throw new InvalidOperationException("The pinned SDK library must be inventoried next to the worker executable.");
-        if (verifyBytes) CheckRegressionModel(install.Model, closure);
+        if (install.Target == "linux-x64" && verifyBytes)
+        {
+            using var executable = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(worker.Path), requireSingleLink: true);
+            var usesCrypto = Audio2FaceElfDependencies.RequiresOpenSsl3(executable, worker.Sha256, requireMatchingPlatform, cancellation);
+            var crypto = workerFolder + "/libcrypto.so.3";
+            if ((usesCrypto || incremental) && (!closure.TryGetValue(crypto, out var entry) || entry.Path != crypto))
+                throw new InvalidOperationException("The OpenSSL 3 runtime library must be inventoried next to the Audio2Face worker.");
+            if (incremental && !usesCrypto)
+                throw new InvalidOperationException("Select a Linux incremental Audio2Face worker with the inventoried OpenSSL 3 mapping guard.");
+        }
+        CheckRegressionModel(install.Model, closure, custody);
         return install.Files;
     }
 
-    void CheckRegressionModel(FileIdentity model, Dictionary<string, FileIdentity> closure)
+    void CheckRegressionModel(FileIdentity model, Dictionary<string, FileIdentity> closure, NativeFileCustody.WaveReferenceGuard custody)
     {
         var path = workspace.Resolve(model.Path);
-        using var stream = File.OpenRead(path);
+        using var stream = NativeFileCustody.OpenDistinctDependency(path, custody, requireSingleLink: true);
         if (stream.Length is < 2 or > 65_536) throw new InvalidOperationException("Invalid regression model descriptor size.");
         var bytes = new byte[(int)stream.Length];
         stream.ReadExactly(bytes);

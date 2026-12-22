@@ -1,0 +1,22 @@
+[
+  {"id": "seal-01", "earliestTick": "2200", "latestTick": "2400"},
+  {"id": "seal-02", "earliestTick": "4600", "latestTick": "4800"},
+  {"id": "seal-03", "earliestTick": "7000", "latestTick": "7200"},
+  {"id": "seal-04", "earliestTick": "9400", "latestTick": "9600"},
+  {"id": "seal-05", "earliestTick": "11800", "latestTick": "12000"},
+  {"id": "seal-06", "earliestTick": "14200", "latestTick": "14400"},
+  {"id": "seal-07", "earliestTick": "16600", "latestTick": "16800"},
+  {"id": "seal-08", "earliestTick": "19000", "latestTick": "19200"},
+  {"id": "seal-09", "earliestTick": "21400", "latestTick": "21600"},
+  {"id": "seal-10", "earliestTick": "23800", "latestTick": "24000"},
+  {"id": "seal-11", "earliestTick": "26200", "latestTick": "26400"},
+  {"id": "seal-12", "earliestTick": "28600", "latestTick": "28800"},
+  {"id": "seal-13", "earliestTick": "31000", "latestTick": "31200"},
+  {"id": "seal-14", "earliestTick": "33400", "latestTick": "33600"},
+  {"id": "seal-15", "earliestTick": "35800", "latestTick": "36000"},
+  {"id": "seal-16", "earliestTick": "38200", "latestTick": "38400"},
+  {"id": "seal-17", "earliestTick": "40600", "latestTick": "40800"},
+  {"id": "seal-18", "earliestTick": "43000", "latestTick": "43200"},
+  {"id": "seal-19", "earliestTick": "45400", "latestTick": "45600"},
+  {"id": "seal-20", "earliestTick": "47800", "latestTick": "48000"}
+]

@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Microsoft.Win32.SafeHandles;
+using static Hephaera.AssetProduction.NativeFileCustody;
 
 namespace Bubo.Performance.Infrastructure;
 

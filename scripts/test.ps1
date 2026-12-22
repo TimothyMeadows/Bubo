@@ -27,6 +27,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Public CLI contract checks failed.' }
     python -X utf8 tests/test-performance-cli.py --cli "src/Bubo.Cli/bin/$Configuration/net10.0/bubo.dll"
     if ($LASTEXITCODE -ne 0) { throw 'Protected facial performance contract checks failed.' }
+    python -B -X utf8 tests/test-performance-native-integration.py --self-test
+    if ($LASTEXITCODE -ne 0) { throw 'Native performance qualification evidence checks failed.' }
     python -X utf8 tests/test-performance-blender.py --cpu-only
     if ($LASTEXITCODE -ne 0) { throw 'Facial GLB contract checks failed.' }
     python -B -X utf8 tests/test-motion-morph.py

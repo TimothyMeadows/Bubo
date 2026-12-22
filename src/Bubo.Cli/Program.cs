@@ -27,7 +27,7 @@ try
 {
     if (args is ["model-to-performance", "--help"] or ["model-to-performance", "help"])
     {
-        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, provision, init, inspect, status, prepare-rig, prepare-rig-copy, calibrate, speech, poses, prepare-capture, capture, compose, bake, export, validate, verify-package, contact-qa, contact-timing, stream. Prepare-rig-copy verifies an explicit rigid facial binding on a new editable copy. Provision checks an existing offline installation; --execute records its exact inventory after protected authorization. Calibrate verifies diagnostic control poses. Contact QA measures calibrated probes on a verified clip. Contact timing compares retained measurements with visual event annotations. Stream uses an admitted prepared take over a local named pipe.");
+        resultOutput.WriteLine("bubo model-to-performance OP --api-version 2 --root ROOT --host-context PROJECT_JSON --request PROJECT_JSON\nOperations: doctor, setup, provision, init, inspect, status, prepare-rig, prepare-rig-copy, calibrate, speech, poses, prepare-capture, capture, compose, bake, export, validate, verify-package, contact-qa, contact-timing, stream. Prepare-rig-copy verifies an explicit rigid facial binding on a new editable copy. Provision checks an existing offline installation; --execute records its exact inventory after protected authorization. Calibrate verifies diagnostic control poses. Contact QA measures calibrated probes on a verified clip. Contact timing compares retained measurements with visual event annotations. Stream uses an admitted prepared take or explicitly selected incremental Audio2Face over a local named pipe.");
         return 0;
     }
     if (args.Length == 0 || args is ["--help"] or ["help"])
@@ -50,7 +50,13 @@ try
     }
     ValidateOperation(workflow, operation, options);
     var root = options.GetValueOrDefault("root") ?? throw new InvalidOperationException("Explicit --root required");
-    var context = HostExecutionContext.Load(root, options.GetValueOrDefault("host-context") ?? throw new InvalidOperationException("Explicit --host-context required"));
+    var contextPath = options.GetValueOrDefault("host-context") ?? throw new InvalidOperationException("Explicit --host-context required");
+    var context = workflow == "model-to-performance" && operation is "speech" or "stream"
+        ? LoadPerformanceAudioContext(root, contextPath, operation,
+            options.GetValueOrDefault("request") ?? throw new InvalidOperationException("Explicit --request required"))
+        : workflow == "model-to-performance" && operation is "verify-package" or "contact-timing"
+            ? LoadPerformanceQualificationContext(root, contextPath)
+            : HostExecutionContext.Load(root, contextPath);
     if (context.InspectionOnly && workflow != "blender-inspection")
         throw new InvalidOperationException("Inspection-only context cannot execute an asset workflow");
     if (context.MediaOnly && workflow != "media")
@@ -291,6 +297,45 @@ catch (Exception error)
     if (error is Bubo.Schematic.Domain.DesignValidationException invalidDesign) failure["validation"] = JsonSerializer.SerializeToNode(invalidDesign.Report, Workspace.Json);
     resultOutput.WriteLine(failure.ToJsonString(Workspace.Json));
     return 1;
+}
+
+static HostExecutionContext LoadPerformanceAudioContext(string root, string path, string operation, string requestPath)
+{
+    using var cancellation = new CancellationTokenSource();
+    ConsoleCancelEventHandler cancel = (_, args) => { args.Cancel = true; cancellation.Cancel(); };
+    Console.CancelKeyPress += cancel;
+    try
+    {
+        var physicalOpen = OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
+        return PerformanceAudioContext.Load(root, path, operation, requestPath,
+            physicalOpen ? NativePerformanceDirectoryMover.OpenSingleLinkInput : File.OpenRead, cancellation.Token);
+    }
+    finally { Console.CancelKeyPress -= cancel; }
+}
+
+static HostExecutionContext LoadPerformanceQualificationContext(string root, string path)
+{
+    // The qualification parent supplies only read exclusions. These identities
+    // cannot grant a reference, authorize an operation or alter the host context.
+    var supplied = Environment.GetEnvironmentVariable("BUBO_PERFORMANCE_EXCLUDED_FILES");
+    if (supplied is null) return HostExecutionContext.Load(root, path);
+    if (supplied.Length is < 2 or > 256 || !(OperatingSystem.IsWindows() || OperatingSystem.IsLinux()))
+        throw new InvalidOperationException("The qualification file exclusion scope is invalid.");
+    var values = JsonSerializer.Deserialize<ulong[][]>(supplied);
+    if (values is null || values.Length is < 1 or > 3 || values.Any(value => value is not { Length: 2 } || value[1] == 0))
+        throw new InvalidOperationException("The qualification file exclusion scope is invalid.");
+    var excluded = values.Select(value => (value[0], value[1])).ToHashSet();
+    void ExcludeProviderMedia(string _, Stream stream)
+    {
+        if (excluded.Contains(NativeFileCustody.PhysicalIdentity(stream)))
+            throw new IOException("Secondary qualification cannot read protected provider media.");
+    }
+    var verification = new HostExecutionContext.ReferenceVerification(long.MaxValue, NativeFileCustody.OpenSingleLinkInput, static _ => false)
+    {
+        OpenContextFile = NativeFileCustody.OpenSingleLinkInput,
+        VerifyOpenedFile = ExcludeProviderMedia
+    };
+    return HostExecutionContext.Load(root, path, verification, default);
 }
 
 static Dictionary<string,string> ParseOptions(string[] arguments, int start)

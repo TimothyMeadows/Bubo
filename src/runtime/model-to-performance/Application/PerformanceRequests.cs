@@ -23,7 +23,10 @@ public sealed record ContactTimingRequest(FileIdentity Report, FileIdentity Prob
 public sealed record PerformanceRegistrationRequest(string Backend, FileIdentity Installation, FileIdentity Terms,
     FileIdentity[]? Notices = null);
 
-public sealed record BufferedStreamRequest(bool OptIn, FileIdentity Open, string Endpoint);
+public sealed record BufferedStreamRequest(bool OptIn, FileIdentity Open, string Endpoint)
+{
+    public string? Profile { get; init; }
+}
 
 public sealed record AudioInterval(string AssetId, Tick PlayableStart, Tick PlayableEnd);
 
@@ -51,6 +54,9 @@ internal static partial class PerformanceRequests
         if (request.ValueKind != JsonValueKind.Object
             || request.EnumerateObject().Any(property => property.Value.ValueKind == JsonValueKind.Null))
             throw new InvalidOperationException("Performance requests require an object with no explicitly null fields.");
+        if (request.TryGetProperty("stream", out var stream) && stream.ValueKind == JsonValueKind.Object
+            && stream.TryGetProperty("profile", out var profile) && profile.ValueKind != JsonValueKind.String)
+            throw new InvalidOperationException("Omit the stream profile for prepared playback or supply a declared profile string.");
         if (request.TryGetProperty("registration", out var registration) && registration.ValueKind == JsonValueKind.Object
             && registration.TryGetProperty("notices", out _) && registration.TryGetProperty("backend", out var backend)
             && backend.ValueKind == JsonValueKind.String && backend.GetString() is "gnm-head" or "gnm-prediction")
