@@ -37,6 +37,7 @@ import sys
 import tempfile
 import unittest
 import unicodedata
+from unittest import mock
 
 
 CASES = {"speech": ("audio2face-3d-regression", "speech"),
@@ -73,15 +74,19 @@ def file_ref(value):
     return value
 
 
-def project_path(root, name):
+def project_parts(name):
     require(isinstance(name, str) and not any(character in name for character in "\\:\0"),
             "Expected a portable project-relative path.")
     relative = PurePosixPath(name)
     require(relative.parts and not relative.is_absolute() and relative.as_posix() == name
             and not any(part in (".", "..") or part.casefold() == ".git" for part in relative.parts),
             "Path must stay in the supplied project or runtime bundle.")
+    return relative.parts
+
+
+def project_path(root, name):
     current = root
-    for part in relative.parts:
+    for part in project_parts(name):
         current /= part
         info = current.lstat()
         require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400,
@@ -97,10 +102,10 @@ def stamp(info):
 
 
 @contextmanager
-def held_file(path, maximum):
+def held_file(path, maximum, *, minimum=1):
     before = path.lstat()
     require(stat.S_ISREG(before.st_mode) and not getattr(before, "st_file_attributes", 0) & 0x400
-            and before.st_nlink == 1 and 0 < before.st_size <= maximum, "Expected a bounded single-link physical file.")
+            and before.st_nlink == 1 and minimum <= before.st_size <= maximum, "Expected a bounded single-link physical file.")
     with path.open("rb") as stream:
         opened = os.fstat(stream.fileno())
         require(stamp(opened) == stamp(before), "File changed during qualification admission.")
@@ -134,8 +139,8 @@ def document(root, reference, limit=MAX_JSON):
     return json_object(raw), identity
 
 
-def hash_file(path, expected, maximum=MAX_ASSET):
-    with held_file(path, maximum) as stream:
+def hash_file(path, expected, maximum=MAX_ASSET, *, minimum=1):
+    with held_file(path, maximum, minimum=minimum) as stream:
         identity = sha256()
         size = 0
         for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -282,28 +287,91 @@ def check_track(track, kind, clock, expected_events, measured_ticks=None):
     return verified
 
 
-def provider_inputs(root, case, selection, rehash):
+def tool_inventory(root, tool, inventory, roots, speech):
+    def key(name):
+        return "/".join(os.path.normcase(part) for part in project_parts(name))
+
+    def within(child, parent):
+        return child == parent or child.startswith(parent + "/")
+
+    tool_key = key(tool)
+    declared_tools = roots.get("tools")
+    require(isinstance(declared_tools, list) and any(within(tool_key, key(name)) for name in declared_tools)
+            and all(isinstance(roots.get(name), str) for name in ("state", "staging", "mediaState")),
+            "The provider inventory needs an exact declared host tool store and working roots.")
+    working = (key(roots[name]) for name in ("state", "staging", "mediaState"))
+    require(not any(within(tool_key, name) or within(name, tool_key) for name in working),
+            "The provider tool store must stay separate from task, staging and media state.")
+    files, folders = set(), {tool_key: tool}
+    for item in inventory:
+        relative = file_ref(item)["path"]
+        file_key = key(relative)
+        require(file_key.startswith(tool_key + "/") and file_key not in files,
+                "The provider inventory has a duplicate or out-of-root file: " + relative)
+        files.add(file_key)
+        parent = PurePosixPath(relative).parent
+        while (folder_key := key(parent.as_posix())) not in folders:
+            folders[folder_key] = parent.as_posix()
+            parent = parent.parent
+    require(files.isdisjoint(folders), "The provider inventory identifies a directory as a file.")
+    expected = files | folders.keys()
+
+    def snapshot():
+        observed = {tool_key: stamp(project_path(root, tool).lstat())}
+        total = 0
+        for folder, name in folders.items():
+            physical = project_path(root, name)
+            admitted = physical.lstat()
+            require(stat.S_ISDIR(admitted.st_mode), "The retained provider inventory needs a physical directory: " + name)
+            with os.scandir(physical) as entries:
+                for entry in entries:
+                    relative = name + "/" + entry.name
+                    child = folder + "/" + key(entry.name)
+                    require(child in expected and child not in observed,
+                            "Unexpected entry in the retained provider inventory: " + relative)
+                    info = Path(entry.path).lstat()
+                    require(not getattr(info, "st_file_attributes", 0) & 0x400
+                            and (stat.S_ISDIR(info.st_mode) if child in folders else stat.S_ISREG(info.st_mode)),
+                            "The retained provider inventory contains a linked or unexpected entry: " + relative)
+                    if child in files:
+                        require((1 if speech else 0) <= info.st_size <= MAX_ASSET and info.st_nlink == 1,
+                                "The retained provider dependency is oversized or lacks a single physical identity: " + relative)
+                        total += info.st_size
+                    observed[child] = stamp(info)
+            require(stamp(physical.lstat()) == stamp(admitted), "The retained provider directory changed during verification: " + name)
+        require(observed.keys() == expected, "The retained provider inventory is missing declared files or directories.")
+        require(speech or total <= 32 * 1024**3, "The retained GNM inventory exceeds the installed byte limit.")
+        return observed
+
+    return snapshot
+
+
+def provider_inputs(root, case, selection, roots, *, rehash):
     speech = case == "speech"
     installation, _ = document(root, selection["installation"], 8_388_608)
     source = selection if speech else document(root, selection["source"], 1_048_576)[0]
     inventory = installation["files"]
     require(isinstance(inventory, list) and 0 < len(inventory) <= (256 if speech else 32_768),
             "The selected provider inventory must be bounded.")
-    files = [(selection[key], 65_536) for key in ("terms", "authorization")]
-    files.extend((item, MAX_ASSET) for item in inventory)
+    snapshot = tool_inventory(root, installation["toolRoot"], inventory, roots, speech) if rehash else None
+    before = snapshot() if snapshot else None
+    files = [(selection[key], 65_536, 1) for key in ("terms", "authorization")]
+    files.extend((item, MAX_ASSET, 1 if speech else 0) for item in inventory)
     if speech:
-        files.extend(((selection["wav"], 80 * 1024 * 1024), (selection["map"], 262_144)))
+        files.extend(((selection["wav"], 80 * 1024 * 1024, 1), (selection["map"], 262_144, 1)))
     elif case == "capture":
-        files.extend((source["capture"][key], bound) for key, bound in
+        files.extend((source["capture"][key], bound, 1) for key, bound in
                      (("original", 2 * 1024**3), ("rgb", 512 * 1024**2 + 4096), ("timeline", 2 * 1024**2)))
-    for item, bound in files:
+    for item, bound, minimum in files:
         ref = file_ref(item)
         file = project_path(root, ref["path"])
         if rehash:
             try:
-                hash_file(file, ref["sha256"], bound)
+                hash_file(file, ref["sha256"], bound, minimum=minimum)
             except ValueError as error:
                 raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
+    if snapshot:
+        require(snapshot() == before, "The retained provider inventory changed during qualification.")
     return installation, source
 
 
@@ -617,7 +685,7 @@ def qualify(options, report):
     speech = options.case == "speech"
     selection = delivery[0]["speech" if speech else "gnm"]
     try:
-        inputs = provider_inputs(root, options.case, selection, rehash=options.retained_report is not None)
+        inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"], rehash=options.retained_report is not None)
     except FileNotFoundError as error:
         raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
     named_events(expectations["events"], clock_length(inputs[1]["clock"]), source=True)
@@ -877,26 +945,125 @@ class Fixtures(unittest.TestCase):
 
             def put(name, payload):
                 raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-                (root / name).write_bytes(raw)
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(raw)
                 return {"path": name, "sha256": sha256(raw).hexdigest()}
 
-            installation = {"files": [put("model.bin", b"model"), put("worker.bin", b"worker")]}
+            roots = {"tools": ["tools"], "state": "state", "staging": "stage", "mediaState": "media"}
+            installation = {"toolRoot": "tools/provider", "files": [put("tools/provider/model.bin", b"model"),
+                            put("tools/provider/runtime/worker.bin", b"worker")]}
             choice = {key: put(key + ".json", {"fixture": key}) for key in ("terms", "authorization", "map")}
             choice.update(installation=put("installation.json", installation), wav=put("take.wav", b"fixture WAV"))
-            self.assertEqual(provider_inputs(root, "speech", choice, rehash=True), (installation, choice))
-            for name in ("terms.json", "authorization.json", "model.bin", "worker.bin", "take.wav", "map.json"):
+            self.assertEqual(provider_inputs(root, "speech", choice, roots, rehash=True), (installation, choice))
+            for name in ("terms.json", "authorization.json", "tools/provider/model.bin",
+                         "tools/provider/runtime/worker.bin", "take.wav", "map.json"):
                 with self.subTest(name=name):
                     original = (root / name).read_bytes()
                     (root / name).write_bytes(b"x" + original[1:])
                     with self.assertRaisesRegex(ValueError, "Retained provider input failed verification: " + re.escape(name)):
-                        provider_inputs(root, "speech", choice, rehash=True)
+                        provider_inputs(root, "speech", choice, roots, rehash=True)
                     (root / name).write_bytes(original)
             choice["source"] = put("capture.json", {"capture": {
                 name: put(name + ".bin", name.encode()) for name in ("original", "rgb", "timeline")}})
-            provider_inputs(root, "capture", choice, rehash=True)
+            installation["files"].append(put("tools/provider/runtime/__init__.py", b""))
+            choice["installation"] = put("installation.json", installation)
+            provider_inputs(root, "capture", choice, roots, rehash=True)
             (root / "rgb.bin").write_bytes(b"altered")
             with self.assertRaisesRegex(ValueError, "Retained provider input failed verification: rgb.bin"):
-                provider_inputs(root, "capture", choice, rehash=True)
+                provider_inputs(root, "capture", choice, roots, rehash=True)
+
+    def test_retained_report_rejects_an_unlisted_provider_dependency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+
+            def put(name, value):
+                data = value if isinstance(value, bytes) else json.dumps(value).encode()
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+                return {"path": name, "sha256": sha256(data).hexdigest()}
+
+            tool = "tools/selected"
+            dependency = put(tool + "/native/inventoried.bin", b"fixture dependency")
+            installation = {"toolRoot": tool, "files": [dependency]}
+            roots = {"tools": ["tools"], "state": "state", "staging": "stage", "mediaState": "media"}
+            selection = {key: put(key + ".json", {"fixture": key}) for key in ("terms", "authorization", "map")}
+            selection.update(installation=put("installation.json", installation), wav=put("take.wav", b"fixture WAV"),
+                             clock={"rate": 24_000, "length": "100"})
+            request = put("request.json", {"schemaVersion": "bubo-performance-request/v1", "requestId": "retained-fixture",
+                                           "operation": "speech", "speech": selection})
+            context = put("context.json", {"schemaVersion": "bubo-host-context/v1", "projectRoot": str(root),
+                                           "references": [dict(request, kind="input")], "roots": roots})
+            expectations = put("expectations.json", {"schemaVersion": EXPECTED, "case": "speech", "request": request,
+                              "events": [{"id": "closure", "channel": "jaw", "earliestTick": "0", "latestTick": "10",
+                                          "minimumValue": .5, "maximumValue": 1}]})
+            revision, catalogue, build = "a" * 40, "b" * 64, "c" * 64
+            envelope = {"schemaVersion": "bubo-execution-result/v1", "apiVersion": 2, "workflow": WORKFLOW,
+                        "status": "succeeded", "operation": "speech", "requestId": "retained-fixture",
+                        "requestSha256": request["sha256"], "hostContextSha256": context["sha256"], "data": {"fixture": True}}
+            retained = put("retained.json", {"schemaVersion": REPORT, "case": "speech", "revision": revision,
+                           "catalogueSha256": catalogue, "runtimeBuildSha256": build, "expectations": expectations,
+                           "native": {"status": "executed", "envelope": envelope, "claim": request}})
+            binary = root / put("bundle/" + ("bubo.exe" if os.name == "nt" else "bubo"), b"fixture only")["path"]
+            build_receipt = put("bundle/build-info.json", {"fixture": True})
+            caps = {"performance": {"schemaVersions": {"request": "bubo-performance-request/v1"},
+                                   "backends": [{"operation": "speech", "id": CASES["speech"][0]}]}}
+            argv = ["fixture", "--case", "speech", "--disposable-fixture", "--root", str(root), "--bubo", str(binary),
+                    "--revision", revision, "--catalogue", catalogue, "--build-receipt-sha256", build_receipt["sha256"],
+                    "--request", request["path"], "--context", context["path"], "--expectations", expectations["path"],
+                    "--retained-report", retained["path"], "--retained-report-sha256", retained["sha256"]]
+            # Mock only machine and build admission and the later provider evidence
+            # consumer. Exercise the real retained report route and installed files.
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(platform, "machine", return_value="x86_64"), \
+                    mock.patch.object(sys.modules[__name__], "check_runtime", return_value=(binary, caps, build)), \
+                    mock.patch.object(sys.modules[__name__], "check_provider", return_value={}) as consumer, \
+                    mock.patch.object(sys.modules[__name__], "dispatch_cli", side_effect=AssertionError("retained checks cannot launch a worker")):
+                options = arguments()
+                report = {}
+                qualify(options, report)
+                self.assertEqual(report["native"]["status"], "retained-evidence-checked")
+                self.assertEqual(consumer.call_count, 1)
+                self.assertEqual(consumer.call_args.args[-2], (installation, selection))
+                rogue = tool + "/native/unlisted-dependency.dll"
+                put(rogue, b"not declared in the retained installation")
+                with self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory: " + rogue):
+                    qualify(options, {})
+                self.assertEqual(consumer.call_count, 1)
+
+            (root / rogue).unlink()
+            empty = root / tool / "unlisted-empty-directory"
+            empty.mkdir()
+            with self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory: .*unlisted-empty-directory"):
+                provider_inputs(root, "speech", selection, roots, rehash=True)
+            empty.rmdir()
+            alias = root / "out-of-store-alias.bin"
+            os.link(root / dependency["path"], alias)
+            with self.assertRaisesRegex(ValueError, "lacks a single physical identity"):
+                provider_inputs(root, "speech", selection, roots, rehash=True)
+            alias.unlink()
+
+            original_hash = hash_file
+
+            def grow_tool_store(path, *args, **kwargs):
+                size = original_hash(path, *args, **kwargs)
+                if path == root / dependency["path"]:
+                    put(rogue, b"added while verifying the retained dependency")
+                return size
+
+            with mock.patch.object(sys.modules[__name__], "hash_file", side_effect=grow_tool_store):
+                with self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory: " + rogue):
+                    provider_inputs(root, "speech", selection, roots, rehash=True)
+            (root / rogue).unlink()
+            for field, overlapping in (("state", tool), ("staging", "tools"), ("mediaState", tool + "/writable")):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "separate from task, staging and media state"):
+                    provider_inputs(root, "speech", selection, dict(roots, **{field: overlapping}), rehash=True)
+            with self.assertRaisesRegex(ValueError, "exact declared host tool store"):
+                provider_inputs(root, "speech", selection, dict(roots, tools=["another-toolstore"]), rehash=True)
+            outside = put("external.bin", b"outside the selected provider")
+            selection["installation"] = put("installation.json", dict(installation, files=[dependency, outside]))
+            with self.assertRaisesRegex(ValueError, "duplicate or out-of-root file: external.bin"):
+                provider_inputs(root, "speech", selection, roots, rehash=True)
 
     def test_retained_claim_requires_original_bytes_and_selected_installation_and_terms(self):
         with tempfile.TemporaryDirectory() as directory:
