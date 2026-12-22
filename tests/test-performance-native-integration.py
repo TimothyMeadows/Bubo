@@ -692,8 +692,11 @@ def callback_ticks(raw, receipt, mapping, track, clock, installation):
     require(len(raw) >= 32, "Audio2Face callback packet is truncated.")
     magic, rate, numerator, denominator, samples, width, count = struct.unpack_from("<8s6i", raw)
     master_rate, length = clock["rate"], clock_length(clock)
+    cadence = installation.get("cadence", {"numerator": 60, "denominator": 1})
+    expected_numerator, expected_denominator = cadence["numerator"], cadence["denominator"]
     require(magic == b"BUBOA2F1" and 8000 <= rate <= 96000 and rate == receipt["providerRate"] == installation["samplingRate"]
-            and 1 <= denominator <= 1001 and numerator == 60 * denominator
+            and 1 <= denominator <= 1001 and denominator <= numerator <= 60 * denominator
+            and numerator * expected_denominator == expected_numerator * denominator
             and receipt["frameRate"] == {"numerator": numerator, "denominator": denominator}
             and samples == (length * rate + master_rate - 1) // master_rate and 1 <= samples <= 100 * rate
             and 1 <= width <= 512 and 1 <= count <= 24004 and width * count <= 1_000_000 and receipt["frameCount"] == count,
@@ -739,7 +742,8 @@ def callback_ticks(raw, receipt, mapping, track, clock, installation):
         return -rounded if position < 0 else rounded
 
     interval = (rate * denominator + numerator - 1) // numerator
-    playable_limit = (length * 60 + master_rate - 1) // master_rate + 1
+    interval_scale = master_rate * denominator
+    playable_limit = (length * numerator + interval_scale - 1) // interval_scale + 1
     first = next_position = previous_tick = covered_end = None
     measured, frames_before_zero, playable_frames, emitted, moving = set(), 0, 0, 0, False
     for start, end, *weights in stride.iter_unpack(memoryview(raw)[at:]):
@@ -769,9 +773,10 @@ def callback_ticks(raw, receipt, mapping, track, clock, installation):
                 projected[channel]["keys"].append({"tick": str(position), "value": value})
                 moving |= measured_frame and abs(value - neutral) > .0001
                 emitted += 1
+    preroll_limit = (30 * numerator + denominator - 1) // denominator + 1
     require(first == tick(receipt["firstCallback"], allow_preroll=True)
             and next_position == tick(receipt["finalCallbackEnd"], allow_preroll=True)
-            and frames_before_zero <= 1801 and playable_frames <= playable_limit and emitted <= 600_000,
+            and frames_before_zero <= preroll_limit and playable_frames <= playable_limit and emitted <= 600_000,
             "The real Audio2Face callbacks do not bind the receipt or satisfy the callback bounds.")
     require(first <= 0, "The real Audio2Face callbacks do not cover provider sample zero.")
     require(covered_end == length, "The real Audio2Face callbacks do not cover the complete approved master interval.")
@@ -846,6 +851,8 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
     backend, kind = CASES[case]
     attempt, track_ref, receipt_ref = provider_attempt(case, data, context)
     selection = request["speech" if case == "speech" else "gnm"]
+    if case == "speech":
+        backend = selection.get("backend", backend)
     installation, source = inputs
     receipt, _ = document(root, receipt_ref, 2_097_152, observe=observe, guard=guard)
     if retained_claim is None or "claim" in receipt:
@@ -873,6 +880,9 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
                 and receipt["filterDelay"] == "0" and receipt["resampler"] == "centered-hann-sinc-v1"
                 and receipt["timingQualification"] == "needs-reviewed-visible-event-measurement",
                 "The speech receipt lacks exact playable interval or callback evidence.")
+        if backend == "audio2face-3d-diffusion":
+            require(installation["profile"] == "diffusion" and receipt["identityIndex"] == installation["identityIndex"]
+                    and "cadence" in installation, "Diffusion requires the exact installed identity and cadence in its evidence.")
         callbacks, callback_ref = read_speech_callbacks(root, attempt, receipt, observe, guard)
         mapping, _ = document(root, selection["map"], 262_144, observe=observe, guard=guard)
         measured_ticks = callback_ticks(callbacks, receipt, mapping, track, clock, installation)
@@ -1052,18 +1062,19 @@ def qualify(options, report):
     binary, caps, build_id = check_runtime(options.bubo, root, options.revision, options.catalogue,
                                           options.build_receipt_sha256)
     performance = caps["performance"]
-    available = [item for item in performance["backends"] if item["operation"] == options.case and item["id"] == CASES[options.case][0]]
+    delivery = prepare_dispatch(root, options.case, options.request, options.context)
+    speech = options.case == "speech"
+    selection = delivery[0]["speech" if speech else "gnm"]
+    backend = selection.get("backend", CASES[options.case][0]) if speech else CASES[options.case][0]
+    available = [item for item in performance["backends"] if item["operation"] == options.case and item["id"] == backend]
     if performance["schemaVersions"]["request"] != "bubo-performance-request/v1" or not available:
         raise NotRun("The pinned runtime does not advertise the selected native provider.")
-    delivery = prepare_dispatch(root, options.case, options.request, options.context)
     authenticated = {}
 
     def observe_authentication(name, identity):
         require(authenticated.setdefault(name, identity) == identity,
                 "Retained provider reference changed during qualification: " + name)
 
-    speech = options.case == "speech"
-    selection = delivery[0]["speech" if speech else "gnm"]
     policies = provider_policies(delivery[2])
     guard = (private_media_guard(root, [selection["wav"]] if speech else [])
              if options.case != "capture" else None)

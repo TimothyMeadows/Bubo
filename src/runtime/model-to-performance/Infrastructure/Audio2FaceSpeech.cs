@@ -8,7 +8,7 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
 namespace Bubo.Performance.Infrastructure;
 
-/// <summary>Runs only the verified local regression worker under the shared owner.</summary>
+/// <summary>Runs the explicitly selected and verified local Audio2Face worker under the shared owner.</summary>
 public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext host) : IPerformanceSpeech
 {
     static readonly StringComparer Comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -38,11 +38,11 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation, admission.Verify);
         using var stream = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(resultPath), requireSingleLink: true);
         return DecodeOwnedCallbacks(stream, resultPath, input.Clock, input.Installation.SamplingRate,
-            prepared.ProviderSampleCount, input.Mapping, cancellation);
+            prepared.ProviderSampleCount, input.Mapping, cancellation, input.Installation.Cadence);
     }
 
     internal static Audio2FaceProjection DecodeOwnedCallbacks(Stream stream, string path, Clock clock, int rate,
-        int sampleCount, Audio2FaceMap map, CancellationToken cancellation)
+        int sampleCount, Audio2FaceMap map, CancellationToken cancellation, FrameRate? cadence = null)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!stream.CanSeek || stream.Position != 0)
@@ -56,7 +56,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             if (!ReadExactSnapshot(stream, bytes, cancellation))
                 throw new InvalidOperationException("Audio2Face callback output length changed while reading its snapshot.");
             using var snapshot = new MemoryStream(bytes, writable: false);
-            var projection = Audio2FaceTrack.Decode(snapshot, clock, rate, sampleCount, map, cancellation);
+            var projection = cadence is null ? Audio2FaceTrack.Decode(snapshot, clock, rate, sampleCount, map, cancellation)
+                : Audio2FaceTrack.Decode(snapshot, clock, rate, sampleCount, map, cadence, cancellation);
             cancellation.ThrowIfCancellationRequested();
             return projection with { Callbacks = new FileIdentity(path, Convert.ToHexStringLower(SHA256.HashData(bytes))) };
         }
@@ -272,9 +273,15 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var model = workspace.Resolve(install.Model.Path);
         var pcm = workspace.Resolve(prepared.Pcm.Path);
         var result = workspace.ResolveWrite(resultPath);
-        string[] arguments = incremental
-            ? ["--stream", model, pcm, result, "--pcm-sha256", prepared.Pcm.Sha256]
-            : [model, pcm, result];
+        string[] arguments = (incremental, install.IdentityIndex) switch
+        {
+            (true, null) => ["--stream", model, pcm, result, "--pcm-sha256", prepared.Pcm.Sha256],
+            (false, int identity) when install.Cadence is { } cadence => ["--diffusion", FormattableString.Invariant($"{identity}"),
+                FormattableString.Invariant($"{cadence.Numerator}"), FormattableString.Invariant($"{cadence.Denominator}"),
+                model, pcm, result, "--pcm-sha256", prepared.Pcm.Sha256],
+            (false, null) => [model, pcm, result],
+            _ => throw new InvalidOperationException("Incremental Audio2Face requires the regression worker.")
+        };
         var spec = new GpuProcessSpec(worker, arguments, prepared.Directory,
             workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
             host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds))
@@ -294,7 +301,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var platform = OperatingSystem.IsWindows() ? "win-x64" : OperatingSystem.IsLinux() ? "linux-x64" : "";
         if (install.Target is not ("win-x64" or "linux-x64") || requireMatchingPlatform
             && (RuntimeInformation.ProcessArchitecture != Architecture.X64 || install.Target != platform))
-            throw new PlatformNotSupportedException("Audio2Face regression supports an explicitly installed matching Windows or Linux x64 worker.");
+            throw new PlatformNotSupportedException("Audio2Face supports an explicitly installed matching Windows or Linux x64 worker.");
         var toolRoot = workspace.Relative(install.ToolRoot);
         if (toolRoot != install.ToolRoot || !host.ToolRoots.Any(root => toolRoot.Equals(root, Comparison)
                 || toolRoot.StartsWith(root + "/", Comparison))

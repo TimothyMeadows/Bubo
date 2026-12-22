@@ -175,6 +175,8 @@ public sealed partial class PerformanceService
         var open = Registered<Audio2FaceLiveOpen>(openReference, "input", 65_536, cancellation: cancellation);
         if (open.SchemaVersion != Audio2FaceLiveSchema || !open.OptIn)
             throw new InvalidOperationException("Incremental Audio2Face requires an explicit opt-in for one authorized line.");
+        if (open.Speech.Backend is not (null or Audio2FaceRegressionBackend))
+            throw new InvalidOperationException("Incremental Audio2Face requires the regression profile.");
 
         var admission = Registered<Audio2FaceLiveAdmission>(open.Admission, "rights", 65_536, cancellation: cancellation);
         var now = DateTimeOffset.UtcNow;

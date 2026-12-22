@@ -54,7 +54,8 @@ def main():
     capability = run("capabilities", "--api-version", "2")
     assert "model-to-performance" in capability["workflows"]
     assert capability["apiVersions"] == [2] and "media" in capability["workflows"]
-    assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression", "gnm-head", "gnm-prediction"}
+    assert {backend["id"] for backend in capability["performance"]["backends"]} == {
+        "audio2face-3d-regression", "audio2face-3d-diffusion", "gnm-head", "gnm-prediction"}
     assert not any(backend[key] for backend in capability["performance"]["backends"] for key in ("qualified", "installed", "verified", "smokeTested"))
     assert {"compose", "speech", "poses", "capture", "contact-timing", "prepare-rig-copy"} <= set(capability["performance"]["operations"])
     versions = capability["performance"]["schemaVersions"]

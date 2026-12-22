@@ -4,10 +4,17 @@ using Hephaera.AssetProduction;
 namespace Bubo.Performance.Application;
 
 public sealed record SpeechRequest(FileIdentity Wav, FileIdentity Authorization, FileIdentity Installation,
-    FileIdentity Terms, FileIdentity Map, Clock Clock, Tick PlayableStart, Tick PlayableEnd);
+    FileIdentity Terms, FileIdentity Map, Clock Clock, Tick PlayableStart, Tick PlayableEnd)
+{
+    public string? Backend { get; init; }
+}
 
 public sealed record SpeechInstallation(string SchemaVersion, string SdkRevision, string Target, string Profile,
-    string ModelId, string ToolRoot, FileIdentity Worker, FileIdentity Model, FileIdentity[] Files, int SamplingRate);
+    string ModelId, string ToolRoot, FileIdentity Worker, FileIdentity Model, FileIdentity[] Files, int SamplingRate)
+{
+    public int? IdentityIndex { get; init; }
+    public FrameRate? Cadence { get; init; }
+}
 
 public sealed record SpeechTerms(string SchemaVersion, string Task, string Purpose, FileIdentity Installation,
     string ModelId, DateTimeOffset ExpiresAt, bool Authorized, int MaximumAttempts);

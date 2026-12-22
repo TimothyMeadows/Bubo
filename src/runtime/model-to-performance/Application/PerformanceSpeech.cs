@@ -26,8 +26,9 @@ public sealed partial class PerformanceService
         var track = PerformanceJson.Write(workspace, input.Attempt + "/speech-track.json", projection.Track);
         var provisional = PerformanceJson.Write(workspace, input.Attempt + "/receipt.pending.json", new
         {
-            schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
-            model = input.Installation.Model, sdkRevision = input.Installation.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
+            schemaVersion = "bubo-performance-speech/v1", backend = selection.Backend ?? Audio2FaceRegressionBackend, installation = selection.Installation,
+            model = input.Installation.Model, input.Installation.IdentityIndex, sdkRevision = input.Installation.SdkRevision,
+            runtimeBuildSha256 = buildSha256, original = selection.Wav,
             authorization = selection.Authorization, terms = selection.Terms, claim,
             selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.Callbacks, projection.ProviderRate,
             projection.FrameCount, projection.FrameRate, firstCallback = new Tick(projection.FirstCallback),
@@ -86,9 +87,10 @@ public sealed partial class PerformanceService
         var grant = ReadAuthorization(selection.Authorization, selection.Wav, cancellation);
         if (grant.Scope != "speech-analysis")
             throw new InvalidOperationException("Audio2Face requires current speech-analysis rights for the exact WAV take.");
-        var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms, cancellation);
+        var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms,
+            selection.Backend ?? Audio2FaceRegressionBackend, cancellation);
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144, cancellation: cancellation);
-        Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
+        Audio2FaceTrack.ValidateMap(mapping, selection.Clock, install.Cadence ?? new FrameRate(60, 1));
         var audioContext = PerformanceAudioContext.EnsureWaveCustody(context, cancellation, metadata:
             PerformanceAudioContext.SpeechMetadataBounds(selection.Installation, selection.Map, selection.Authorization,
                 selection.Terms, liveAdmission, dispatch));
@@ -173,13 +175,27 @@ public sealed partial class PerformanceService
     }
 
     (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef,
-        CancellationToken cancellation = default)
+        string backend, CancellationToken cancellation)
     {
+        var profile = backend switch
+        {
+            Audio2FaceRegressionBackend => "regression",
+            Audio2FaceDiffusionBackend => "diffusion",
+            _ => throw new InvalidOperationException("Select an explicitly supported Audio2Face backend.")
+        };
         var install = Registered<SpeechInstallation>(installation, "input", 1_048_576, cancellation: cancellation);
         if (install.SchemaVersion != "bubo-audio2face-installation/v1" || install.SdkRevision != SdkRevision
-            || install.Profile != "regression" || !PerformanceRequests.Id().IsMatch(install.ModelId)
+            || install.Profile != profile || !PerformanceRequests.Id().IsMatch(install.ModelId)
             || install.SamplingRate is < 8000 or > 96000)
-            throw new InvalidOperationException("Select an explicitly registered exact pinned regression installation.");
+            throw new InvalidOperationException("Select an explicitly registered exact pinned Audio2Face installation for this profile.");
+        if (profile == "diffusion")
+        {
+            if (install.IdentityIndex is not (>= 0 and <= 2) || install.Cadence is not { } cadence)
+                throw new InvalidOperationException("Audio2Face diffusion requires the selected identity and exact provider cadence.");
+            Audio2FaceTrack.ValidateCadence(cadence);
+        }
+        else if (install.IdentityIndex is not null || install.Cadence is not null)
+            throw new InvalidOperationException("Audio2Face regression uses the existing 60 Hz profile and has no diffusion selection.");
         var terms = Registered<SpeechTerms>(termsRef, "rights", 65_536, cancellation: cancellation);
         if (terms.SchemaVersion != "bubo-audio2face-terms/v1" || terms.Installation != installation
             || terms.Task != context.TaskId || terms.ModelId != install.ModelId || !terms.Authorized

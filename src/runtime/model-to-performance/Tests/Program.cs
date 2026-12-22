@@ -220,6 +220,16 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(silent: true), new Clock(24_
     "predicted silent motion is not accepted for expected speech");
 Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400)), 16_000, 1600,
     speechMap with { Bindings = [speechMap.Bindings[0] with { Name = "wrongName" }] }), "missing provider pose name is rejected");
+var diffusionClock = new Clock(24_000, At(2400));
+using var diffusionBytes = CreateCallbacks(cadence: new(60, 2));
+var diffusion = Audio2FaceTrack.Decode(diffusionBytes, diffusionClock, 16_000, 1600, speechMap, new(30, 1), default);
+Check(diffusion.FirstCallback == -533 && diffusion.FinalCallbackEnd == 1600 && diffusion.FrameCount == 4
+    && diffusion.Track.Channels[0].Keys.Select(key => key.Tick.Value).SequenceEqual([-800, 0, 800, 1601, 2400]),
+    "explicit offline cadence verifies an equivalent packet fraction and preserves real callbacks with a fractional interval");
+Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(cadence: new(30, 1)), diffusionClock, 16_000, 1600, speechMap),
+    "a diffusion packet cannot enter the existing regression timing contract");
+Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), diffusionClock, 16_000, 1600, speechMap, new(30, 1), default),
+    "a regression packet cannot be relabelled as the selected diffusion cadence");
 
 Audio2FaceStreamTests.Run(Check, Reject);
 await Audio2FacePacketCaptureFixtures.Run(Check);
@@ -266,17 +276,17 @@ static MemoryStream CreateWave((float Left, float Right)[] samples)
     return stream;
 }
 
-static MemoryStream CreateCallbacks(bool duplicate = false, bool dropEnd = false, bool silent = false)
+static MemoryStream CreateCallbacks(bool duplicate = false, bool dropEnd = false, bool silent = false, FrameRate? cadence = null)
 {
     var stream = new MemoryStream();
     using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
     writer.Write("BUBOA2F1"u8);
     writer.Write(16_000);
-    writer.Write(60);
-    writer.Write(1);
+    writer.Write(cadence?.Numerator ?? 60);
+    writer.Write(cadence?.Denominator ?? 1);
     writer.Write(1600);
     writer.Write(2);
-    long[] positions = [-267, 0, 267, 533, 800, 1067, 1333, 1600];
+    long[] positions = cadence is null ? [-267, 0, 267, 533, 800, 1067, 1333, 1600] : [-533, 0, 533, 1067, 1600];
     var count = positions.Length - (dropEnd ? 3 : 1);
     writer.Write(count);
     writer.Write((byte)1);

@@ -260,6 +260,7 @@
       "additionalProperties": false,
       "required": ["wav", "authorization", "installation", "terms", "map", "clock", "playableStart", "playableEnd"],
       "properties": {
+        "backend": { "enum": ["audio2face-3d-regression", "audio2face-3d-diffusion"] },
         "wav": { "$ref": "#/$defs/identity" },
         "authorization": { "$ref": "#/$defs/identity" },
         "installation": { "$ref": "#/$defs/identity" },
@@ -297,7 +298,7 @@
             "generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
           }
         },
-        "speech": { "$ref": "#/$defs/speech" },
+        "speech": { "$ref": "#/$defs/speech", "properties": { "backend": { "const": "audio2face-3d-regression" } } },
         "rig": { "$ref": "#/$defs/identity" },
         "admission": { "$ref": "#/$defs/identity" },
         "limits": {
@@ -331,7 +332,7 @@
         "purpose": { "const": "model-to-performance-audio2face-live" },
         "authorized": { "const": true },
         "expiresAt": { "type": "string", "format": "date-time" },
-        "speech": { "$ref": "#/$defs/speech" },
+        "speech": { "$ref": "#/$defs/speech", "properties": { "backend": { "const": "audio2face-3d-regression" } } },
         "rig": { "$ref": "#/$defs/identity" }
       }
     },
@@ -369,12 +370,12 @@
       "type": "object", "additionalProperties": false,
       "required": ["backend", "installation", "terms"],
       "properties": {
-        "backend": { "enum": ["audio2face-3d-regression", "gnm-head", "gnm-prediction"] },
+        "backend": { "enum": ["audio2face-3d-regression", "audio2face-3d-diffusion", "gnm-head", "gnm-prediction"] },
         "installation": { "$ref": "#/$defs/identity" },
         "terms": { "$ref": "#/$defs/identity" },
         "notices": { "type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true, "items": { "$ref": "#/$defs/identity" } }
       },
-      "if": { "properties": { "backend": { "const": "audio2face-3d-regression" } } },
+      "if": { "properties": { "backend": { "enum": ["audio2face-3d-regression", "audio2face-3d-diffusion"] } } },
       "then": { "required": ["notices"] },
       "else": { "not": { "required": ["notices"] } }
     },

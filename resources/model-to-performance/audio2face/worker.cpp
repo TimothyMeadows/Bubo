@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -88,28 +89,47 @@ struct Destroy {
 
 using Bundle = std::unique_ptr<nva2f::IBlendshapeExecutorBundle, Destroy>;
 
-struct Regression {
+struct SpeechExecutor {
     Bundle bundle;
     std::uint32_t numerator;
     std::uint32_t denominator;
     std::vector<NamedWeight> names;
 };
 
-Regression open_regression(const char* model, std::uint32_t rate) {
+struct DiffusionProfile {
+    std::size_t identity;
+    std::uint32_t numerator;
+    std::uint32_t denominator;
+};
+
+std::uint32_t bounded_argument(std::string_view text, std::uint32_t minimum, std::uint32_t maximum) {
+    std::uint32_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    require(error == std::errc{} && end == text.data() + text.size() && value >= minimum && value <= maximum,
+        "Unsupported diffusion identity or frame cadence argument");
+    return value;
+}
+
+SpeechExecutor open_executor(const char* model, std::uint32_t rate, std::optional<DiffusionProfile> diffusion = std::nullopt) {
     check(nva2x::SetCudaDeviceIfNeeded(0), "Select explicitly admitted CUDA device");
     using Option = nva2f::IGeometryExecutor::ExecutionOption;
-    // The regression network runs on CUDA. The selected solver copies via the SDK
+    // The network runs on CUDA. The selected solver copies via the SDK
     // host result path, so the callback only handles owned host memory.
-    Bundle bundle(nva2f::ReadRegressionBlendshapeSolveExecutorBundle(1, model, Option::SkinTongue, false, 60, 1, nullptr, nullptr));
-    require(bundle != nullptr, "Unable to load selected regression model and blendshape solvers");
+    Bundle bundle(diffusion
+        ? nva2f::ReadDiffusionBlendshapeSolveExecutorBundle(1, model, Option::SkinTongue, false, diffusion->identity, true, nullptr, nullptr)
+        : nva2f::ReadRegressionBlendshapeSolveExecutorBundle(1, model, Option::SkinTongue, false, 60, 1, nullptr, nullptr));
+    require(bundle != nullptr, "Unable to load selected model and blendshape solvers");
     auto& executor = bundle->GetExecutor();
     require(executor.GetResultType() == nva2f::IBlendshapeExecutor::ResultsType::HOST && executor.GetNbTracks() == 1
-        && executor.GetSamplingRate() == rate, "Regression executor layout or input sample rate differs");
+        && executor.GetSamplingRate() == rate, "Audio2Face executor layout or input sample rate differs");
     std::size_t numerator = 0;
     std::size_t denominator = 0;
     executor.GetFrameRate(numerator, denominator);
     require(numerator >= 1 && numerator <= 240000 && denominator >= 1 && denominator <= 1001
         && numerator <= 240 * denominator, "Invalid executor frame fraction");
+    const auto expectedNumerator = diffusion ? diffusion->numerator : 60;
+    const auto expectedDenominator = diffusion ? diffusion->denominator : 1;
+    require(numerator * expectedDenominator == denominator * expectedNumerator, "Audio2Face executor cadence differs from the installed profile");
     std::vector<NamedWeight> names;
     nva2f::IBlendshapeSolver* skin = nullptr;
     nva2f::IBlendshapeSolver* tongue = nullptr;
@@ -145,11 +165,12 @@ void retire_failed(Bundle& bundle) {
     bundle.reset(); // Retire SDK owners while callback and source memory still exist.
 }
 
-void run_offline(const char* model, const char* pcm, const char* result, std::optional<std::string_view> expected) {
+void run_offline(const char* model, const char* pcm, const char* result, std::optional<std::string_view> expected,
+    std::optional<DiffusionProfile> diffusion) {
     const auto audio = read_audio(pcm, expected);
     Collector collector;
     std::vector<float> neutral;
-    auto session = open_regression(model, audio.rate);
+    auto session = open_executor(model, audio.rate, diffusion);
     auto& bundle = session.bundle;
     try {
         set_neutral(*bundle, neutral);
@@ -192,7 +213,7 @@ void run_stream(const char* model, const char* pcm, const char* result, std::opt
     Collector collector;
     std::vector<float> neutral;
     constexpr std::uint32_t inputBlock = 512;
-    auto session = open_regression(model, input.rate);
+    auto session = open_executor(model, input.rate);
     auto& bundle = session.bundle;
     try {
         auto& executor = bundle->GetExecutor();
@@ -260,11 +281,21 @@ void run_stream(const char* model, const char* pcm, const char* result, std::opt
 int main(int argc, char** argv) {
     try {
         const bool streaming = argc > 1 && std::string_view(argv[1]) == "--stream";
-        const int firstPath = streaming ? 2 : 1;
+        const bool diffusion = argc > 1 && std::string_view(argv[1]) == "--diffusion";
+        std::optional<DiffusionProfile> profile;
+        if (diffusion) {
+            require(argc > 4, "Diffusion requires an explicitly selected identity and cadence");
+            profile = DiffusionProfile{bounded_argument(argv[2], 0, 2), bounded_argument(argv[3], 1, 240000),
+                bounded_argument(argv[4], 1, 1001)};
+            require(profile->numerator >= profile->denominator && profile->numerator <= 60 * profile->denominator,
+                "Diffusion cadence is outside the supported frame rate");
+        }
+        const int firstPath = streaming ? 2 : diffusion ? 5 : 1;
         const int required = firstPath + 3;
         const bool hasDigest = argc == required + 2 && std::string_view(argv[required]) == "--pcm-sha256";
-        require(hasDigest || (!streaming && argc == required),
+        require(hasDigest || (!streaming && !diffusion && argc == required),
             "Usage: bubo-audio2face MODEL_JSON PCM_PACKET RESULT_PACKET [--pcm-sha256 SHA256]\n"
+            "       bubo-audio2face --diffusion IDENTITY_INDEX FPS_NUMERATOR FPS_DENOMINATOR MODEL_JSON PCM_PACKET RESULT_PACKET --pcm-sha256 SHA256\n"
             "       bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY --pcm-sha256 SHA256");
 #ifdef __linux__
         require_linux_crypto_mapping(std::array{
@@ -279,8 +310,8 @@ int main(int argc, char** argv) {
 #endif
         const auto explicitDigest = hasDigest ? std::optional<std::string_view>(argv[required + 1]) : std::nullopt;
         const auto expected = streaming ? explicitDigest : offline_pcm_digest(explicitDigest);
-        const auto execute = streaming ? run_stream : run_offline;
-        execute(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected);
+        if (streaming) run_stream(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected);
+        else run_offline(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected, profile);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Audio2Face worker failed: " << error.what() << '\n';
