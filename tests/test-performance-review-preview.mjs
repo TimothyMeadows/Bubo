@@ -25,6 +25,7 @@ await game.dispose();
 const silent = bindClockedPerformanceReview({...silentOptions, actor: {}});
 await silent.prepare();
 await silent.scrub(12000);
+assert.equal(silent.inspect().tick, 12000);
 silent.present();
 assert.equal(silent.inspect().state, 'paused');
 assert.equal(sampled, 0.5);
@@ -164,7 +165,9 @@ assert.equal(slower.tick, finished.tick);
 assert.equal(slower.speed, 0.5);
 pose().forEach((value, index) => near(value, expectedFinal[index]));
 assert.equal(calls.starts.length, 2);
-await preview.play();
+const pendingReplay = await preview.play();
+assert.equal(pendingReplay.state, 'playing');
+assert.equal(pendingReplay.tick, 0);
 preview.selectPass('audio-only');
 const audioOnly = calls.starts.at(-1);
 assert.equal(audioOnly.speed, 0.5);
@@ -360,6 +363,62 @@ function deferred() {
 }
 
 const nextTurn = () => new Promise(setImmediate);
+
+const seekingAudio = controlledAudioContext();
+const seeking = await openThreePerformanceReview({...options, audioContext: seekingAudio.audioContext, releaseActor: undefined});
+const seekingFace = seeking.actor.getObjectByName('Face').children;
+const seekingBody = seeking.actor.getObjectByName('Body');
+function verifyReplacement(index, position, speed) {
+  const call = seekingAudio.calls.starts[index];
+  assert.equal(seekingAudio.calls.starts.length, index + 1);
+  assert.equal(seekingAudio.calls.stopped, index);
+  assert.equal(seekingAudio.calls.sourceDisconnected, index);
+  assert.equal(call.speed, speed);
+  near(call.offset, (120 + position) / rate);
+  near(call.duration, (24000 - position) / rate);
+  return call;
+}
+
+await seeking.play();
+const initialSource = verifyReplacement(0, 0, 1);
+seekingAudio.audioContext.currentTime = initialSource.when + 6000 / rate + 1e-8;
+assert.equal(seeking.present().tick, 6000);
+const playingSeek = await seeking.seek(12000);
+assert.equal(playingSeek.state, 'playing');
+assert.equal(playingSeek.tick, 12000);
+near(seekingBody.position.x, 0.2);
+const afterSeek = verifyReplacement(1, 12000, 1);
+seekingAudio.audioContext.currentTime = afterSeek.when + 1e-8;
+assert.equal(seeking.present().tick, 12000);
+seekingFace.forEach(mesh => near(mesh.morphTargetInfluences[0], 0.9));
+
+seekingAudio.audioContext.currentTime = afterSeek.when + 3000 / rate + 1e-8;
+const slowed = await seeking.setSpeed(0.5);
+assert.equal(slowed.state, 'playing');
+assert.equal(slowed.tick, 15000);
+near(seekingBody.position.x, 0.18);
+const afterSlowing = verifyReplacement(2, 15000, 0.5);
+seekingAudio.audioContext.currentTime = afterSlowing.when + 6000 / rate + 1e-8;
+assert.equal(seeking.present().tick, 18000);
+seekingFace.forEach(mesh => near(mesh.morphTargetInfluences[0], 0.665));
+near(seekingBody.position.x, 0.16);
+
+const spedUp = await seeking.setSpeed(1);
+assert.equal(spedUp.state, 'playing');
+assert.equal(spedUp.tick, 18000);
+const afterSpeeding = verifyReplacement(3, 18000, 1);
+seekingAudio.audioContext.currentTime = afterSpeeding.when + afterSpeeding.duration + 1e-8;
+const seekingEnd = seeking.present();
+assert.equal(seekingEnd.state, 'ended');
+assert.equal(seekingEnd.audio.start + seekingEnd.tick, 24120);
+seekingFace.forEach(mesh => near(mesh.morphTargetInfluences[0], finalWink));
+near(seekingBody.position.x, finalBodyX);
+await nextTurn();
+assert.equal(seekingAudio.calls.stopped, 4);
+assert.equal(seekingAudio.calls.sourceDisconnected, 4);
+await seeking.dispose();
+assert.equal(seekingAudio.calls.disconnected, 1);
+console.log('PASS: active seek and both speed transitions replace the exact audio interval, preserve the cursor and synchronize both poses through the endpoint.');
 
 for (const loseDevice of [true, false]) {
   const active = controlledAudioContext();

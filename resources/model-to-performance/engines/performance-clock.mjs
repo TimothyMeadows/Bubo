@@ -211,6 +211,7 @@ function bindClock({
         return;
       }
       if (sample.state === 'scheduled') {
+        if (review) lastTime = range(tick(sample.tick, 'Playback position'), 0, length, 'Playback position');
         resetPose();
         return;
       }
@@ -237,7 +238,8 @@ function bindClock({
         enforce('ready', 'paused', 'ended');
         const destination = range(tick(position, 'Seek'), 0, length, 'Seek');
         releasing = null;
-        return change('seek', [destination], 'paused');
+        await change('seek', [destination], 'paused');
+        lastTime = destination;
       }
     } : {})
   });

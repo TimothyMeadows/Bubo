@@ -68,6 +68,14 @@ try {
       preview.selectPass('muted-motion');
       await preview.setSpeed(0.5);
       await preview.play();
+      const activeSeek = await preview.seek(3500);
+      require(activeSeek.state === 'playing' && activeSeek.tick >= 3500 && activeSeek.tick < 4000,
+        'Playing seek did not display the new audio position.');
+      const activeNormal = await preview.setSpeed(1);
+      const activeHalf = await preview.setSpeed(0.5);
+      require(activeNormal.state === 'playing' && activeHalf.state === 'playing'
+        && activeNormal.tick >= activeSeek.tick && activeHalf.tick >= activeNormal.tick,
+      'Changing playback speed moved the active preview cursor backward.');
       const deadline = performance.now() + 4000;
       while (preview.present().tick < 7000 && performance.now() < deadline)
         await new Promise(requestAnimationFrame);
@@ -114,7 +122,9 @@ try {
       require(slowerAfterEnd.state === 'ended' && slowerAfterEnd.tick === normalEnd,
         'Changing speed changed the completed take position.');
       const audioOnlyStarted = audioContext.currentTime;
-      await preview.play();
+      const scheduledReplay = await preview.play();
+      require(scheduledReplay.state === 'playing' && scheduledReplay.tick === 0,
+        'The new replay still reports the previous terminal position while waiting for audio.');
       preview.selectPass('audio-only');
       const audioOnlyDeadline = performance.now() + 4000;
       let audioOnlyEnd;
@@ -137,8 +147,10 @@ try {
       preview.selectView('gameplay');
       const drawCalls = renderer.info.render.calls;
       require(selectedCamera === cameras.gameplay && drawCalls > 0, 'Injected gameplay camera did not render the actor.');
-      window.previewFixture = {firstPose, firstBodyX, played, paused, pausedClockAdvance, resumedAt, firstResumed,
-        normalEnd, sourceEnd: next.audio.start + normalEnd, audioOnlyEnd: audioOnlyEnd.tick, audioOnlyElapsed, terminalRenders,
+      window.previewFixture = {firstPose, firstBodyX, activeSeek: activeSeek.tick, activeNormal: activeNormal.tick,
+        activeHalf: activeHalf.tick, played, paused, pausedClockAdvance, resumedAt, firstResumed,
+        normalEnd, sourceEnd: next.audio.start + normalEnd, replayStart: scheduledReplay.tick,
+        audioOnlyEnd: audioOnlyEnd.tick, audioOnlyElapsed, terminalRenders,
         drawCalls, threeRevision: THREE.REVISION,
         sampleRate: audioContext.sampleRate, packageSha256: fixture.runtime.packageSha256,
         audioSha256: fixture.localAudio.approval.sha256, engineBuildSha256: fixture.runtime.buildSha256};

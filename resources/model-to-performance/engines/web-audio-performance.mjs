@@ -116,11 +116,14 @@ export function createWebAudioPerformanceTransport({context, destination = conte
     },
     dispose() {
       retired = true;
-      stopSource();
-      buffer = undefined;
-      range = undefined;
-      position = 0;
-      terminal = false;
+      try { stopSource(); }
+      finally {
+        buffer = undefined;
+        resolveBuffer = undefined;
+        range = undefined;
+        position = 0;
+        terminal = false;
+      }
     }
   });
 }
