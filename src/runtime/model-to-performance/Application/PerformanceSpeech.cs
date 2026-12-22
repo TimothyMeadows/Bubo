@@ -211,6 +211,8 @@ public sealed partial class PerformanceService
         var host = workspace.HostContext ?? throw new InvalidOperationException("Conditioning requires protected host context.");
         if (selection.Profile != ConditioningProfile)
             throw new InvalidOperationException("Select the exact optional Audio2Emotion v2.2 internal conditioning profile.");
+        if (audio2Face.SdkRevision != SdkRevision || audio2Face.Target is not ("win-x64" or "linux-x64"))
+            throw new InvalidOperationException("Audio2Emotion conditioning requires the pinned Audio2Face SDK and a supported x64 target.");
         var installation = SpeechNativeInput.ReadMetadata<Audio2EmotionInstallation>(workspace, host, selection.Installation,
             "input", 1_048_576, cancellation);
         PerformanceJson.ValidateIdentity(installation.Model);
