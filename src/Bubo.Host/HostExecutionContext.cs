@@ -77,7 +77,8 @@ public sealed class HostExecutionContext
         var combined = existing is null ? additional : new ReferenceVerification(long.MaxValue, file =>
         {
             var relative = ProjectRelative(Root, file);
-            return references.TryGetValue(relative, out var reference) && additional.DeferUntilAuthorized(reference)
+            return references.TryGetValue(relative, out var reference) && !existing.DeferUntilAuthorized(reference)
+                && additional.DeferUntilAuthorized(reference)
                 ? additional.OpenFile(file) : existing.OpenFile(file);
         }, reference => existing.DeferUntilAuthorized(reference) || additional.DeferUntilAuthorized(reference))
         {
@@ -342,6 +343,15 @@ public sealed class HostExecutionContext
         if (!references.TryGetValue(relative, out var reference) || reference.Sha256 != expected)
             throw Invalid("A matching registered host reference is required");
         return reference.Kind;
+    }
+
+    public long RegisteredReferenceByteLimit(string path, string kind, string expected, long maximumBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
+        if (!references.TryGetValue(ProjectRelative(Root, path), out var reference)
+            || reference.Kind != kind || reference.Sha256 != expected)
+            throw Invalid("A matching registered host reference is required");
+        return verification is null ? maximumBytes : Math.Min(maximumBytes, ReferenceMaximum(verification, reference));
     }
 
     string VerifyReference(HostFileReference reference, CancellationToken cancellation,

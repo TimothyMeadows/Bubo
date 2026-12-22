@@ -27,7 +27,8 @@ internal static class Audio2FaceLiveServiceTests
         try
         {
             await RawEndpoint(check);
-            foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large", "cancel-reservation" })
+            foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large",
+                "live-grant-at-open", "live-grant-after-byte", "cancel-reservation" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
@@ -40,11 +41,21 @@ internal static class Audio2FaceLiveServiceTests
         var openedWaves = 0;
         var readWaves = 0;
         Action? afterWaveRead = null;
+        string? liveAdmission = null;
+        void WithdrawLiveAdmission() => File.WriteAllText(liveAdmission!, "{}");
         var fixture = Prepare(root, endpoint, scenario, path =>
         {
             openedWaves++;
-            return new ObservedWave(path, () => { readWaves++; Volatile.Read(ref afterWaveRead)?.Invoke(); });
+            var stream = new ObservedWave(path, () =>
+            {
+                readWaves++;
+                if (scenario == "live-grant-after-byte") WithdrawLiveAdmission();
+                Volatile.Read(ref afterWaveRead)?.Invoke();
+            }, scenario == "live-grant-after-byte" ? 1 : int.MaxValue);
+            if (scenario == "live-grant-at-open") WithdrawLiveAdmission();
+            return stream;
         });
+        liveAdmission = fixture.Workspace.Resolve(fixture.Admission.Path);
         check(openedWaves == 0 && readWaves == 0, "host context loading defers protected WAV bodies until exact authorization");
         if (scenario == "wave-too-large")
         {
@@ -70,13 +81,14 @@ internal static class Audio2FaceLiveServiceTests
             await client.Connect();
             check(worker.Calls == 0, "no inference worker starts merely by connecting to the protected local pipe");
 
-            if (scenario is "open" or "scope" or "wave-too-large")
+            if (scenario is "open" or "scope" or "wave-too-large" or "live-grant-at-open" or "live-grant-after-byte")
             {
                 var response = await client.Send("open", request: scenario == "open" ? fixture.AlternateOpen : fixture.Open);
                 var expected = scenario switch
                 {
                     "open" => "exact protected buffered open request",
                     "scope" => "current speech-analysis rights",
+                    "live-grant-at-open" or "live-grant-after-byte" => "Host reference hash changed",
                     _ => "size is outside its verified byte bounds"
                 };
                 await Reject(serving, expected, token);
@@ -84,8 +96,8 @@ internal static class Audio2FaceLiveServiceTests
                 check(response is null && worker.Calls == 0
                     && outcome.GetProperty("terminal").GetString() == "failed"
                     && (!outcome.TryGetProperty("workerAttempt", out var attempt) || attempt.ValueKind == JsonValueKind.Null)
-                    && Claims(fixture.Workspace) == 0 && readWaves == 0
-                    && openedWaves == (scenario == "wave-too-large" ? 1 : 0),
+                    && Claims(fixture.Workspace) == 0 && readWaves == (scenario == "live-grant-after-byte" ? 1 : 0)
+                    && openedWaves == (scenario is "wave-too-large" or "live-grant-at-open" or "live-grant-after-byte" ? 1 : 0),
                     "rejected " + scenario + " closes the pipe without starting inference or consuming an allowance");
                 return;
             }
@@ -548,11 +560,12 @@ internal static class Audio2FaceLiveServiceTests
         }
     }
 
-    sealed class ObservedWave(string path, Action read) : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+    sealed class ObservedWave(string path, Action read, int maximumRead = int.MaxValue)
+        : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
     {
         public override int Read(Span<byte> buffer)
         {
-            var count = base.Read(buffer);
+            var count = base.Read(buffer[..Math.Min(maximumRead, buffer.Length)]);
             read();
             return count;
         }

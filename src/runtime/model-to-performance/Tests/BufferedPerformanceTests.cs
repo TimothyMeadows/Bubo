@@ -128,6 +128,15 @@ internal static class BufferedPerformanceTests
         using (var buffered = BufferedPerformanceTransport.Open(largerContext.Workspace, largerContext.Request, clock))
             check(buffered.Info.Ticket == ticket, "a registered nonaudio artifact can exceed the private WAV byte limit");
 
+        const string unrelatedWave = "inputs/unselected.wav";
+        File.Copy(fixture.Resolve(wav.Path), fixture.Resolve(unrelatedWave));
+        var unrelated = new FileIdentity(unrelatedWave, fixture.HashProjectFile(unrelatedWave));
+        var ordinaryFixture = Prepare(request, otherInput: unrelated);
+        var publicContext = HostExecutionContext.Load(root, ordinaryFixture.Workspace.HostContext!.ContextPath);
+        using (var file = File.OpenWrite(fixture.Resolve(unrelatedWave))) file.SetLength(PcmWave.MaximumBytes + 1);
+        using (var buffered = BufferedPerformanceTransport.Open(new Workspace(root, publicContext), ordinaryFixture.Request, clock))
+            check(buffered.Info.Ticket == ticket, "public prepared playback never generically rereads an unselected WAV");
+
         var waveOpens = 0;
         var substituted = Prepare(request, openWave: file =>
         {
@@ -158,6 +167,29 @@ internal static class BufferedPerformanceTests
             check(protectedReads == 0, "withdrawal at physical WAV open permits no audio body reads");
         }
         finally { File.WriteAllBytes(fixture.Resolve(approval.Path), admissionBytes); }
+
+        var finalOpenCount = 0;
+        var expiredWhileChecking = false;
+        var rehashClock = new TestTime();
+        var expiresBeforeReopen = Prepare(request, openWave: file =>
+        {
+            finalOpenCount++;
+            return OpenFixtureWave(file);
+        }, openMetadata: file =>
+        {
+            if (finalOpenCount > 0 && file == fixture.Resolve(style.Path) && !expiredWhileChecking)
+            {
+                expiredWhileChecking = true;
+                rehashClock.Advance(TimeSpan.FromSeconds(8));
+            }
+            return File.OpenRead(file);
+        });
+        var blockedBeforeOpening = false;
+        try { using var unused = BufferedPerformanceTransport.Open(expiresBeforeReopen.Workspace, expiresBeforeReopen.Request, rehashClock); }
+        catch (InvalidOperationException error) when (error.Message.Contains("authorization expired", StringComparison.Ordinal))
+        { blockedBeforeOpening = true; }
+        check(blockedBeforeOpening && expiredWhileChecking && finalOpenCount == 1,
+            "expiry during final metadata freshness blocks the second WAV descriptor from opening");
 
         var rehashOpens = 0;
         var decodedBytes = 0;

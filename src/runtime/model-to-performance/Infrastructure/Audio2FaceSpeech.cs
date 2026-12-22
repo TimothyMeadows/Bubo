@@ -24,7 +24,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     {
         var prepared = Prepare(input, keepPlayableAudio: false, cancellation, revalidate);
         var resultPath = input.Attempt + "/result.bin";
-        await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation);
+        await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation, revalidate);
         using var stream = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(resultPath), requireSingleLink: true);
         return DecodeOwnedCallbacks(stream, resultPath, input.Clock, input.Installation.SamplingRate,
             prepared.ProviderSampleCount, input.Mapping, cancellation);
@@ -60,7 +60,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         {
             var packetDirectory = input.Attempt + "/packets";
             var packets = new Audio2FacePacketCapture(workspace.ResolveWrite(packetDirectory));
-            var completion = RunOwned(input, prepared, packetDirectory, incremental: true, reserve, cancellation);
+            var completion = RunOwned(input, prepared, packetDirectory, incremental: true, reserve, cancellation, revalidate);
             return new Audio2FaceLiveWorker(prepared.PlayableAudio!, prepared.ProviderSampleCount, packetDirectory,
                 completion, packets.Read, async (count, token) =>
             {
@@ -89,8 +89,9 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var directory = workspace.ResolveWrite(input.Attempt);
         if (Directory.Exists(directory)) throw new InvalidOperationException("The private Audio2Face attempt already exists.");
         var wavePath = workspace.Resolve(input.Wav.Path);
+        var maximumWave = host.RegisteredReferenceByteLimit(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes);
         var decoded = ReadAuthorizedWave(() => NativePerformanceDirectoryMover.OpenPhysicalReadFile(wavePath, requireSingleLink: true),
-            input.Wav.Sha256, input.PlayableStart.Value, input.PlayableEnd.Value, host.MaxPrivateBytes, cancellation, revalidate);
+            input.Wav.Sha256, input.PlayableStart.Value, input.PlayableEnd.Value, host.MaxPrivateBytes, cancellation, revalidate, maximumWave);
         try
         {
             if (decoded.Rate != input.Clock.Rate || decoded.Samples.LongLength != input.Clock.Length.Value
@@ -123,12 +124,14 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         PcmWave.DecodeAuthenticated(wave, sha256, start, end, memoryBudget, cancellation, revalidate);
 
     internal static DecodedWave ReadAuthorizedWave(Func<Stream> open, string sha256, long start, long end,
-        long? memoryBudget, CancellationToken cancellation, Action revalidate)
+        long? memoryBudget, CancellationToken cancellation, Action revalidate, long maximumWave = PcmWave.MaximumBytes)
     {
         cancellation.ThrowIfCancellationRequested();
         revalidate();
         using var wave = open();
         revalidate();
+        if (wave.Length > maximumWave)
+            throw new InvalidOperationException("The private WAV exceeds its registered byte limit.");
         return DecodeOwnedWave(wave, sha256, start, end, memoryBudget, cancellation, revalidate);
     }
 
@@ -167,7 +170,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     }
 
     async Task RunOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
-        Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation, Action revalidate)
     {
         using var crypto = BindLinuxCrypto(input.Installation.Worker, prepared.Closure, cancellation);
         await LaunchOwned(input, prepared, resultPath, incremental, token =>
@@ -176,7 +179,11 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             // Check the complete directory inventory again so new dependencies cannot join the launch.
             _ = AdmitInstallation(input.Installation, token, verifyBytes: false);
             return reserve(token);
-        }, cancellation, crypto?.Identity);
+        }, cancellation, crypto?.Identity, token =>
+        {
+            token.ThrowIfCancellationRequested();
+            revalidate();
+        });
         _ = AdmitInstallation(input.Installation, cancellation);
     }
 
@@ -193,28 +200,22 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     }
 
     internal Task LaunchOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
-        Func<CancellationToken, Task> reserve, CancellationToken cancellation, string? linuxCryptoIdentity = null)
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation, string? linuxCryptoIdentity = null,
+        Action<CancellationToken>? verifyAuthority = null)
     {
         var install = input.Installation;
-        var runner = prepared.Runner;
-        if (!host.IsDeferredReference(input.Wav.Path, "input", input.Wav.Sha256))
+        var scoped = PerformanceAudioContext.EnsureWaveCustody(host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput);
+        scoped.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
+        var scopedWorkspace = new Workspace(scoped.Root, scoped);
+        verifyAuthority ??= token => input.RevalidateAuthority(scopedWorkspace, token);
+        var runner = ReferenceEquals(scoped, host) ? prepared.Runner : new HostNativeProcess(scoped, new NativeProcess());
+        Task VerifyAndReserve(CancellationToken token)
         {
-            // Older native callers use the general host loader. Bind the
-            // audio policy to their already admitted context before launch.
-            var scoped = host.WithDeferredReferences(
-                PerformanceAudioContext.WaveVerification(NativePerformanceDirectoryMover.OpenSingleLinkInput), cancellation);
-            scoped.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
-            var scopedWorkspace = new Workspace(scoped.Root, scoped);
-            var previous = reserve;
-            reserve = token =>
-            {
-                void VerifyAuthority() => input.RevalidateAuthority(scopedWorkspace, token);
-                VerifyAuthority();
-                scoped.VerifyBoundedReference(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes,
-                    token, minimumBytes: 44, beforeBody: VerifyAuthority);
-                return previous(token);
-            };
-            runner = new HostNativeProcess(scoped, new NativeProcess());
+            void VerifyAuthority() => verifyAuthority(token);
+            VerifyAuthority();
+            scoped.VerifyBoundedReference(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes,
+                token, minimumBytes: 44, beforeBody: VerifyAuthority);
+            return reserve(token);
         }
         var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Authorization, input.Map,
             prepared.Pcm })
@@ -245,7 +246,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         {
             ParentVerifiedWave = new(input.Wav.Path, input.Wav.Sha256)
         };
-        return runner.RunGpu(spec, cancellation, reserve);
+        return runner.RunGpu(spec, cancellation, VerifyAndReserve);
     }
 
     public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>

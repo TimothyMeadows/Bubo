@@ -16,7 +16,7 @@ public sealed partial class PerformanceService
 
     sealed record AdmittedLiveSpeech(AdmittedSpeech Speech, BufferedPerformanceTicket Ticket,
         LivePerformanceLimits Limits, string RigFingerprint, string[] Channels, float[] Neutral, DateTimeOffset ExpiresAt,
-        Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority);
+        Action<CancellationToken> VerifyPlaybackAuthority);
 
     async Task<object> StreamInferredSpeech(BufferedStreamRequest selection, FileIdentity request, string requestId,
         CancellationToken cancellation)
@@ -61,7 +61,7 @@ public sealed partial class PerformanceService
             if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("Incremental Audio2Face access expired before opening playback.");
             deadline.CancelAfter(remaining);
             authorityWatcher = WatchAuthority(admitted.VerifyPlaybackAuthority, retirement.Token);
-            var startedWorker = speech.StartLive(input, () => admitted.Revalidate(retirement.Token), reserveToken =>
+            var startedWorker = speech.StartLive(input, () => admitted.VerifyPlaybackAuthority(retirement.Token), reserveToken =>
             {
                 admitted.VerifyPlaybackAuthority(reserveToken);
                 return admitted.Speech.Reserve(reserveToken);
@@ -158,7 +158,16 @@ public sealed partial class PerformanceService
             || admission.Speech != open.Speech || admission.Rig != open.Rig)
             throw new InvalidOperationException("Incremental playback requires a current decision for the exact take, inference selection and rig.");
 
-        var admitted = AdmitSpeech(open.Speech, requestId, cancellation);
+        void VerifyLiveDecision(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (admission.ExpiresAt <= DateTimeOffset.UtcNow)
+                throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
+            context.VerifyBoundedReference(open.Admission.Path, "rights", open.Admission.Sha256, 65_536, token);
+            if (admission.ExpiresAt <= DateTimeOffset.UtcNow)
+                throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
+        }
+        var admitted = AdmitSpeech(open.Speech, requestId, cancellation, VerifyLiveDecision);
         var rig = Registered<Rig>(open.Rig, "input", 1_048_576, cancellation: cancellation);
         var rigChannels = Mixer.ValidateRig(rig);
         var bindings = admitted.Input.Mapping.Bindings.OrderBy(binding => binding.Channel, StringComparer.Ordinal).ToArray();
@@ -188,27 +197,17 @@ public sealed partial class PerformanceService
         if (remaining <= TimeSpan.Zero)
             throw new InvalidOperationException("Incremental Audio2Face authorization expired before the session opened.");
         if (limits.Lifetime > remaining) limits = limits with { Lifetime = remaining };
-        void Revalidate(CancellationToken token)
-        {
-            token.ThrowIfCancellationRequested();
-            if (expiresAt <= DateTimeOffset.UtcNow)
-                throw new InvalidOperationException("Incremental Audio2Face authorization expired before execution.");
-            admitted.Revalidate(token);
-            if (expiresAt <= DateTimeOffset.UtcNow)
-                throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
-        }
         void VerifyPlaybackAuthority(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (expiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Incremental Audio2Face authorization expired during playback.");
             admitted.VerifyPlaybackAuthority(token);
-            context.VerifyBoundedReference(open.Admission.Path, "rights", open.Admission.Sha256, 65_536, token);
             if (expiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
         }
-        Revalidate(cancellation);
+        VerifyPlaybackAuthority(cancellation);
         return new AdmittedLiveSpeech(admitted, open.Ticket, limits, rig.RigFingerprint, channels, neutral,
-            expiresAt, Revalidate, VerifyPlaybackAuthority);
+            expiresAt, VerifyPlaybackAuthority);
     }
 }

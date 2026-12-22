@@ -29,7 +29,8 @@ public sealed partial class PerformanceService
         return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
     }
 
-    AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation)
+    AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation,
+        Action<CancellationToken>? verifyAdditionalAuthority = null)
     {
         if (context.Pipeline != "LOCAL" || !context.HasExplicitMediaStateRoot)
             throw new InvalidOperationException("Audio2Face speech requires an explicit full-art LOCAL media policy and shared media state.");
@@ -46,6 +47,7 @@ public sealed partial class PerformanceService
         var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms, cancellation);
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144, cancellation: cancellation);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
+        var audioContext = PerformanceAudioContext.EnsureWaveCustody(context, cancellation);
         void CheckRights(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -56,10 +58,10 @@ public sealed partial class PerformanceService
         void Fresh(CancellationToken token)
         {
             VerifyPlaybackAuthority(token);
-            context.VerifyBoundedReference(selection.Wav.Path, "input", selection.Wav.Sha256, PcmWave.MaximumBytes,
+            audioContext.VerifyBoundedReference(selection.Wav.Path, "input", selection.Wav.Sha256, PcmWave.MaximumBytes,
                 token, minimumBytes: 44, beforeBody: () => VerifyPlaybackAuthority(token));
-            context.ValidateFresh(token);
-            CheckRights(token);
+            audioContext.ValidateFresh(token);
+            VerifyPlaybackAuthority(token);
         }
         void VerifyPlaybackAuthority(CancellationToken token)
         {
@@ -70,6 +72,7 @@ public sealed partial class PerformanceService
             context.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, token);
             context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, token);
             CheckRights(token);
+            verifyAdditionalAuthority?.Invoke(token);
         }
         Fresh(cancellation);
         var id = Guid.NewGuid().ToString("N");

@@ -61,7 +61,26 @@ public static class PerformanceAudioContext
 
     public static HostExecutionContext.ReferenceVerification WaveVerification(Func<string, Stream> openWave) =>
         new(PcmWave.MaximumBytes, file => IsWavePath(file) ? openWave(file) : File.OpenRead(file),
-            reference => reference.Kind == "input" && IsWavePath(reference.Path));
+            IsPrivateWave);
+
+    public static HostExecutionContext EnsureWaveCustody(HostExecutionContext context, CancellationToken cancellation,
+        Func<string, Stream>? openWave = null, IReadOnlyDictionary<FileIdentity, long>? metadata = null)
+    {
+        var needsDeferral = context.References.Any(reference => IsPrivateWave(reference)
+            && !context.IsDeferredReference(reference.Path, reference.Kind, reference.Sha256));
+        var needsBounds = metadata is not null && context.References.Any(reference =>
+            metadata.TryGetValue(new FileIdentity(reference.Path, reference.Sha256), out var bound)
+            && context.RegisteredReferenceByteLimit(reference.Path, reference.Kind, reference.Sha256, long.MaxValue) > bound);
+        if (!needsDeferral && !needsBounds) return context;
+        var verification = WaveVerification(openWave ?? File.OpenRead) with
+        {
+            MaximumVerifiedBytes = reference =>
+                metadata is not null && metadata.TryGetValue(new(reference.Path, reference.Sha256), out var bound) ? bound : null
+        };
+        return context.WithDeferredReferences(verification, cancellation);
+    }
+
+    static bool IsPrivateWave(Bubo.Host.HostFileReference reference) => reference.Kind == "input" && IsWavePath(reference.Path);
 
     static bool IsWavePath(string path) => path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase);
 
