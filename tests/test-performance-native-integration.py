@@ -378,7 +378,7 @@ def callback_ticks(raw, receipt, mapping, track, clock, installation):
             frames_before_zero += 1
         else:
             playable_frames += 1
-        measured_frame = 0 <= start <= samples
+        measured_frame = 0 <= start < samples
         if measured_frame:
             measured.add(position)
         for binding, weight in zip(layout, weights):
@@ -388,11 +388,12 @@ def callback_ticks(raw, receipt, mapping, track, clock, installation):
                 projected[channel]["keys"].append({"tick": str(position), "value": value})
                 moving |= measured_frame and abs(value - neutral) > .0001
                 emitted += 1
-    require(first == tick(receipt["firstCallback"], allow_preroll=True) and first <= interval and next_position >= samples - interval
+    require(first == tick(receipt["firstCallback"], allow_preroll=True) and first <= interval
             and next_position == tick(receipt["finalCallbackEnd"], allow_preroll=True)
             and frames_before_zero <= 1801 and playable_frames <= playable_limit and emitted <= 600_000,
             "The real Audio2Face callbacks do not bind the receipt or satisfy the callback bounds.")
     require(covered_end == length, "The real Audio2Face callbacks do not cover the complete approved master interval.")
+    require(next_position >= samples, "The real Audio2Face callbacks end before the approved provider sample count.")
     require(moving, "The real Audio2Face callbacks contain no measured in-interval motion.")
     channels = sorted(projected.values(), key=lambda channel: channel["id"])
     if tick(channels[0]["keys"][-1]["tick"], allow_preroll=True) < covered_end:
@@ -787,32 +788,36 @@ class Fixtures(unittest.TestCase):
                     struct.pack_into("<q", changed, 32 + len(names) + struct.calcsize("<qqf"), 1)
                     callback_ticks(changed, receipt, mapping, track, clock, installation)
 
-    def test_retained_callbacks_must_cover_the_complete_master_interval(self):
+    def test_retained_callbacks_must_cover_the_complete_master_and_provider_intervals(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             attempt = root / "attempt"
             attempt.mkdir()
             path = attempt / "result.bin"
-            clock = {"rate": 24_000, "length": "550"}
+            clock = {"rate": 16_000, "length": "1600"}
             mapping = {"schemaVersion": "bubo-audio2face-map/v1",
                        "bindings": [{"group": "skin", "name": "JawOpen", "channel": "jaw", "neutral": 0}]}
-            installation = {"samplingRate": 16_000}
-            for end, terminal in ((367, "550"), (300, "450")):
+            installation = {"samplingRate": 48_000}
+            starts = list(range(0, 4_800, 800))
+            ticks = ("0", "267", "533", "800", "1067", "1333")
+            for end, terminal, error in ((4_800, "1600", None), (4_799, "1600", "approved provider sample count"),
+                                         (4_500, "1500", "complete approved master interval")):
                 with self.subTest(end=end):
-                    raw = (struct.pack("<8s6i", b"BUBOA2F1", 16_000, 60, 1, 367, 1, 2)
-                           + bytes((0, 7)) + b"JawOpen" + struct.pack("<qqfqqf", 0, 267, .25, 267, end, .75))
+                    frames = b"".join(struct.pack("<qqf", start, following, .75)
+                                      for start, following in zip(starts, starts[1:] + [end]))
+                    raw = struct.pack("<8s6i", b"BUBOA2F1", 48_000, 60, 1, 4_800, 1, len(starts)) + bytes((0, 7)) + b"JawOpen" + frames
                     path.write_bytes(raw)
-                    receipt = {"providerRate": 16_000, "frameRate": {"numerator": 60, "denominator": 1},
-                               "frameCount": 2, "firstCallback": "0", "finalCallbackEnd": str(end), "unmappedNames": [],
+                    receipt = {"providerRate": 48_000, "frameRate": {"numerator": 60, "denominator": 1},
+                               "frameCount": len(starts), "firstCallback": "0", "finalCallbackEnd": str(end), "unmappedNames": [],
                                "callbacks": {"path": "attempt/result.bin", "sha256": sha256(raw).hexdigest()}}
-                    track = {"channels": [{"id": "jaw", "neutral": 0, "keys": [
-                        {"tick": "0", "value": .25}, {"tick": "401", "value": .75}, {"tick": terminal, "value": .75}]}]}
+                    track = {"channels": [{"id": "jaw", "neutral": 0,
+                                          "keys": [{"tick": tick, "value": .75} for tick in (*ticks, terminal)]}]}
                     retained, _ = read_speech_callbacks(root, "attempt", receipt)
-                    if end == 367:
-                        self.assertEqual(callback_ticks(retained, receipt, mapping, track, clock, installation), {0, 401})
-                    else:
-                        with self.assertRaisesRegex(ValueError, "complete approved master interval"):
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
                             callback_ticks(retained, receipt, mapping, track, clock, installation)
+                    else:
+                        self.assertEqual(callback_ticks(retained, receipt, mapping, track, clock, installation), set(map(int, ticks)))
 
     def test_rounded_preroll_and_padding_are_projected_but_cannot_supply_measured_motion(self):
         clock = {"rate": 24_000, "length": "500"}
@@ -835,12 +840,18 @@ class Fixtures(unittest.TestCase):
                          "minimumValue": .8, "maximumValue": .9}
                 with self.assertRaisesRegex(ValueError, "No actual mapped key satisfies event closure"):
                     check_track(track, "speech", clock, [event], measured)
-        padding_motion = header + callback.pack(-1, 800, .875) + callback.pack(800, 2_001, 0) + callback.pack(2_001, 2_400, .875)
-        with self.assertRaisesRegex(ValueError, "no measured in-interval motion"):
-            callback_ticks(padding_motion, dict(receipt, firstCallback="-1"), mapping, track, clock, installation)
-        endpoints = header + callback.pack(0, 800, .875) + callback.pack(800, 2_000, .5) + callback.pack(2_000, 2_400, .875)
-        self.assertEqual(callback_ticks(endpoints, dict(receipt, firstCallback="0"), mapping, track, clock, installation),
-                         {0, 200, 500})
+        for first, last, first_weight, last_weight in ((-1, 2_000, .875, 0), (0, 2_000, 0, .875), (0, 2_001, 0, .875)):
+            with self.subTest(start=-1 if first_weight else last):
+                raw = (header + callback.pack(first, 800, first_weight) + callback.pack(800, last, 0)
+                       + callback.pack(last, 2_400, last_weight))
+                canonical = {"channels": [{"id": "jaw", "neutral": 0, "keys": [
+                    {"tick": "0", "value": first_weight}, {"tick": "200", "value": 0}, {"tick": "500", "value": last_weight}]}]}
+                with self.assertRaisesRegex(ValueError, "no measured in-interval motion"):
+                    callback_ticks(raw, dict(receipt, firstCallback=str(first)), mapping, canonical, clock, installation)
+        for last, expected in ((1_999, {0, 200, 500}), (2_000, {0, 200})):
+            with self.subTest(last=last):
+                raw = header + callback.pack(0, 800, .875) + callback.pack(800, last, .5) + callback.pack(last, 2_400, .875)
+                self.assertEqual(callback_ticks(raw, dict(receipt, firstCallback="0"), mapping, track, clock, installation), expected)
 
     def test_callback_identity_requires_protected_receipt_and_exact_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
