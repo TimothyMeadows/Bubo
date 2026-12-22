@@ -519,43 +519,44 @@ def provider_authority(root, case, selection, context, installation, *, guard=No
 
 
 def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None, check_claim=None,
-                    retained_references=(), authenticated=(), guard=None):
+                    retained_references=(), authenticated=(), guard=None, retain_capture_guard=None):
     speech = case == "speech"
     require(not selection["installation"]["path"].lower().endswith(".wav"), "A WAV cannot be an installation descriptor.")
     if context is not None:
         require_provider_reference(context, selection["installation"], "input")
         require(os.path.normcase(selection["installation"]["path"]) != os.path.normcase(selection["wav" if speech else "source"]["path"]),
                 "The installation descriptor and protected provider source need distinct paths.")
-    if check_dispatch:
-        check_dispatch()
     tracked = dict(authenticated)
 
     def track(name, identity):
         require(tracked.setdefault(name, identity) == identity,
                 "Retained provider reference changed during qualification: " + name)
 
-    incoming_guard = guard if guard is not None else private_media_guard(root, [selection["wav"]] if speech else [])
-    source = selection if speech else document(root, selection["source"], 1_048_576, observe=track, guard=incoming_guard)[0]
-    capture_guard = (private_media_guard(root, [source["capture"][key] for key in ("original", "rgb", "timeline")])
-                     if case == "capture" else None)
+    if context is not None and not speech:
+        require_provider_reference(context, selection["source"], "input")
+    source = selection if speech else document(root, selection["source"], 1_048_576, observe=track, guard=guard)[0]
+    if case == "capture" and (retain_capture_guard is not None or guard is None):
+        media = [source["capture"][key] for key in ("original", "rgb", "timeline")]
+        guard = private_media_guard(root, media)
+        if retain_capture_guard is not None:
+            retain_capture_guard(guard)
+    elif speech and guard is None:
+        guard = private_media_guard(root, [selection["wav"]])
+    if check_dispatch:
+        check_dispatch()
 
-    def metadata_guard(*args):
-        incoming_guard(*args)
-        if capture_guard:
-            capture_guard(*args)
-
-    installation, _ = document(root, selection["installation"], 8_388_608, observe=track, guard=metadata_guard)
+    installation, _ = document(root, selection["installation"], 8_388_608, observe=track, guard=guard)
     def verify_authority():
         if check_dispatch:
             check_dispatch()
-        return provider_authority(root, case, selection, context, installation, guard=metadata_guard)
+        return provider_authority(root, case, selection, context, installation, guard=guard)
 
     grant, _ = verify_authority() if context is not None else (None, None)
     def verify_private_read():
         if check_claim:
             check_claim(source)
         if not speech:
-            document(root, selection["source"], 1_048_576, guard=metadata_guard)
+            document(root, selection["source"], 1_048_576, guard=guard)
         deadline = verify_authority()[1]
         recheck_references()
         return deadline
@@ -585,7 +586,7 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
             require(datetime.now(timezone.utc) < deadline, "Provider authority expired before protected media verification.")
 
     def recheck_retained_inputs():
-        document(root, selection["installation"], 8_388_608, observe=track, guard=metadata_guard)
+        document(root, selection["installation"], 8_388_608, observe=track, guard=guard)
         verify_protected_read()
 
     files = [(selection[key], 65_536, 1) for key in ("terms", "authorization")]
@@ -628,7 +629,7 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
                 except ValueError as error:
                     raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
 
-    verify_files(files, file_guard=metadata_guard)
+    verify_files(files, file_guard=guard)
     if snapshot:
         verify_files(media, verify_protected_read)
         recheck_retained_inputs()
@@ -991,7 +992,11 @@ def qualify(options, report):
     selection = delivery[0]["speech" if speech else "gnm"]
     policies = provider_policies(delivery[2])
     private_media = [selection["wav"]] if speech else []
-    guard = private_media_guard(root, private_media)
+    guard = private_media_guard(root, private_media) if speech else None
+
+    def retain_capture_guard(captured):
+        nonlocal guard
+        guard = captured
 
     def check_dispatch():
         document(root, delivery[1], 65_536, guard=guard, observe=observe_authentication)
@@ -999,20 +1004,18 @@ def qualify(options, report):
         for ref in policies:
             hash_file(project_path(root, ref["path"]), ref["sha256"], 4_194_304, guard=guard)
 
-    def admit_inputs(*, rehash=False, check_claim=None, retained_references=()):
+    def admit_inputs(*, rehash=False, check_claim=None, retained_references=(), retain_capture=False):
         try:
             return provider_inputs(root, options.case, selection, delivery[2]["roots"],
                 rehash=rehash, context=delivery[2], check_dispatch=check_dispatch, check_claim=check_claim,
-                retained_references=retained_references, authenticated=authenticated.items(), guard=guard)
+                retained_references=retained_references, authenticated=authenticated.items(), guard=guard,
+                retain_capture_guard=retain_capture_guard if retain_capture else None)
         except FileNotFoundError as error:
             raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
 
     # A metadata-only admission establishes the exact selected media and
     # current authority without opening a capture or speech body.
-    inputs, recheck_retained_inputs = admit_inputs()
-    if options.case == "capture":
-        private_media = [inputs[1]["capture"][key] for key in ("original", "rgb", "timeline")]
-        guard = private_media_guard(root, private_media)
+    inputs, recheck_retained_inputs = admit_inputs(retain_capture=options.case == "capture")
     expectations, expectations_ref = document(root, options.expectations, 65_536, guard=guard, observe=observe_authentication)
     require(expectations["schemaVersion"] == EXPECTED and expectations["case"] == options.case
             and expectations["request"] == delivery[1] and expectations_ref not in (delivery[1], delivery[3]),
@@ -2356,6 +2359,41 @@ class Fixtures(unittest.TestCase):
                 self.assertEqual(report["native"]["status"], "retained-evidence-checked")
                 self.assertEqual(report["native"]["trackEventTicks"], {"left-wink": "0"})
                 self.assert_private_qualification_documents_unread(root, options, tuple(private.values()))
+                read_document = document
+                policy_path = root / media["path"]
+                policy_bytes = policy_path.read_bytes()
+                for reference in private.values():
+                    with self.subTest(moved_initial_capture=reference["path"]):
+                        protected = root / reference["path"]
+                        observed_source = moved = False
+                        opened_after_move = []
+
+                        def move_before_policy(_root, ref, *args, **kwargs):
+                            nonlocal observed_source, moved
+                            if observed_source and ref == request and not moved:
+                                protected.replace(policy_path)
+                                moved = True
+                            value = read_document(_root, ref, *args, **kwargs)
+                            if ref == source:
+                                observed_source = True
+                            return value
+
+                        def track_policy_opens(file, *args, **kwargs):
+                            if moved and file == policy_path:
+                                opened_after_move.append(file)
+                            return open_file(file, *args, **kwargs)
+
+                        try:
+                            with mock.patch.object(sys.modules[__name__], "document", side_effect=move_before_policy), \
+                                    mock.patch.object(Path, "open", track_policy_opens), \
+                                    self.assertRaisesRegex(ValueError, "private provider media"):
+                                qualify(options, {})
+                            self.assertTrue(moved)
+                            self.assertEqual(opened_after_move, [])
+                        finally:
+                            if moved:
+                                policy_path.replace(protected)
+                                policy_path.write_bytes(policy_bytes)
                 read_document = document
                 for ref in (source, context_ref, private["rgb"], track, receipt, worker_track, worker_request, observations):
                     with self.subTest(changed_during_capture_observation=ref["path"]):

@@ -118,7 +118,7 @@ def main():
                 identity = ref(identity["path"])
             admit(identity)
             host = save("context.json", dict(context, references=list(references.values())))
-            dispatch = None
+            dispatch = guard = None
             if private_media:
                 qualifier = runpy.run_path(str(ROOT / "tests/test-performance-native-integration.py"))
                 guard = qualifier["private_media_guard"](project, private_media)
@@ -131,7 +131,7 @@ def main():
                 assert result["requestId"] == "fixture-" + operation
                 if return_dispatch:
                     assert dispatch is not None, "A qualification handoff must bind the protected dispatch."
-                    return result["data"], dispatch
+                    return result["data"], dispatch, guard
                 return result["data"]
 
         if options.contact_handoff_only:
@@ -848,9 +848,34 @@ def qualified_contact_handoff(project, context, references, prefix, state, blend
         else:
             raise AssertionError("A protected provider WAV reached the native contact timing verifier.")
         references.pop(private_wav["path"])
-        result, dispatch = invoke("contact-timing", **args, private_media=(private_wav,), return_dispatch=True)
+        result, dispatch, guard = invoke("contact-timing", **args, private_media=(private_wav,), return_dispatch=True)
         check_contact = runpy.run_path(str(ROOT / "tests/test-performance-native-integration.py"))["check_contact"]
-        score = check_contact(project, result, dispatch, baked["package"], package, expected)
+        score = check_contact(project, result, dispatch, baked["package"], package, expected, guard=guard)
+    protected_path = project / private_wav["path"]
+    probes_path = project / probes["path"]
+    original_probes = probes_path.read_bytes()
+    observed_opens = []
+
+    def observe_open(file, *open_args, **open_kwargs):
+        observed_opens.append(file)
+        return original_open(file, *open_args, **open_kwargs)
+
+    with patch.object(Path, "open", observe_open):
+        assert check_contact(project, result, dispatch, baked["package"], package, expected, guard=guard) == score
+        assert probes_path in observed_opens, "The distinct registered probe evidence must be read."
+        observed_opens.clear()
+        protected_path.replace(probes_path)
+        try:
+            try:
+                check_contact(project, result, dispatch, baked["package"], package, expected, guard=guard)
+            except ValueError as error:
+                assert str(error) == "Qualification evidence cannot include private provider media."
+            else:
+                raise AssertionError("Moved private audio reached protected contact evidence.")
+            assert probes_path not in observed_opens, "The moved private WAV was opened as probe evidence."
+        finally:
+            probes_path.replace(protected_path)
+            probes_path.write_bytes(original_probes)
     assert score["matchedEvents"] == [event["id"] for event in expected]
     assert score["receipt"] == ref(result["evidence"]["path"])
     receipt = project / score["receipt"]["path"]
