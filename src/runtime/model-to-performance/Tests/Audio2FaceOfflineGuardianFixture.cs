@@ -527,7 +527,7 @@ internal static class Audio2FaceOfflineGuardianFixture
             var claims = workspace.Resolve("media/model-to-performance/audio2face/" + source.Sha256);
             string? attemptRoot = null;
             FileIdentity? originalClaim = null;
-            var worker = new SourceGuardFixture(async (speechInput, reserve, token) =>
+            var reservationWorker = new SourceGuardFixture(async (speechInput, reserve, token) =>
             {
                 await reserve(token);
                 attemptRoot = workspace.ResolveWrite(speechInput.Attempt);
@@ -540,7 +540,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                     [new("jaw", 0, [new(new Tick(0), .5)])]), 1, new FrameRate(60, 1), Rate, 0, 2, [])
                     { Callbacks = callbacks };
             });
-            var service = new PerformanceService(workspace, host, new string('a', 64), null!, worker);
+            var service = new PerformanceService(workspace, host, new string('a', 64), null!, reservationWorker);
             if (mutate)
             {
                 var refused = false;
