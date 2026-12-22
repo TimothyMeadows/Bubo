@@ -1,10 +1,10 @@
-export function fixtureGlb() {
+export function fixtureGlb({unlit = false, initialWink = 0.1, initialBodyX = 0} = {}) {
   const arrays = [
     [0, 0, 0, 1, 0, 0, 0, 1, 0],
     [0, 0, 0, 0, 0, 0, 0, -0.4, 0],
     [0, 0.5, 1],
-    [0.1, 0.3, 0.9, 0.8, 0.1, 0.3],
-    [0, 0, 0, 0.2, 0, 0, 0, 0, 0]
+    [initialWink, 0.3, 0.9, 0.8, 0.1, 0.3],
+    [initialBodyX, 0, 0, 0.2, 0, 0, 0, 0, 0]
   ];
   let offset = 0;
   const bufferViews = arrays.map(values => {
@@ -33,6 +33,11 @@ export function fixtureGlb() {
       {name: 'BodyIdle', channels: [{sampler: 0, target: {node: 1, path: 'translation'}}], samplers: [{input: 2, output: 4}]}
     ]
   };
+  if (unlit) {
+    data.extensionsUsed = ['KHR_materials_unlit'];
+    data.materials = [{extensions: {KHR_materials_unlit: {}}, pbrMetallicRoughness: {baseColorFactor: [0.16, 0.52, 0.88, 1]}}];
+    for (const primitive of data.meshes[0].primitives) primitive.material = 0;
+  }
   const json = new TextEncoder().encode(JSON.stringify(data));
   const padding = (4 - json.length % 4) % 4;
   const bytes = new Uint8Array(28 + json.length + padding + offset);

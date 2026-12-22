@@ -59,9 +59,18 @@ export function playableAudio(sealed) {
   return {assetId, start};
 }
 
-export function bindClockedPerformance({
+export function bindClockedPerformance(options) {
+  return bindClock(options, false);
+}
+
+/** Bind the local review controller with paused sampling from the ready state. */
+export function bindClockedPerformanceReview(options) {
+  return bindClock(options, true);
+}
+
+function bindClock({
   actor, performance, curves, audio, now = () => globalThis.performance.now(), releaseMs = 100
-}) {
+}, review) {
   if (!actor || activeActors.has(actor) || typeof now !== 'function') fail('A free actor instance and a renderer clock are required.');
   const {rate, length} = playbackBounds(performance);
   range(releaseMs, 0, 1000, 'Interrupt release');
@@ -221,6 +230,15 @@ export function bindClockedPerformance({
         activeTransports.delete(transport);
       });
       return disposal;
-    }
+    },
+    ...(review ? {
+      async scrub(position) {
+        if (retirement) await retirement;
+        enforce('ready', 'paused', 'ended');
+        const destination = range(tick(position, 'Seek'), 0, length, 'Seek');
+        releasing = null;
+        return change('seek', [destination], 'paused');
+      }
+    } : {})
   });
 }

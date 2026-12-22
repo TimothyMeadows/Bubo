@@ -68,6 +68,38 @@ The new directory contains `cinematic.glb` and `cinematic.json`. The combined `P
 
 For a Blender editorial copy, import `cinematic.glb` into a new Blender 4.5 LTS scene, select the `PerformanceCinematic` action by its distinct name, and use its imported armature and shape-key action slots together. Mute the separate face and body tracks while previewing the combined action. Use the descriptor's clock to place timeline markers and the approved dialogue. To preserve exact marker ticks at fractional edit frames, keep the descriptor as the timing source and use frame-aligned Blender timeline markers for editing. Save to a fresh `.blend`. Keep the original performance `.blend` as the source for rig, curves and other editable authoring data. The cinematic re-import fixture checks the combined hand, jaw and morph curves in fresh Blender.
 
+## Local performance review
+
+`threejs-performance-review.mjs` opens one sealed performance in a host-owned, local review scene. Give it the verified package SHA-256, exact file inventory and bounded byte reader, independently identified Three.js build, the host's installed `GLTFLoader`, and three distinct camera objects. Supply the active gameplay camera for the `gameplay` view. The preview checks and loads the actual package bytes into an isolated actor. Its loader admits embedded resources and the host owns rendering and imported GPU resource disposal. [Three.js GLTFLoader](https://threejs.org/docs/pages/GLTFLoader.html)
+
+For a voiced take, supply `localAudio: { approval, bytes }` from the independently authorized local audio handoff. The approval names `assetId`, `sha256`, decimal `playableStart` and `playableEnd`, `sampleRate` and total `decodedFrames`. The preview copies the approval and bytes before loading the package and keeps the WAV separate from the runtime package. It hashes the copy and verifies its native rate and frame count before Web Audio can resample it, then checks the decoded clock and channels. Use a mono or stereo RIFF/WAVE take with simple PCM16, PCM24, PCM32 or IEEE float32 audio. Create the review AudioContext at the approved sample rate and resume it from the reviewer's play gesture. [Web Audio decoding](https://developer.mozilla.org/en-US/docs/Web/API/BaseAudioContext/decodeAudioData)
+
+```js
+import {openThreePerformanceReview} from './threejs-performance-review.mjs';
+
+const preview = await openThreePerformanceReview({
+  THREE, GLTFLoader, audioContext, localAudio,
+  runtime: {engine: 'THREEJS', buildSha256, packageSha256, inventory, read},
+  cameras: {'close-up': closeCamera, 'three-quarter': angleCamera, gameplay: gameplayCamera},
+  render({camera, frame}) {
+    renderer.render(reviewScene, camera);
+    updateReviewControls(frame);
+  },
+  releaseActor: releaseImportedReviewResources
+});
+reviewScene.add(preview.actor);
+// The review view calls preview.present() from its existing render loop.
+// The reviewer's play button resumes audioContext and awaits preview.play().
+```
+
+Use `pause()`, `setSpeed(0.5)` or `setSpeed(1)`, and `seek(sample)` on the exact decoded sample clock. `step(1)` and `step(-1)` pause and navigate the authored output frame grid. `selectView(name)` selects one of the supplied cameras. `selectPass('muted-motion')` keeps timing while silencing the review audio. `selectPass('audio-only')` hides the review actor. `selectPass('picture-and-audio')` resumes the combined presentation. Reading `inspect()` reports the current sample, runtime identity and the independently bound audio identity. On teardown, await `dispose()` and release the host renderer and AudioContext according to their existing ownership.
+
+The preview opens paused at tick zero with the first facial and body poses already sampled. A supplied `AbortSignal` cancels opening and releases any acquired actor immediately. The preview discards a late decode result and releases a late imported actor when the loader returns it. Once opening succeeds, call `dispose()` when the reviewer closes the preview.
+
+Optional `diagnostics: {packageSha256, notes}` binds review annotations to the candidate in memory. Each note has a `kind` of `cue`, `tracking-loss`, `retime-anchor`, `lip-closure` or `worst-frame`, an absolute sample `tick`, optional `endTick`, and a short `label`. The host can request those notes through `diagnostics()` and render only the overlays authorized for that review. Disposal clears the preview's notes and audio reference. The preview creates no acceptance decision or production qualification.
+
+Run `node tests/test-performance-review-preview.mjs THREE_NODE_MODULES` for the actual GLTFLoader and controlled audio-clock fixture. For a local browser run, pass existing Three.js and Playwright Core module folders, an Edge executable and a fresh evidence directory to `node tests/test-performance-review-edge.mjs THREE_NODE_MODULES PLAYWRIGHT_NODE_MODULES EDGE_EXECUTABLE NEW_EVIDENCE_DIRECTORY`. That fixture renders a synthetic clip and exercises actual browser audio decoding and its sample-position API. It exercises the review mechanism with synthetic dialogue silence.
+
 ## Qualification
 
 Use `tests/test-performance-engine.mjs THREE_NODE_MODULES [BLENDER_GLB BINDINGS]` for GLTFLoader and the playback ports. Use `tests/test-performance-web-adapters.mjs [BABYLON_NODE_MODULES]` for the Babylon NullEngine import and Phaser sprite port. Use `tests/test-performance-native-curves.py` for sealed byte and curve ownership checks. Renderer, target build/device, acoustic timing and visual acceptance belong to the exact game candidate. A fixture can exercise the mechanism without granting production acceptance.

@@ -1,0 +1,336 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {approvedAudio, decodedFrames, fixtureWave, initialBodyX, initialWink, makeReviewFixture, rate} from './performance-review-preview-fixture.mjs';
+import {bindClockedPerformance, bindClockedPerformanceReview} from '../resources/model-to-performance/engines/performance-clock.mjs';
+import {openThreePerformanceReview} from '../resources/model-to-performance/engines/threejs-performance-review.mjs';
+
+let time = 0, sampled = 0;
+const silentOptions = {performance: {clock: {rate: 24000, length: '24000'}, audio: null},
+  curves: [{apply(seconds) { sampled = seconds; }, reset() { sampled = 0; }}], now: () => time};
+const game = bindClockedPerformance({...silentOptions, actor: {}});
+assert.deepEqual(Object.keys(game), [
+  'prepare', 'play', 'pause', 'resume', 'seek', 'setRate', 'interrupt', 'stop', 'reset', 'present', 'inspect', 'dispose'
+]);
+assert.ok(Object.isFrozen(game));
+await game.prepare();
+await game.seek(6000);
+game.present();
+assert.equal(game.inspect().state, 'ready');
+assert.equal(sampled, 0);
+await game.dispose();
+
+const silent = bindClockedPerformanceReview({...silentOptions, actor: {}});
+await silent.prepare();
+await silent.scrub(12000);
+silent.present();
+assert.equal(silent.inspect().state, 'paused');
+assert.equal(sampled, 0.5);
+time = 8000;
+silent.present();
+assert.equal(sampled, 0.5);
+await silent.play();
+await assert.rejects(silent.scrub(0), /unavailable during playing/);
+await silent.dispose();
+console.log('PASS: reviewer scrubbing presents a paused pose without starting a clock and preserves existing ready seeks.');
+
+const dependencies = process.argv[2];
+if (!dependencies) {
+  console.log('NOT RUN: exact Three.js review actor fixture requires the host-locked node_modules directory.');
+  process.exit(0);
+}
+const threeFile = name => pathToFileURL(path.resolve(dependencies, 'three', name)).href;
+const THREE = await import(threeFile('build/three.module.js'));
+const {GLTFLoader} = await import(threeFile('examples/jsm/loaders/GLTFLoader.js'));
+if (!globalThis.ProgressEvent) {
+  globalThis.ProgressEvent = class extends Event {
+    constructor(type, init) { super(type); Object.assign(this, init); }
+  };
+}
+
+const {runtime, localAudio} = await makeReviewFixture();
+function controlledAudioContext(expectedBytes = localAudio.bytes) {
+  const calls = {starts: [], decodes: 0, stopped: 0, disconnected: 0};
+  const audioContext = {
+    sampleRate: rate, currentTime: 0, state: 'running',
+    getOutputTimestamp() { return {contextTime: this.currentTime}; },
+    decodeAudioData(raw) {
+      calls.decodes++;
+      assert.deepEqual(new Uint8Array(raw), expectedBytes);
+      return {sampleRate: rate, length: decodedFrames, numberOfChannels: 1};
+    },
+    createGain() {
+      const gain = {...this.destination, gain: {value: 1}, connect(target) { assert.equal(target, this.context.destination); },
+        disconnect() { calls.disconnected++; }};
+      calls.gain = gain;
+      return gain;
+    },
+    createBufferSource() {
+      return {playbackRate: {value: 1}, connect(target) { assert.equal(target, calls.gain); },
+        start(when, offset, duration) { calls.starts.push({when, offset, duration, speed: this.playbackRate.value}); },
+        stop() { calls.stopped++; }, disconnect() {}};
+    }
+  };
+  audioContext.destination = {context: audioContext};
+  return {audioContext, calls};
+}
+
+const cameras = {'close-up': new THREE.PerspectiveCamera(), 'three-quarter': new THREE.PerspectiveCamera(),
+  gameplay: new THREE.PerspectiveCamera()};
+const {audioContext, calls} = controlledAudioContext();
+let rendered, released = 0;
+const options = {THREE, GLTFLoader, runtime, cameras, localAudio, audioContext, render(current) { rendered = current; },
+  releaseActor(imported) { assert.equal(imported.scene.parent, null); released++; }};
+const preview = await openThreePerformanceReview({...options, diagnostics: {packageSha256: runtime.packageSha256,
+  notes: [{kind: 'lip-closure', tick: '12000', endTick: '12300', label: 'Synthetic closure window'}]}});
+const scene = new THREE.Scene();
+scene.add(preview.actor);
+assert.equal(calls.decodes, 1);
+assert.equal(calls.starts.length, 0);
+assert.equal(preview.inspect().state, 'paused');
+assert.equal(preview.inspect().tick, 0);
+const face = preview.actor.getObjectByName('Face').children;
+const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} differs from ${expected}`);
+near(face[0].morphTargetInfluences[0], initialWink);
+near(face[1].morphTargetInfluences[0], initialWink);
+near(preview.actor.getObjectByName('Body').position.x, initialBodyX);
+assert.deepEqual(preview.inspect().audio, {assetId: approvedAudio.assetId, sha256: localAudio.approval.sha256, start: 120, end: 24120});
+assert.equal(preview.inspect().engineBuildSha256, runtime.buildSha256);
+assert.equal(preview.inspect().packageSha256, runtime.packageSha256);
+assert.deepEqual(preview.diagnostics(), [{kind: 'lip-closure', tick: 12000, endTick: 12300, label: 'Synthetic closure window'}]);
+assert.equal(preview.present().view, 'gameplay');
+assert.equal(rendered.camera, cameras.gameplay);
+preview.selectView('close-up');
+assert.equal(rendered.camera, cameras['close-up']);
+preview.selectView('three-quarter');
+assert.equal(rendered.camera, cameras['three-quarter']);
+assert.equal((await preview.step(1)).tick, 801);
+assert.equal((await preview.step(1)).tick, 1602);
+assert.equal((await preview.step(-1)).tick, 801);
+assert.equal((await preview.seek('12000')).tick, 12000);
+near(face[0].morphTargetInfluences[0], 0.9);
+near(face[1].morphTargetInfluences[0], 0.9);
+near(preview.actor.getObjectByName('Body').position.x, 0.2);
+assert.equal(calls.starts.length, 0);
+await preview.setSpeed(0.5);
+preview.selectPass('muted-motion');
+await preview.play();
+assert.equal(calls.gain.gain.value, 0);
+assert.equal(calls.starts[0].speed, 0.5);
+near(calls.starts[0].offset, (120 + 12000) / rate);
+audioContext.currentTime = calls.starts[0].when + .25 + 1e-8;
+assert.equal(preview.present().tick, 15000);
+preview.selectPass('audio-only');
+assert.equal(rendered.actor.visible, false);
+assert.equal(calls.gain.gain.value, 1);
+preview.selectPass('picture-and-audio');
+assert.equal(rendered.actor.visible, true);
+await preview.pause();
+assert.equal(preview.inspect().state, 'paused');
+assert.equal(preview.inspect().tick, 15000);
+const pose = () => [...face.map(mesh => mesh.morphTargetInfluences[0]), preview.actor.getObjectByName('Body').position.x];
+const frozenPose = pose();
+audioContext.currentTime += 5;
+assert.equal(preview.present().tick, 15000);
+assert.deepEqual(pose(), frozenPose);
+assert.equal(calls.starts.length, 1);
+
+await preview.setSpeed(1);
+assert.equal((await preview.play()).tick, 15000);
+assert.equal(calls.starts.length, 2);
+const resumed = calls.starts[1];
+assert.equal(resumed.speed, 1);
+assert.equal(resumed.offset, 0.630);
+assert.equal(resumed.duration, 0.375);
+assert.equal(Math.round((resumed.offset + resumed.duration) * rate), 24120);
+audioContext.currentTime = resumed.when + resumed.duration + 1e-8;
+const finished = preview.present();
+assert.equal(finished.state, 'ended');
+assert.equal(finished.audio.start + finished.tick, 24120);
+console.log('PASS: facial and body pose freeze during pause. Normal playback resumes at 0.630 s for 0.375 s and ends at source sample 24120.');
+const disposed = preview.dispose();
+assert.strictEqual(preview.dispose(), disposed);
+await disposed;
+assert.equal(released, 1);
+assert.equal(scene.children.length, 0);
+assert.equal(calls.disconnected, 1);
+assert.deepEqual(preview.diagnostics(), []);
+assert.throws(() => preview.present(), /closed/);
+
+const badAudio = {...localAudio, bytes: new Uint8Array(localAudio.bytes)};
+badAudio.bytes[44] ^= 1;
+const rejectedAudio = controlledAudioContext();
+await assert.rejects(openThreePerformanceReview({...options, ...rejectedAudio, localAudio: badAudio}), /differ from the approved take/);
+assert.equal(rejectedAudio.calls.decodes, 0);
+const exactLocalBytes = bytes => ({approval: {...localAudio.approval,
+  sha256: createHash('sha256').update(bytes).digest('hex')}, bytes});
+const au = new Uint8Array(24 + decodedFrames * 2);
+const auHeader = new DataView(au.buffer);
+[0x2e736e64, 24, decodedFrames * 2, 3, rate, 1].forEach((value, index) => auHeader.setUint32(index * 4, value));
+for (const [bytes, error] of [
+  [fixtureWave(decodedFrames * 2, {sampleRate: rate * 2}), /native sample rate/],
+  [fixtureWave(decodedFrames + 1), /native frame count/],
+  [au, /RIFF\/WAVE/]
+]) {
+  const invalidWave = controlledAudioContext(bytes);
+  await assert.rejects(openThreePerformanceReview({...options, audioContext: invalidWave.audioContext,
+    localAudio: exactLocalBytes(bytes)}), error);
+  assert.equal(invalidWave.calls.decodes, 0, 'An invalid approved source cannot reach the browser decoder.');
+}
+const voicedFloat = fixtureWave(decodedFrames, {float: true});
+const floatDecode = controlledAudioContext(voicedFloat);
+const floatPreview = await openThreePerformanceReview({...options, audioContext: floatDecode.audioContext,
+  localAudio: exactLocalBytes(voicedFloat)});
+assert.equal(floatDecode.calls.decodes, 1);
+await floatPreview.dispose();
+console.log('PASS: PCM and IEEE float WAV clocks are verified before decoding; exact-digest resampling, frame-count and non-WAV mismatches are rejected.');
+await assert.rejects(openThreePerformanceReview({...options, localAudio: undefined}), /approved local audio bytes/);
+await assert.rejects(openThreePerformanceReview({...options, runtime: {...runtime, packageSha256: 'c'.repeat(64)}}), /artifact digest/);
+await assert.rejects(openThreePerformanceReview({...options, diagnostics: {packageSha256: 'c'.repeat(64), notes: []}}), /exact package/);
+await assert.rejects(openThreePerformanceReview({...options, cameras: {...cameras, gameplay: cameras['close-up']}}), /distinct/);
+for (const [field, value] of [
+  ['buildSha256', [runtime.buildSha256]], ['buildSha256', runtime.buildSha256 + '\n'],
+  ['packageSha256', [runtime.packageSha256]]
+]) {
+  await assert.rejects(openThreePerformanceReview({...options, runtime: {...runtime, [field]: value, read() {
+    assert.fail('Invalid preview identity started reading the package.');
+  }}}), /selected Three\.js build/);
+}
+const silentRuntime = await makeReviewFixture({voiced: false});
+const silentPreview = await openThreePerformanceReview({...options, runtime: silentRuntime.runtime, localAudio: undefined,
+  audioContext: undefined, releaseActor: undefined});
+assert.throws(() => silentPreview.selectPass('audio-only'), /unavailable/);
+await silentPreview.dispose();
+console.log('PASS: actual Three.js review GLB, selected camera identity, fractional scrubbing, preserved body track, exact local-audio digest and review passes (controlled audio clock).');
+
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+const nextTurn = () => new Promise(setImmediate);
+let cancelledRenders = 0;
+const discardRender = () => { cancelledRenders++; };
+const differentTake = await makeReviewFixture({silent: true});
+assert.equal(differentTake.runtime.packageSha256, runtime.packageSha256);
+assert.notEqual(differentTake.localAudio.approval.sha256, localAudio.approval.sha256);
+
+const readGate = deferred();
+const mutableAudio = {approval: {...localAudio.approval}, bytes: new Uint8Array(localAudio.bytes)};
+const originalNote = {kind: 'lip-closure', tick: '12000', endTick: '12300', label: 'Closure for the original preview'};
+const mutableDiagnostics = {packageSha256: runtime.packageSha256, notes: [originalNote]};
+const audioSnapshot = controlledAudioContext();
+const pinning = openThreePerformanceReview({...options, localAudio: mutableAudio, audioContext: audioSnapshot.audioContext,
+  diagnostics: mutableDiagnostics,
+  runtime: {...runtime, async read(name, limits) {
+    await readGate.promise;
+    return runtime.read(name, limits);
+  }}});
+Object.assign(mutableAudio.approval, differentTake.localAudio.approval);
+mutableAudio.bytes.set(differentTake.localAudio.bytes);
+originalNote.label = 'Changed label for a later preview';
+mutableDiagnostics.notes.splice(0, 1, {kind: 'cue', tick: '2400', label: 'Cue for a later preview'});
+readGate.resolve();
+const pinnedPreview = await pinning;
+assert.equal(pinnedPreview.inspect().audio.sha256, localAudio.approval.sha256);
+assert.deepEqual(pinnedPreview.diagnostics(), [
+  {kind: 'lip-closure', tick: 12000, endTick: 12300, label: 'Closure for the original preview'}
+]);
+assert.equal(audioSnapshot.calls.decodes, 1);
+await pinnedPreview.dispose();
+await assert.rejects(openThreePerformanceReview({...options, diagnostics: {packageSha256: runtime.packageSha256,
+  notes: [{kind: 'cue', tick: '24001', label: 'Beyond the loaded playback interval'}]}}), /Diagnostic tick/);
+
+const importStarted = deferred(), importGate = deferred(), lateRelease = deferred();
+const importScene = new THREE.Scene();
+class DelayedLoader extends GLTFLoader {
+  async parseAsync(...args) {
+    const result = await super.parseAsync(...args);
+    importScene.add(result.scene);
+    importStarted.resolve(result);
+    await importGate.promise;
+    return result;
+  }
+}
+const loaderAbort = new AbortController();
+let loaderReleases = 0;
+const loaderAudio = controlledAudioContext();
+const loading = openThreePerformanceReview({...options, GLTFLoader: DelayedLoader, signal: loaderAbort.signal,
+  audioContext: loaderAudio.audioContext, render: discardRender, releaseActor(acquired) {
+    assert.equal(acquired.scene.parent, null);
+    loaderReleases++;
+    lateRelease.resolve(acquired);
+  }}).catch(error => error);
+const pendingActor = await importStarted.promise;
+const loaderReason = new Error('Cancelled while the actor loader was pending.');
+loaderAbort.abort(loaderReason);
+assert.strictEqual(await Promise.race([loading, nextTurn()]), loaderReason);
+assert.equal(loaderReleases, 0);
+assert.strictEqual(pendingActor.scene.parent, importScene);
+importGate.resolve();
+assert.strictEqual(await Promise.race([lateRelease.promise, nextTurn()]), pendingActor);
+assert.equal(importScene.children.length, 0);
+assert.equal(loaderReleases, 1);
+assert.equal(loaderAudio.calls.decodes, 0);
+
+const decodeStarted = deferred(), decodeGate = deferred();
+const decodeContext = controlledAudioContext();
+const originalDecode = decodeContext.audioContext.decodeAudioData;
+decodeContext.audioContext.decodeAudioData = raw => {
+  decodeStarted.resolve(originalDecode(raw));
+  return decodeGate.promise;
+};
+const decodeScene = new THREE.Scene();
+class AttachedLoader extends GLTFLoader {
+  async parseAsync(...args) {
+    const result = await super.parseAsync(...args);
+    decodeScene.add(result.scene);
+    return result;
+  }
+}
+const decodeAbort = new AbortController();
+let decodeReleases = 0;
+const decoding = openThreePerformanceReview({...options, GLTFLoader: AttachedLoader, signal: decodeAbort.signal,
+  audioContext: decodeContext.audioContext, render: discardRender, releaseActor(acquired) {
+    assert.equal(acquired.scene.parent, null);
+    decodeReleases++;
+  }}).catch(error => error);
+const decoded = await decodeStarted.promise;
+assert.equal(decodeScene.children.length, 1);
+const decodeReason = new Error('Cancelled while audio decoding was pending.');
+decodeAbort.abort(decodeReason);
+assert.strictEqual(await Promise.race([decoding, nextTurn()]), decodeReason);
+assert.equal(decodeScene.children.length, 0);
+assert.equal(decodeReleases, 1);
+decodeGate.resolve(decoded);
+await nextTurn();
+assert.equal(decodeReleases, 1);
+assert.equal(decodeContext.calls.gain, undefined);
+assert.equal(decodeContext.calls.starts.length, 0);
+assert.equal(cancelledRenders, 0);
+const cleanupStarted = deferred(), cleanupGate = deferred(), cleanupFinished = deferred();
+const cleanupAbort = new AbortController();
+const invalidDialogue = controlledAudioContext();
+let failedReleases = 0;
+const failedOpening = openThreePerformanceReview({...options, localAudio: badAudio, audioContext: invalidDialogue.audioContext,
+  signal: cleanupAbort.signal, render: discardRender, async releaseActor(acquired) {
+    assert.equal(acquired.scene.parent, null);
+    failedReleases++;
+    cleanupStarted.resolve();
+    await cleanupGate.promise;
+    cleanupFinished.resolve(true);
+  }}).catch(error => error);
+await cleanupStarted.promise;
+const cleanupReason = new Error('Cancelled after invalid dialogue while actor cleanup was pending.');
+cleanupAbort.abort(cleanupReason);
+assert.strictEqual(await Promise.race([failedOpening, nextTurn()]), cleanupReason);
+assert.equal(failedReleases, 1);
+assert.equal(invalidDialogue.calls.decodes, 0);
+cleanupGate.resolve();
+assert.equal(await Promise.race([cleanupFinished.promise, nextTurn()]), true);
+assert.equal(failedReleases, 1);
+assert.equal(cancelledRenders, 0);
+console.log('PASS: review pins exact audio and annotations, samples face and body at tick zero, and cancels deferred loading, decoding and failed-open cleanup.');

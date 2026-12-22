@@ -1,4 +1,4 @@
-import {bindClockedPerformance, playableAudio, playbackBounds, range} from './performance-clock.mjs';
+import {bindClockedPerformance, bindClockedPerformanceReview, playableAudio, playbackBounds, range} from './performance-clock.mjs';
 
 const hash = /^[a-f0-9]{64}$/;
 
@@ -173,10 +173,19 @@ export function prepareSealedThreePerformance(sealed, bindingManifest, resolveNo
  * association map, the body animation and the audio transport. All ticks are relative
  * to the admitted playable interval. The transport must honor abort signals.
  */
-export function bindPerformance({
+export function bindPerformance(options) {
+  return bindThreePerformance(options, bindClockedPerformance);
+}
+
+/** Bind one verified Three.js actor to the local review clock. */
+export function bindPerformanceReview(options) {
+  return bindThreePerformance(options, bindClockedPerformanceReview);
+}
+
+function bindThreePerformance({
   THREE, actor, performance, clip, rigFingerprint, resolveNode, audio,
   now = () => globalThis.performance.now(), releaseMs = 100
-}) {
+}, bindClock) {
   if (!actor?.isObject3D || typeof resolveNode !== 'function') fail('A free actor instance and verified node resolver are required.');
   if (performance?.schemaVersion !== 'hephaera-performance-package/v1' || typeof rigFingerprint !== 'string'
       || !hash.test(rigFingerprint) || performance.rigFingerprint !== rigFingerprint || clip?.name !== performance.clipName)
@@ -184,5 +193,5 @@ export function bindPerformance({
   const {duration, frameDuration} = playbackBounds(performance);
   range(clip.duration, Math.max(0, duration - frameDuration), duration + frameDuration, 'Clip duration');
   const curves = bindCurves(THREE, actor, clip, performance.bindings, resolveNode, duration, frameDuration);
-  return bindClockedPerformance({actor, performance, curves, audio, now, releaseMs});
+  return bindClock({actor, performance, curves, audio, now, releaseMs});
 }
