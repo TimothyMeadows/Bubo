@@ -6,7 +6,7 @@ public sealed partial class PerformanceService
 {
     const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
     sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
-        Action Revalidate, Func<CancellationToken, Task> Reserve);
+        Action Revalidate, Action VerifyPlaybackAuthority, Func<CancellationToken, Task> Reserve);
 
     async Task<object> GenerateSpeech(PerformanceRequest request, CancellationToken cancellation)
     {
@@ -59,6 +59,14 @@ public sealed partial class PerformanceService
             context.ValidateFresh();
             CheckRights();
         }
+        void VerifyPlaybackAuthority()
+        {
+            CheckRights();
+            context.VerifyContextIdentity();
+            _ = Registered<InputAuthorization>(selection.Authorization, "rights", 65_536);
+            _ = Registered<SpeechTerms>(selection.Terms, "rights", 65_536);
+            CheckRights();
+        }
         CheckRights();
         if (context.HashReference(selection.Wav.Path, "input") != selection.Wav.Sha256)
             throw new InvalidOperationException("Audio2Face requires the exact registered WAV take.");
@@ -89,7 +97,8 @@ public sealed partial class PerformanceService
             });
             return Task.CompletedTask;
         }
-        return new AdmittedSpeech(input, grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt, Fresh, Reserve);
+        return new AdmittedSpeech(input, grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt,
+            Fresh, VerifyPlaybackAuthority, Reserve);
     }
 
     (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef)

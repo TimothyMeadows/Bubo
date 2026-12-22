@@ -28,6 +28,10 @@ The 60 Hz regression profile preserves signed preroll up to 30 seconds. Admissio
 
 ## Opt-in native streaming producer
 
+The `stream` operation accepts the explicit `audio2face-3d-regression` profile. Register the speech request's exact WAV, installation, map, and rights as for the offline operation. Also register `bubo-audio2face-live-open/v1` as an input and `bubo-audio2face-live-admission/v1` as rights. The admission must bind the same speech selection and exact rig for the current task. Use a mono WAV and a calibrated map limited to the rig's articulation channels. Select the worker built from the streaming-capable source above. Omitting the stream profile selects the existing prepared take with a prepared face track and no provider launch.
+
+The pipe opens only the selected request and starts one owned native worker. The game submits ranges of the approved take in order and reads playable PCM as inference covers its face timeline. Sample facial presentation at the audio device's actual position. The last playable sample waits for complete facial coverage. An interruption, deadline, or closed connection retires the worker and leaves private attempt evidence. This profile starts from a completed WAV and does not perform streaming speech synthesis. Neither the provider path nor device latency is natively qualified in the current ARM64 fixture environment.
+
 The private worker invocation `bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY` accepts the same complete approved `BUBOPCM1` packet. The owner supplies a private attempt directory and leaves the result subdirectory absent for the worker to create. This mode feeds 512-sample blocks into one persistent host-solver regression executor. It dispatches the SDK's available inference windows during intake, so a sufficiently long input can produce callbacks before EOF. Short takes may produce their first frame during the final drain. The worker does not acquire audio, change source admission, or provide an engine playback endpoint.
 
 Result files publish individually by renaming a closed pending file within the owned directory. The private little-endian format is:

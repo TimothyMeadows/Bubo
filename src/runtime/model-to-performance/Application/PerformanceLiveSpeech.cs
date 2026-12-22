@@ -16,7 +16,7 @@ public sealed partial class PerformanceService
 
     sealed record AdmittedLiveSpeech(AdmittedSpeech Speech, BufferedPerformanceTicket Ticket,
         LivePerformanceLimits Limits, string RigFingerprint, string[] Channels, float[] Neutral, DateTimeOffset ExpiresAt,
-        Action Revalidate);
+        Action Revalidate, Action VerifyPlaybackAuthority);
 
     async Task<object> StreamInferredSpeech(BufferedStreamRequest selection, FileIdentity request, string requestId,
         CancellationToken cancellation)
@@ -36,12 +36,17 @@ public sealed partial class PerformanceService
         });
         using var pipe = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         using var retirement = CancellationTokenSource.CreateLinkedTokenSource(pipe.Token);
+        using var deadline = new CancellationTokenSource();
+        using var deadlineRegistration = deadline.Token.Register(pipe.Cancel);
+        CancellationTokenRegistration endpointRegistration = default;
         BufferedPerformanceProgress progress = new(new Tick(0), new Tick(0), new Tick(0));
         BufferedPipeOutcome? outcome = null;
         Audio2FaceLiveWorker? worker = null;
         string? workerAttempt = null;
         Task? reader = null;
+        Task? authorityWatcher = null;
         Task? monitor = null;
+        Action? verifyPlaybackAuthority = null;
         Exception? failure = null;
 
         ILocalPerformanceTransport OpenTransport(Hephaera.AssetProduction.Workspace _, FileIdentity exactOpen,
@@ -50,7 +55,12 @@ public sealed partial class PerformanceService
             var admitted = AdmitLiveSpeech(exactOpen, requestId, token);
             var input = admitted.Speech.Input;
             workerAttempt = input.Attempt;
-            retirement.CancelAfter(admitted.Limits.Lifetime);
+            endpointRegistration = token.Register(retirement.Cancel);
+            var remaining = admitted.ExpiresAt - (time ?? TimeProvider.System).GetUtcNow();
+            if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("Incremental Audio2Face access expired before opening playback.");
+            deadline.CancelAfter(remaining);
+            verifyPlaybackAuthority = admitted.VerifyPlaybackAuthority;
+            authorityWatcher = WatchAuthority(admitted.VerifyPlaybackAuthority, retirement.Token);
             worker = speech.StartLive(input, admitted.Revalidate, reserveToken =>
             {
                 admitted.Revalidate();
@@ -59,29 +69,46 @@ public sealed partial class PerformanceService
             var source = new Audio2FacePacketSource(worker, input, admitted.Channels, admitted.Neutral,
                 admitted.Limits.FacialCapacity, retirement);
             reader = source.Completion;
-            monitor = RetireOnReaderFailure(reader);
+            monitor = InterruptOnFailure(reader);
             return new InferredPerformanceTransport(admitted.Ticket, input.Clock, admitted.RigFingerprint,
                 admitted.Channels, admitted.Neutral, worker.PlayableAudio.Samples, admitted.Limits, admitted.ExpiresAt,
-                source, time, token);
+                source, time, retirement.Token);
         }
 
-        async Task RetireOnReaderFailure(Task completion)
+        async Task InterruptOnFailure(Task completion)
         {
             try { await completion; }
             catch (OperationCanceledException) when (retirement.IsCancellationRequested) { }
             catch { pipe.Cancel(); }
         }
 
+        async Task WatchAuthority(Action verifyAuthority, CancellationToken token)
+        {
+            try
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+                while (await timer.WaitForNextTickAsync(token)) verifyAuthority();
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch
+            {
+                pipe.Cancel();
+                throw;
+            }
+        }
+
         try
         {
             outcome = await BufferedPerformancePipe.ServeOnce(workspace, selection.Endpoint, null, pipe.Token,
-                selection.Open, counters => progress = counters, OpenTransport);
+                selection.Open, counters => progress = counters, OpenTransport, () => verifyPlaybackAuthority!.Invoke());
+            deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+            if (outcome.Terminal == "closed") verifyPlaybackAuthority!.Invoke();
         }
         catch (Exception error) { failure = error; }
         finally
         {
             retirement.Cancel();
-            foreach (var pending in new[] { reader, worker?.Completion })
+            foreach (var pending in new[] { reader, authorityWatcher, worker?.Completion })
             {
                 if (pending is null) continue;
                 try { await pending; }
@@ -89,6 +116,7 @@ public sealed partial class PerformanceService
                 catch (Exception error) { if (failure is null or OperationCanceledException) failure = error; }
             }
             if (monitor is not null) await monitor;
+            endpointRegistration.Dispose();
             if (worker is not null) Array.Clear(worker.PlayableAudio.Samples);
         }
 
@@ -144,8 +172,9 @@ public sealed partial class PerformanceService
         if (context.MaxPrivateBytes is long budget && workingBytes > budget)
             throw new InvalidOperationException("Incremental Audio2Face decoded audio and playback queues exceed the declared memory budget.");
 
-        var expiresAt = admitted.ExpiresAt < admission.ExpiresAt ? admitted.ExpiresAt : admission.ExpiresAt;
-        var remaining = expiresAt - DateTimeOffset.UtcNow;
+        now = DateTimeOffset.UtcNow;
+        var expiresAt = new[] { admitted.ExpiresAt, admission.ExpiresAt, now + limits.Lifetime }.Min();
+        var remaining = expiresAt - now;
         if (remaining <= TimeSpan.Zero)
             throw new InvalidOperationException("Incremental Audio2Face authorization expired before the session opened.");
         if (limits.Lifetime > remaining) limits = limits with { Lifetime = remaining };
@@ -157,7 +186,17 @@ public sealed partial class PerformanceService
             if (expiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
         }
+        void VerifyPlaybackAuthority()
+        {
+            if (expiresAt <= DateTimeOffset.UtcNow)
+                throw new InvalidOperationException("Incremental Audio2Face authorization expired during playback.");
+            admitted.VerifyPlaybackAuthority();
+            _ = Registered<Audio2FaceLiveAdmission>(open.Admission, "rights", 65_536);
+            if (expiresAt <= DateTimeOffset.UtcNow)
+                throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
+        }
         Revalidate();
-        return new AdmittedLiveSpeech(admitted, open.Ticket, limits, rig.RigFingerprint, channels, neutral, expiresAt, Revalidate);
+        return new AdmittedLiveSpeech(admitted, open.Ticket, limits, rig.RigFingerprint, channels, neutral,
+            expiresAt, Revalidate, VerifyPlaybackAuthority);
     }
 }

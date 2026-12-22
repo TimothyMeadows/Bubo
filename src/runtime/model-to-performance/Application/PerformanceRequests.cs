@@ -23,7 +23,10 @@ public sealed record ContactTimingRequest(FileIdentity Report, FileIdentity Prob
 public sealed record PerformanceRegistrationRequest(string Backend, FileIdentity Installation, FileIdentity Terms,
     FileIdentity[]? Notices = null);
 
-public sealed record BufferedStreamRequest(bool OptIn, FileIdentity Open, string Endpoint, string? Profile = null);
+public sealed record BufferedStreamRequest(bool OptIn, FileIdentity Open, string Endpoint)
+{
+    public string? Profile { get; init; }
+}
 
 public sealed record AudioInterval(string AssetId, Tick PlayableStart, Tick PlayableEnd);
 

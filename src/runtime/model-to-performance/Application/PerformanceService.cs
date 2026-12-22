@@ -81,6 +81,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["operation"] = "stream", ["profile"] = Audio2FaceRegressionBackend,
             ["input"] = "authorized-completed-mono-wav", ["transport"] = "local-named-pipe",
+            ["endpointPrefix"] = BufferedPerformancePipe.EndpointPrefix,
             ["supportedTargets"] = new JsonArray("win-x64", "linux-x64"),
             ["platformSupported"] = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
                 == System.Runtime.InteropServices.Architecture.X64 && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()),
