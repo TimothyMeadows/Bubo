@@ -166,6 +166,7 @@ public sealed partial class PerformanceService
             || clock.Length.Value > (long)PcmWave.MaximumSeconds * clock.Rate)
             throw new InvalidOperationException("Incremental Audio2Face requires the exact mono playable clock within its duration and memory limits.");
         var providerRate = admitted.Input.Installation.SamplingRate;
+        InferredPerformanceTransport.ValidateProviderCadence(clock, limits, providerRate);
         var providerCount = (clock.Length.Value * providerRate + clock.Rate - 1) / clock.Rate;
         var workingBytes = 512 * 1024L + sizeof(float) * (clock.Length.Value + providerCount + limits.Capacity + limits.MaximumBlock)
             + (limits.FacialCapacity + 257L) * (128 + (long)channels.Length * sizeof(float));
