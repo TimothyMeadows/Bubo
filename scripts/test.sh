@@ -21,9 +21,11 @@ python3 -B tests/test-motion-morph.py
 python3 -B tests/test-performance-contact-qa.py
 python3 -I -B tests/test-performance-gnm.py
 python3 -B tests/test-performance-native-curves.py
+python3 -B tests/test-performance-godot-staging.py
 if command -v node >/dev/null 2>&1; then
   node tests/test-performance-web-adapters.mjs
   node tests/test-performance-review-preview.mjs
+  node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs
 fi
 python3 tests/test-floor-plan-authoring.py
 python3 tests/test-floor-plan-export-geometry.py
