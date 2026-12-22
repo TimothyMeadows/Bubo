@@ -66,6 +66,15 @@ internal static class DirectoryMoveTests
             catch (IOException error) when (error.Message.Contains("exact protected physical identity", StringComparison.Ordinal))
             { stale = true; }
             check(stale, "publication rejects a stale physical source identifier");
+            var birthtime = long.Parse(owner.BirthtimeUnixNanoseconds, System.Globalization.CultureInfo.InvariantCulture);
+            var wrongBirthtime = (birthtime + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            stale = false;
+            try { await Run(publish with { Identity = owner with { BirthtimeUnixNanoseconds = wrongBirthtime } }); }
+            catch (IOException error) when (error.Message.Contains("exact protected physical identity", StringComparison.Ordinal))
+            { stale = true; }
+            check(stale && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(staged)) == owner
+                && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(live)) == occupant,
+                "publication rejects a different birthtime even when device and inode still match");
 
             check(await Run(publish) == "destination-exists"
                 && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(live)) == occupant
