@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
+using static Hephaera.AssetProduction.NativeFileCustody;
 
 namespace Bubo.Performance.Infrastructure;
 
