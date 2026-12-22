@@ -42,64 +42,76 @@ public static partial class Mixer
                 throw new InvalidOperationException("A source kind can only be selected once.");
         }
         ValidateOwners(recipe.Mode, indexed.Keys);
+        var residuals = BindResiduals(recipe, channels, indexed);
 
         var frames = Timeline.Samples(recipe.Clock, recipe.FrameRate).ToArray();
         if ((long)frames.Length * channels.Count > MaximumKeys)
             throw new InvalidOperationException("The frame and channel product exceeds the output key budget.");
+        var closures = BuildClosureCurves(residuals.Values, recipe.Clock, frames, cancellation);
         var output = new List<CurveChannel>(channels.Count);
         var outputKeys = 0;
         foreach (var channel in rig.Channels)
         {
             cancellation.ThrowIfCancellationRequested();
+            if (closures.TryGetValue(channel.Id, out var closure))
+            {
+                AddOutput(channel, closure.Keys);
+                continue;
+            }
             var ticks = new SortedSet<long>(frames);
             var guards = new HashSet<long>();
-            var active = SourcesFor(recipe.Mode, channel.Region)
+            var residual = residuals.GetValueOrDefault(channel.Id);
+            var active = residual is not null ? [] : SourcesFor(recipe, channel.Region)
                 .Where(indexed.ContainsKey).Select(kind => indexed[kind])
                 .Where(source => source.Channels.ContainsKey(channel.Id))
                 .Select(source => (Source: source, Track: source.Channels[channel.Id],
                     EventTicks: IncludeSourceKeys(ticks, guards, recipe.Clock, source, source.Channels[channel.Id]))).ToArray();
+            var remaining = MaximumKeys - outputKeys;
+            var evaluateResidual = residual?.Prepare(channel, recipe.Clock, closures[residual.Closure.Id], ticks, guards, remaining, cancellation);
             if (outputKeys + ticks.Count > MaximumKeys)
                 throw new InvalidOperationException("The protected source events exceed the output key budget.");
             var keys = new List<CurveKey>(ticks.Count);
             guards.ExceptWith(ticks);
             ticks.UnionWith(guards);
+            if (evaluateResidual is not null) evaluateResidual = RefineResidual(ticks, evaluateResidual, remaining, cancellation);
             var evaluated = 0;
             foreach (var tick in ticks)
             {
                 if ((evaluated++ & 255) == 0) cancellation.ThrowIfCancellationRequested();
-                // One owner supplies a delta above its own neutral. Explicit authored zero wins;
-                // a missing sample leaves the next permitted source eligible.
-                var delta = 0.0;
-                foreach (var (source, track, eventTicks) in active)
-                {
-                    var position = eventTicks.TryGetValue(tick, out var exact)
-                        ? new SourcePosition(exact) : Timeline.Map(tick, recipe.Clock, source.Track.Clock, source.TimeMap);
-                    var sample = Sample(track.Keys, position);
-                    if (sample is null) continue;
-                    delta = sample.Value - track.Neutral;
-                    break;
-                }
-                var value = Math.Clamp(channel.Neutral + delta * channel.Gain, channel.Minimum, channel.Maximum);
+                var value = evaluateResidual?.Invoke(tick) ?? OwnerValue(tick);
                 var key = new CurveKey(new Tick(tick), value);
-                while (keys.Count > 1 && guards.Contains(keys[^1].Tick.Value) && IsLinearBetween(keys[^2], keys[^1], key))
-                    keys.RemoveAt(keys.Count - 1);
-                keys.Add(key);
+                AppendKey(keys, guards, key);
             }
-            outputKeys = checked(outputKeys + keys.Count);
-            if (outputKeys > MaximumKeys)
-                throw new InvalidOperationException("The protected source events and ownership transitions exceed the output key budget.");
-            output.Add(new CurveChannel(channel.Id, channel.Target, channel.Neutral, [.. keys]));
+            AddOutput(channel, [.. keys]);
+
+            double OwnerValue(long tick)
+            {
+                // Explicit zero belongs to the current owner. A missing sample leaves the next owner eligible.
+                foreach (var (source, track, events) in active)
+                    if (SampleAt(tick, recipe.Clock, source, track, events) is double sample)
+                        return MapWeight(channel, track, sample);
+                return Math.Clamp(channel.Neutral + 0d * channel.Gain, channel.Minimum, channel.Maximum);
+            }
         }
         return new Curves("bubo-performance-curves/v1", rig.RigFingerprint, recipe.Clock, [.. output]);
+
+        void AddOutput(RigChannel channel, CurveKey[] keys)
+        {
+            outputKeys = checked(outputKeys + keys.Length);
+            if (outputKeys > MaximumKeys)
+                throw new InvalidOperationException("The protected source events and ownership transitions exceed the output key budget.");
+            output.Add(new CurveChannel(channel.Id, channel.Target, channel.Neutral, keys));
+        }
     }
 
     public static void ValidateRecipe(Recipe recipe)
     {
-        if (recipe is null || recipe.SchemaVersion != "bubo-performance-recipe/v1"
+        if (recipe is null || recipe.SchemaVersion is not (RecipeV1 or RecipeV2)
             || !Modes.Contains(recipe.Mode, StringComparer.Ordinal)
             || recipe.Sources is null || recipe.Sources.Length is < 1 or > 3
             || recipe.Sources.Any(source => source is null || source.Track is null) || recipe.Rig is null)
             throw new InvalidOperationException("A supported versioned recipe, rig, mode and one to three explicit sources are required.");
+        ValidateResidualProfile(recipe);
         _ = Timeline.Samples(recipe.Clock, recipe.FrameRate).First();
     }
 
@@ -174,14 +186,26 @@ public static partial class Mixer
             throw new InvalidOperationException("Selected source kinds do not satisfy the explicit mode.");
     }
 
-    static string[] SourcesFor(string mode, string region) => (mode, region) switch
+    static string[] SourcesFor(Recipe recipe, string region) => (recipe.Mode, region) switch
     {
         ("directed", _) => ["authored"],
         ("generated" or "hybrid", "articulation") => ["speech"],
         ("captured", "articulation") => ["capture"],
         ("generated", _) => ["authored"],
+        ("hybrid", "expression") when recipe.SchemaVersion == RecipeV2 => ["authored"],
         (_, _) => ["authored", "capture"]
     };
+
+    static double? SampleAt(long tick, Clock destination, SourceData source, TrackChannel track,
+        IReadOnlyDictionary<long, long> events)
+    {
+        var position = events.TryGetValue(tick, out var exact)
+            ? new SourcePosition(exact) : Timeline.Map(tick, destination, source.Track.Clock, source.TimeMap);
+        return Sample(track.Keys, position);
+    }
+
+    static double MapWeight(RigChannel target, TrackChannel track, double sourceValue) =>
+        Math.Clamp(target.Neutral + (sourceValue - track.Neutral) * target.Gain, target.Minimum, target.Maximum);
 
     static Dictionary<long, long> IncludeSourceKeys(SortedSet<long> ticks, HashSet<long> guards, Clock destination,
         SourceData source, TrackChannel channel)
@@ -217,6 +241,13 @@ public static partial class Mixer
             }
         }
         return events;
+    }
+
+    static void AppendKey(List<CurveKey> keys, HashSet<long> guards, CurveKey key)
+    {
+        while (keys.Count > 1 && guards.Contains(keys[^1].Tick.Value) && IsLinearBetween(keys[^2], keys[^1], key))
+            keys.RemoveAt(keys.Count - 1);
+        keys.Add(key);
     }
 
     static bool IsLinearBetween(CurveKey left, CurveKey middle, CurveKey right)

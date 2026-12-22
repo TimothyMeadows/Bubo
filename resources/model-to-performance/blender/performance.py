@@ -2,7 +2,7 @@
 
 import argparse
 from hashlib import sha256
-from itertools import chain
+from itertools import chain, pairwise
 import json
 import math
 from pathlib import Path, PurePosixPath
@@ -39,6 +39,9 @@ CLIP = glb.CLIP
 MAX_JSON = 16 * 1024 * 1024
 MAX_LENGTH_SECONDS = 600
 MAX_KEYS = 100_000
+MAX_PACKED_WEIGHTS = 2_000_000
+MAX_WEIGHT_VERIFICATION_ERROR = .001
+MAX_ROTATION_VERIFICATION_ERROR = .25
 
 
 def digest(path):
@@ -137,6 +140,8 @@ def check_dependencies(*, rig_copy=False):
 
 
 def inspect_scene(ignored_binding=None):
+    from io_scene_gltf2.blender.com.data_path import get_sk_exported
+
     targets = []
     identity = []
     vertices = 0
@@ -169,6 +174,7 @@ def inspect_scene(ignored_binding=None):
                                          for modifier in obj.modifiers if modifier.type == "ARMATURE"])
             if owner:
                 inventory = []
+                exported = {key.name for key in get_sk_exported(owner.key_blocks)}
                 for key in owner.key_blocks:
                     shape = sha256()
                     for point in key.data:
@@ -181,7 +187,8 @@ def inspect_scene(ignored_binding=None):
                     if not item["basis"]:
                         targets.append({"kind": "shapeKeyWeight", "object": obj.name, "name": key.name,
                                         "neutral": key.value, "min": key.slider_min, "max": key.slider_max,
-                                        "shared": mesh.users != 1 or owner.users != 1, "relative": owner.use_relative})
+                                        "shared": mesh.users != 1 or owner.users != 1, "relative": owner.use_relative,
+                                        "exported": key.name in exported})
                 entry["keys"] = inventory
         if obj.type == "ARMATURE":
             entry["bones"] = [{"name": bone.name, "parent": bone.parent.name if bone.parent else None,
@@ -332,18 +339,47 @@ def run_export(path, clips):
     require("FINISHED" in result and path.is_file(), "Blender failed to export the actual animation")
 
 
-def write_face_actions(curves, fps, body_targets):
+def shape_timelines(channels, clock, fps, targets):
+    schedules = {}
+    shape_counts = {}
+    widths = {}
+    for target in targets:
+        if target["kind"] == "shapeKeyWeight" and target["exported"]:
+            name = target["object"]
+            widths[name] = widths.get(name, 0) + 1
+    bone_keys = 0
+    for channel in channels:
+        target = channel["target"]
+        if target["kind"] == "shapeKeyWeight":
+            name = target["object"]
+            schedules.setdefault(name, set()).update(int(key["tick"]) for key in channel["keys"])
+            shape_counts[name] = shape_counts.get(name, 0) + 1
+        else:
+            bone_keys += len(channel["keys"])
+    require(bone_keys + sum(len(ticks) * shape_counts[name] for name, ticks in schedules.items()) <= MAX_KEYS,
+            "Common morph sampler times exceed the Blender performance key limit")
+    require(all(name in widths for name in schedules), "Facial target references an uninspected shape owner")
+    require(sum(len(ticks) * widths[name] for name, ticks in schedules.items()) <= MAX_PACKED_WEIGHTS,
+            "Packed morph sampler weights exceed the Blender performance limit")
+    result = {}
+    for name, values in schedules.items():
+        ticks = sorted(values)
+        frames = [glb.float32(tick * fps / clock["rate"]) for tick in ticks]
+        require(all(a < b for a, b in zip(frames, frames[1:])), "Distinct face keys collapse at Blender frame precision")
+        result[name] = ticks, frames
+    return result
+
+
+def write_face_actions(curves, fps, body_targets, shapes):
     import bpy
     from mathutils import Quaternion
     action = bpy.data.actions.new(CLIP)
     require(action.name == CLIP, "Actor already contains a performance clip with this name")
-    owners = set()
+    owners = {}
     mappings = []
     nodes = {obj.name: obj for obj in current_objects()}
     clock = curves["clock"]
     for channel in curves["channels"]:
-        frames = [glb.float32(int(sample["tick"]) * fps / clock["rate"]) for sample in channel["keys"]]
-        require(all(a < b for a, b in zip(frames, frames[1:])), "Distinct face keys collapse at Blender frame precision")
         target = channel["target"]
         obj = nodes.get(target["object"])
         require(obj is not None, "Facial target references an absent scene object")
@@ -382,13 +418,20 @@ def write_face_actions(curves, fps, body_targets):
                 strip = track.strips.new(previous.name, int(start), previous)
                 strip.action_slot = prior.action_slot
                 track.mute = True
-            morph.assign_typed_slot(owner, action, id_type)
-            owners.add(owner)
-        for frame, sample in zip(frames, channel["keys"], strict=True):
-            if kind == "shapeKeyWeight":
-                key.value = sample["value"]
-                morph.key_scalar(owner, key, frame, sample["value"])
-            else:
+            owners[owner] = morph.assign_typed_slot(owner, action, id_type)
+        if kind == "shapeKeyWeight":
+            ticks, frames = shapes[target["object"]]
+            source_ticks = [int(sample["tick"]) for sample in channel["keys"]]
+            source_values = [sample["value"] for sample in channel["keys"]]
+            # glTF packs one weight vector per mesh sample. Match the scalar
+            # time grids so the exporter can write the keys directly.
+            exact = dict(zip(source_ticks, source_values, strict=True))
+            weights = [exact[tick] if tick in exact else glb.scalar_at(source_ticks, source_values, tick) for tick in ticks]
+            morph.write_scalar_curve(action, owners[owner], key, frames, weights)
+        else:
+            frames = [glb.float32(int(sample["tick"]) * fps / clock["rate"]) for sample in channel["keys"]]
+            require(all(a < b for a, b in zip(frames, frames[1:])), "Distinct face keys collapse at Blender frame precision")
+            for frame, sample in zip(frames, channel["keys"], strict=True):
                 bone.rotation_mode = "QUATERNION"
                 bone.rotation_quaternion = Quaternion(target["axis"], sample["value"])
                 require(bone.keyframe_insert("rotation_quaternion", frame=frame), "Blender failed to key a facial bone")
@@ -450,7 +493,92 @@ def imported_curves(owner, action, path):
                    for curve in bag.fcurves if curve.data_path == path), key=lambda curve: curve.array_index)
 
 
-def import_actor(snapshot, document):
+def check_packed_morph_budget(document, face):
+    values = 0
+    for channel in face["channels"]:
+        if channel["target"]["path"] != "weights":
+            continue
+        sampler = glb.indexed(face["samplers"], channel["sampler"], "face sampler")
+        count = glb.indexed(document["accessors"], sampler["output"], "weight accessor").get("count")
+        require(type(count) is int and 0 < count <= MAX_PACKED_WEIGHTS - values,
+                "Packed morph sampler weights exceed the Blender performance limit")
+        values += count
+
+
+def diagnostic_samplers(document, binary, face):
+    check_packed_morph_budget(document, face)
+    grids = {}
+    for channel in face["channels"]:
+        sampler = glb.indexed(face["samplers"], channel["sampler"], "face sampler")
+        accessor = sampler["input"]
+        if accessor not in grids:
+            times = glb.track_times(document, binary, accessor)
+            grids[accessor] = times, [0.] * (len(times) - 1)
+        times, risks = grids[accessor]
+        weights = channel["target"]["path"] == "weights"
+        values = glb.accessor(document, binary, sampler["output"], "SCALAR" if weights else "VEC4")
+        if weights:
+            width, remainder = divmod(len(values), len(times))
+            require(width and not remainder, "Invalid diagnostic morph sampler width")
+            for index, begin in enumerate(range(0, len(values) - width, width)):
+                change = max(abs(values[key + width][0] - values[key][0]) for key in range(begin, begin + width))
+                risks[index] = max(risks[index], change / (MAX_WEIGHT_VERIFICATION_ERROR / 2))
+        else:
+            require(len(values) == len(times), "Invalid diagnostic quaternion sample count")
+            for index, (left, right) in enumerate(zip(values, values[1:])):
+                angle = glb.quaternion_angle(left, right)
+                # The highest angular derivative of normalized linear interpolation
+                # occurs at the midpoint of the shortest quaternion arc.
+                change = math.degrees(4 * math.tan(angle / 4))
+                risks[index] = max(risks[index], change / (MAX_ROTATION_VERIFICATION_ERROR / 2))
+    return list(grids.values())
+
+
+def diagnostic_rate(samplers, preferred, maximum_rate, maximum_frame):
+    remaining_intervals = 5_000_000
+
+    def representable(rate):
+        nonlocal remaining_intervals
+        for times, risks in samplers:
+            if times[-1] * rate > maximum_frame:
+                return False
+            start = glb.float32(times[0] * rate)
+            for (left, right), risk in zip(pairwise(times), risks, strict=True):
+                remaining_intervals -= 1
+                if remaining_intervals < 0:
+                    raise ValueError("The Blender diagnostic timebase search exceeded its interval budget")
+                end = glb.float32(right * rate)
+                span = end - start
+                midpoint = glb.float32((left + right) * rate / 2)
+                # Moving intervals need a distinct midpoint. Its time rounding
+                # can spend at most half the verification tolerance for the
+                # actual delivered weight or rotation change on this grid.
+                if span < .02 or risk and (not start < midpoint < end or abs(midpoint - (start + end) / 2) * risk > span):
+                    return False
+                start = end
+        return True
+
+    if representable(preferred):
+        return preferred
+    closest = min(right - left for times, _ in samplers for left, right in zip(times, times[1:]))
+    minimum = max(1, math.ceil(.02 / closest))
+    bound = min(maximum_rate, math.floor(maximum_frame / max(times[-1] for times, _ in samplers)))
+    # Doubling a binary32 time moves its exponent without rounding the mantissa.
+    # Try that first for closely spaced keys, followed by common delivery rates
+    # and the rest of the bounded integer range when no usual rate fits.
+    binary_rate = 1 << (minimum - 1).bit_length()
+    usual = (minimum, binary_rate, 24, 25, 30, 48, 50, 60, 90, 100, 120, 144, 180, 200, 240, bound)
+    attempted = {preferred}
+    for rate in chain(usual, range(1, bound + 1)):
+        if rate in attempted or not 1 <= rate <= bound:
+            continue
+        if representable(rate):
+            return rate
+        attempted.add(rate)
+    raise ValueError("The face clip needs a Blender diagnostic timebase outside the supported frame range or key precision")
+
+
+def import_actor(snapshot, document, binary):
     import bpy
     from io_scene_gltf2.blender.imp.blender_gltf import BlenderGlTF
     from io_scene_gltf2.io.imp.gltf2_io_gltf import glTFImporter
@@ -458,6 +586,18 @@ def import_actor(snapshot, document):
     require(not any("uri" in item for collection in ("buffers", "images") for item in document.get(collection, ())),
             "Performance GLB must embed its complete media closure")
     bpy.ops.wm.read_factory_settings(use_empty=True)
+    face = glb.animation(document, CLIP)
+    samples = diagnostic_samplers(document, binary, face)
+    scene = bpy.context.scene
+    fps = scene.render.fps / scene.render.fps_base
+    # Blender's importer updates every FCurve using its frame-space editing
+    # tolerance. Expand only this fresh diagnostic scene's frame coordinate
+    # so the same GLB seconds remain distinct after stock import.
+    verified_fps = diagnostic_rate(samples, fps, scene.render.bl_rna.properties["fps"].hard_max,
+                                   scene.bl_rna.properties["frame_end"].hard_max)
+    if verified_fps != fps:
+        scene.render.fps = verified_fps
+        scene.render.fps_base = 1
     properties = bpy.ops.import_scene.gltf.get_rna_type().properties
     keys = ("bone_shape_scale_factor", "disable_bone_shape", "export_import_convert_lighting_mode",
             "guess_original_bind_pose", "import_merge_material_slots", "import_pack_images",
@@ -519,8 +659,10 @@ def check_reimport(curves, document, binary, bindings, importer):
                     "Fresh Blender import changed the admitted shape target order")
             matched = imported_curves(owner, action, key.path_from_id("value"))
             require(len(matched) == 1, "Fresh Blender import lost a scalar face curve")
+            mids = ((offset + glb.float32(time * fps), weight)
+                    for time, weight in glb.midpoint_samples(times, channel["keys"], rate))
             weight_error = max(weight_error, max(abs(matched[0].evaluate(frame) - value)
-                                                  for frame, value in zip(frames, expected, strict=True)))
+                                                  for frame, value in chain(zip(frames, expected, strict=True), mids)))
         else:
             obj = nodes.get(target["object"])
             require(obj is not None and obj.type == "ARMATURE" and target["name"] in obj.pose.bones,
@@ -539,7 +681,7 @@ def check_reimport(curves, document, binary, bindings, importer):
                 actual = glb.normalize_quaternion([x, y, z, w])
                 rotation_error = max(rotation_error, math.degrees(glb.quaternion_angle(orientation, actual)))
         checked += 1
-    require(weight_error <= .001 and rotation_error <= .25,
+    require(weight_error <= MAX_WEIGHT_VERIFICATION_ERROR and rotation_error <= MAX_ROTATION_VERIFICATION_ERROR,
             "Fresh Blender import changed reviewed facial motion")
     return {"sampledTargets": checked, "maxWeightError": weight_error,
             "maxRotationTravelErrorDegrees": rotation_error}
@@ -647,8 +789,9 @@ def main():
             snapshot = Path(temp) / "actor.glb"
             copy_admitted(source, snapshot, job["input"]["sha256"], glb.MAX_GLB)
             gltf, binary = glb.read_glb(snapshot)
+            check_packed_morph_budget(gltf, glb.animation(gltf, CLIP))
             metrics = glb.verify(gltf, binary, curves, packet)
-            importer = import_actor(snapshot, gltf)
+            importer = import_actor(snapshot, gltf, binary)
             if plan is None:
                 metrics["reimport"] = check_reimport(curves, gltf, binary, packet, importer)
             else:
@@ -675,6 +818,7 @@ def main():
             if math.isclose(scene.render.fps_base, 1.001, rel_tol=1e-7):
                 frame_rate = {"numerator": scene.render.fps * 1000, "denominator": 1001}
             require(curves["rigFingerprint"] == identity["rigFingerprint"], "Facial curves were calibrated for a different rig")
+            shapes = shape_timelines(curves["channels"], curves["clock"], fps, identity["targets"])
             scene_inventory = admitted_scene()
             prior = {}
             body_targets = {}
@@ -692,13 +836,14 @@ def main():
                 clips.append(job["bodyClip"])
                 del base, payload
                 load_actor(source, job["input"]["sha256"], output)
-            mappings = write_face_actions(curves, fps, body_targets)
+            mappings = write_face_actions(curves, fps, body_targets, shapes)
             editable = output / "performance.blend"
             require("FINISHED" in bpy.ops.wm.save_as_mainfile(filepath=str(editable), copy=True),
                     "Failed to write editable performance")
             exported = output / "native-export.glb"
             run_export(exported, clips)
             gltf, binary = glb.read_glb(exported)
+            check_packed_morph_budget(gltf, glb.animation(gltf, CLIP))
             packet = {"schemaVersion": "bubo-performance-blender-bindings/v1", "rigFingerprint": identity["rigFingerprint"],
                       "clip": CLIP, "clock": curves["clock"], "durationSeconds": int(curves["clock"]["length"]) / curves["clock"]["rate"],
                       "frameRate": frame_rate, "scene": scene_inventory, "channels": bind_glb(gltf, mappings), **prior}

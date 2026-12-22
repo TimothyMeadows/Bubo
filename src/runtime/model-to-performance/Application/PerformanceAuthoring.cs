@@ -15,6 +15,7 @@ public sealed partial class PerformanceService
     const long ArtifactLimit = 512L * 1024 * 1024;
     const int NativeDurationSeconds = 600;
     const int NativeCurveKeyLimit = 100_000;
+    const int NativePackedWeightLimit = 2_000_000;
     const int PortableBindingLimit = 512;
     const string Clip = "PerformanceFace";
 
@@ -67,6 +68,19 @@ public sealed partial class PerformanceService
         if (curves.Clock.Length.Value > (long)curves.Clock.Rate * NativeDurationSeconds
             || curves.Channels.Sum(channel => (long)channel.Keys.Length) > NativeCurveKeyLimit)
             throw new InvalidOperationException("Blender performance profile permits at most 600 seconds and 100000 composed curve keys.");
+        var grouped = curves.Channels.Where(channel => channel.Target.Kind == "shapeKeyWeight")
+            .GroupBy(channel => channel.Target.Object, StringComparer.Ordinal);
+        var expanded = curves.Channels.Where(channel => channel.Target.Kind == "boneRotation").Sum(channel => (long)channel.Keys.Length);
+        var shapeSamples = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var group in grouped)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var times = group.SelectMany(channel => channel.Keys).Select(key => key.Tick).Distinct().LongCount();
+            expanded += times * group.LongCount();
+            if (expanded > NativeCurveKeyLimit)
+                throw new InvalidOperationException("Common morph sampler times exceed the Blender performance key limit.");
+            shapeSamples.Add(group.Key, times);
+        }
         var manifestRef = request.Manifest!;
         var rig = ReadPreparedRig(manifestRef, manifest, inputs.Rig);
         MatchPreparedRig(rig.Value, request);
@@ -83,6 +97,17 @@ public sealed partial class PerformanceService
             return VerifyBaked(manifestRef, manifest, inputs, curves, existing, cancellation);
         }
 
+        if (shapeSamples.Count != 0)
+        {
+            var inspected = PerformanceJson.Load<JsonObject>(workspace, rig.Value.Inspection, 1_048_576).Value["targets"]!.AsArray();
+            var widths = inspected.OfType<JsonObject>().Where(target => Text(target, "kind") == "shapeKeyWeight"
+                && target["exported"]?.GetValue<bool>() != false)
+                .GroupBy(target => Text(target, "object"), StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.LongCount(), StringComparer.Ordinal);
+            // glTF packs the full mesh morph width, including every unbound target.
+            if (shapeSamples.Sum(mesh => mesh.Value * widths[mesh.Key]) > NativePackedWeightLimit)
+                throw new InvalidOperationException("Packed morph sampler weights exceed the Blender performance limit.");
+        }
         var attempt = NewAttempt("bake");
         var source = rig.Value.Source;
         var executable = rig.Value.Blender;
@@ -270,6 +295,7 @@ public sealed partial class PerformanceService
             {
                 var shape = matches[0];
                 if (shape["shared"]?.GetValue<bool>() != false || shape["relative"]?.GetValue<bool>() != true
+                    || shape["exported"]?.GetValue<bool>() == false
                     || channel.Minimum < (shape["min"]?.GetValue<double>() ?? double.PositiveInfinity)
                     || channel.Maximum > (shape["max"]?.GetValue<double>() ?? double.NegativeInfinity)
                     || Math.Abs(channel.Neutral - (shape["neutral"]?.GetValue<double>() ?? double.PositiveInfinity)) > 0.00001)

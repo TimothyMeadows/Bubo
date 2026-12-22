@@ -125,7 +125,7 @@ def native_case(output, scripts, action_scripts):
                   'sourceStart':0,'sourceEnd':clip['duration'],'rate':1,'blendIn':0,'motionSha256':clip['motionSha256']})
                 cursor+=clip['duration']
             expanded.append({'id':identifier,'clip':identifier,'role':'winding-regression','duration':cursor,'steps':steps,'cues':[],'markers':[]})
-        plan={'fps':24,'rig':motion['rig'],'anchors':[],'targets':[],'actions':expanded,
+        plan={'schemaVersion':'hephaera-action-package/v1','fps':24,'rig':motion['rig'],'anchors':[],'targets':[],'actions':expanded,
           'budgets':{'maxActions':2,'maxExpandedSteps':3,'maxFrames':10000,'maxRuntimeBytes':1048576,'maxVerificationBytes':16777216}}
         glb=output/artifacts['glb'];load_scene(glb,24)
         composition.validate_source_glb(glb,motion,plan)

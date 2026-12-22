@@ -39,7 +39,7 @@ The decoder emits at most the admitted 6,000 full-size RGB frames, capped at 512
 
 Run calibration and keep the selected rig map tied to the actual Blender inspection fingerprint. A named shape key has an exact object, target, range and neutral weight. A bone mapping names one object, bone and unit local rotation axis and uses radians. Conflicting owners, changed targets or inconsistent neutral values stop authoring. The fixed Blender script closure is covered by the compiled Bubo resource catalogue. The script never runs embedded Blender code or installs anything.
 
-The native Blender profile accepts a maximum of 600 seconds and 100,000 composed curve keys. The portable binding table allows 512 entries across all primitives and bones. CPU-only composition has separate limits. `capabilities` reports the native authoring and delivery limits.
+The native Blender profile accepts a maximum of 600 seconds and 100,000 keys, including shape curves expanded to their mesh's shared time grid. The portable binding table allows 512 entries across all primitives and bones. CPU-only composition has separate limits. `capabilities` reports the native authoring and delivery limits.
 
 Keep the exact `bakeReceipt` returned by the first verified bake in the host's protected state. Register it as an input and include its original identity in a repeat bake, export, package verification, or status and validation of a completed bake. The receipt identifies both private authored artifacts and the separately verified portable copy.
 
@@ -48,6 +48,33 @@ Consecutive signed facial bone angles must differ by less than 180 degrees so th
 Use a self-contained, uncompressed, little-endian 64-bit `.blend` working copy in the Blender 2.80 through 4.5 file format. In Blender 4.5 LTS, save a separate copy with **Compress** cleared, make required linked data local, and pack eligible file-backed resources before registering the copy. Leave the approved original intact. Bubo checks the block inventory for library links before it opens the working copy, then checks the loaded scene for unpacked dependencies. Compressed, linked-library and unsupported-format inputs stop during the preflight.
 
 The master clock rate and exact tick length are explicit. Keys and audio intervals use decimal strings. Imported speech stays on its approved audio clock. In generated and hybrid modes speech owns articulation. Hybrid replaces capture articulation while eligible captured expression can be retimed with explicit anchors. Directed mode needs only authored keys. Captured mode takes an authorized normalized capture track. The `speech-animation`, `capture-retarget`, and `rig-authoring` grants bind the exact applicable input, task, purpose and expiry. The portable package carries only asset IDs, clock, target bindings and portable files. The work files and grant records remain outside it.
+
+### Calibrated expression over replacement speech
+
+When your host supports Bubo's `performance.schemaVersions.recipeExpressionResidual` capability, select `bubo-performance-recipe/v2` for a generated or hybrid clip and add `expressionResidual` to the recipe. Existing v1 recipes and portable packages keep their original wire contracts.
+
+```json
+{
+  "schemaVersion": "bubo-performance-expression-residual/v1",
+  "rules": [{
+    "channel": "smile-left",
+    "closureChannel": "lip-seal",
+    "expressionSource": "authored",
+    "maximumResidual": 0.5,
+    "closureThreshold": 0.75
+  }]
+}
+```
+
+Each rule names a distinct rig expression shape and an independent articulation shape that measures closure on the replacement speech track. Use calibrated unsigned shape weights from zero to one, positive rig gain, and a closure threshold at least 0.001 above mapped neutral. This span keeps weight rounding from turning into an abrupt change in the residual mask. Speech uses the exact master clock. Select `authored` for either mode or explicitly select a calibrated `capture` expression channel for a hybrid recipe. For hybrid v2, captured expression from unlisted channels stays out of the mix. Original capture jaw, lip and tongue articulation stays out of both the base and residual.
+
+The mapped speech value owns the base of the selected shape. A missing speech value uses rig neutral, while a measured zero uses the declared source neutral and calibrated map. The mixer multiplies the available headroom by the positive expression delta, the rule's maximum residual and the closure mask. The mask reads the delivered calibrated closure curve and reaches zero at the selected threshold. A missing closure sample suppresses the residual. Output retains closure availability changes, calibration limits, expression onset and saturation, and retimed threshold crossings. A rounded source event retains its exact value, with neighboring master samples preserving the surrounding continuous retime. Between those events, the mixer adds samples when the linear shape curve differs from the combined calculation by more than 0.00025 in normalized weight. Crossing insertion and adaptive sampling both have finite budgets.
+
+Blender authoring aligns the selected morph curves on each mesh's common key times and preserves each exact FCurve position. If the stock Blender importer cannot resolve nearby keys or their interpolation midpoints at its default rate, the fresh verification scene tests other supported frame rates while reading the same GLB seconds. It budgets midpoint rounding against the actual delivered weight or angular change in each interval. Verification reports when no tested frame grid preserves keys and moving midpoints within its frame limits or when the bounded search exhausts its interval budget.
+
+The rig inspection identifies the morph targets that Blender exports. Native bake budgets at most two million packed morph values across the face clip, using the full exported width of each animated mesh. This includes unbound targets. Blender checks that bound before export, and the GLB verifier checks declared accessor counts again before decoding values.
+
+These weights are numerical controls. Use the independently verified Blender clip and calibrated contact probes to measure physical lip contact, then check the complete take against the selected recording and gameplay view.
 
 For an optional combined body-and-face take, use the [cinematic receiving guide](engines/README.md#combined-cinematic-take) with a verified package that includes the selected body action.
 

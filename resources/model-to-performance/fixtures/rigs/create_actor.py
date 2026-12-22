@@ -28,7 +28,7 @@ def rigid_part(name, location, size, material, rig, bone):
     return obj
 
 
-def create(path, material_library=None, inactive_body=False, body_morph=False):
+def create(path, material_library=None, inactive_body=False, body_morph=False, wide_morphs=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.fps = 30
@@ -109,6 +109,11 @@ def create(path, material_library=None, inactive_body=False, body_morph=False):
                 key.data[vertex.index].co.z += .025
             elif name == "Tongue" and -.20 < z < -.145 and abs(x) < .11:
                 key.data[vertex.index].co.y -= .012
+    if wide_morphs:
+        for index in range(100):
+            extra = face.shape_key_add(name=f"UnboundFixture{index:03d}")
+            extra.data[0].co.z += .001 * (index + 1)
+        face.shape_key_add(name="MutedFixture").mute = True
     # Keep one nonzero rest value and visibly different left/right eye scales.
     face.data.shape_keys.key_blocks["BlinkLeft"].value = .075
     eyelash = rigid_part("Eyelash", (.115, -.22, 1.65), (.05, .01, .015), iris, rig, "Head")
@@ -184,5 +189,6 @@ if __name__ == "__main__":
     parser.add_argument("--material-library", type=Path)
     parser.add_argument("--inactive-body", action="store_true")
     parser.add_argument("--body-morph", action="store_true")
+    parser.add_argument("--wide-morphs", action="store_true")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    create(args.output, args.material_library, args.inactive_body, args.body_morph)
+    create(args.output, args.material_library, args.inactive_body, args.body_morph, args.wide_morphs)

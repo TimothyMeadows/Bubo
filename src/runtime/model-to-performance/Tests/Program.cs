@@ -209,6 +209,7 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400
 PerformanceLiveTests.Run(Check, Reject);
 await DirectoryMoveTests.Run(Check);
 RigPublicationTests.Run(Check, Reject);
+ExpressionResidualTests.Run(Check, Reject);
 await Audio2FaceRegistrationTests.Run(Check);
 await GnmDispatchFixtures.Run(Check);
 PreparedCaptureFixtures.Run(Check, Reject);

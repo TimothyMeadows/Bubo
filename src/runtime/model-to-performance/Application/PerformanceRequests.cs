@@ -57,6 +57,16 @@ internal static partial class PerformanceRequests
             throw new InvalidOperationException("GNM registration uses installation-declared notices and must omit the request notices field.");
     }
 
+    internal static void ValidateRecipeShape(JsonElement recipe)
+    {
+        if (recipe.ValueKind != JsonValueKind.Object) throw new InvalidOperationException("A recipe must be an object.");
+        var extended = recipe.TryGetProperty("schemaVersion", out var version)
+            && version.ValueKind == JsonValueKind.String && version.GetString() == Mixer.RecipeV2;
+        var hasProfile = recipe.TryGetProperty("expressionResidual", out var profile);
+        if (extended != hasProfile || hasProfile && profile.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("Only a v2 recipe can declare an expression residual profile, and it must be an object.");
+    }
+
     internal static void Validate(PerformanceRequest request, string operation)
     {
         if (request.SchemaVersion != "bubo-performance-request/v1" || request.Operation != operation

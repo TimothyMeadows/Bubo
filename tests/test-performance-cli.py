@@ -4,9 +4,11 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 
@@ -17,7 +19,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, default=ROOT / "artifacts/bubo/bubo.dll")
     parser.add_argument("--blender", type=Path, help="Run the protected synthetic fixture on an exact Blender 4.5 LTS executable.")
+    parser.add_argument("--validate-schema", action="store_true", help="Validate residual recipes with installed jsonschema.")
     options = parser.parse_args()
+    validator = None
+    if options.validate_schema:
+        from jsonschema import Draft202012Validator
+
+        schema = json.loads((ROOT / "resources/model-to-performance/schemas/contracts.schema.json").read_bytes())
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
     cli = options.cli.resolve()
     command = ["dotnet", str(cli)] if cli.suffix == ".dll" else [str(cli)]
     assert cli.is_file(), "Build the CLI explicitly first."
@@ -41,8 +51,12 @@ def main():
     assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression", "gnm-head", "gnm-prediction"}
     assert not any(backend[key] for backend in capability["performance"]["backends"] for key in ("qualified", "installed", "verified", "smokeTested"))
     assert {"compose", "speech", "poses", "capture", "contact-timing", "prepare-rig-copy"} <= set(capability["performance"]["operations"])
-    assert capability["performance"]["schemaVersions"]["contactTiming"] == "bubo-performance-contact-timing/v1"
-    assert capability["performance"]["schemaVersions"]["rigPreparation"] == "bubo-performance-rig-preparation/v1"
+    versions = capability["performance"]["schemaVersions"]
+    assert versions["contactTiming"] == "bubo-performance-contact-timing/v1"
+    assert versions["rigPreparation"] == "bubo-performance-rig-preparation/v1"
+    assert versions["recipe"] == "bubo-performance-recipe/v1"
+    assert versions["recipeExpressionResidual"] == "bubo-performance-recipe/v2"
+    assert versions["expressionResidual"] == "bubo-performance-expression-residual/v1"
     assert run("capabilities", "--api-version", "1", expected="Explicit --api-version 2")["apiVersion"] == 2
 
     parent = ROOT / ".bubo/performance-cli"
@@ -141,6 +155,10 @@ def main():
         composed = invoke("compose", manifest=manifest)
         assert invoke("compose", manifest=manifest) == composed
         assert ref(manifest["path"]) == manifest and ref(composed["curves"]["path"]) == composed["curves"]
+        # Exact directed curve identities measured on Bubo 896dcaf using each serializer line ending.
+        v1_digest = {"\r\n": "5b9405592a91d2aee324f60b6da831b07c027111ef990fbd277778e8d93b5fc4",
+                     "\n": "2fa9555a7930fcbc55e9734d3aea07c83c20bd6b9deef085656836ba9fa3cf29"}
+        assert composed["curves"]["sha256"] == v1_digest[os.linesep]
         curves_file = project / composed["curves"]["path"]
         curves = json.loads(curves_file.read_bytes())
         assert curves["schemaVersion"] == "bubo-performance-curves/v1"
@@ -184,6 +202,8 @@ def main():
                rigReview=track, expected="Blender performance profile permits at most 600 seconds")
         assert not (project / "stage").exists(), "An oversized CPU-only recipe must not start a Blender attempt."
         print("PASS: protected performance CLI, immutable directed composition, and revision identity.")
+        residual_fixture(project, version + "-residual", "c" * 64, admit, save, invoke, validator=validator)
+        expanded_morph_preflight(project, version + "-expanded", cli, admit, save, invoke)
 
         if options.blender is not None:
             native_fixture(options.blender.resolve(), project, context, references, admit, save, ref, invoke)
@@ -241,6 +261,172 @@ def gnm_producer_admission(project, context, policy, clock, admit, save, invoke)
         print("PASS: protected GNM CLI rejects explicit null registration notices and mapper or channel-order substitutions.")
     finally:
         context.update(original_context)
+
+
+def residual_fixture(project, output, fingerprint, admit, save, invoke, *, source=None, blender=None, rig_grant=None, validator=None):
+    prefix = "inputs/residual" if blender is None else "native-inputs/residual"
+    clock = {"rate": 24000, "length": "24000"}
+
+    def channel(identity, points):
+        return {"id": identity, "neutral": 0, "keys": [{"tick": str(tick), "value": value} for tick, value in points]}
+
+    def track(name, kind, channels):
+        return admit(save(f"{prefix}/{name}.json", {
+            "schemaVersion": "bubo-face-track/v1", "kind": kind, "clock": clock, "channels": channels}))
+
+    def grant(name, item, scope):
+        return admit(save(f"{prefix}/{name}-grant.json", {
+            "schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture", "purpose": "model-to-performance",
+            "scope": scope, "source": item, "authorized": True,
+            "expiresAt": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}),
+            "consent" if scope == "capture-retarget" else "rights")
+
+    rig = admit(save(prefix + "/rig.json", {
+        "schemaVersion": "bubo-face-rig/v1", "rigFingerprint": fingerprint,
+        "channels": [
+            {"id": identity, "region": region, "target": {"kind": "shapeKeyWeight", "object": "SmithFace", "name": shape},
+             "neutral": 0, "minimum": 0, "maximum": 1}
+            for identity, region, shape in [("smile-left", "expression", "CornerLeft"), ("lip-seal", "articulation", "LipSeal"),
+                                            ("blink-right", "upper-face", "BlinkRight")]]}))
+    articulation = channel("lip-seal", [(0, 0), (200, .5), (400, 0), (500, 0), (501, 1), (502, 0),
+                                        (1000, 0), (1400, .75), (24000, .75)])
+    speech = track("speech", "speech", [articulation, channel("smile-left", [(0, .25), (502, .25), (1000, 0),
+                                                                             (1400, 1), (24000, 1)])])
+    authored = track("authored", "authored", [channel("smile-left", [(0, .25), (333, .75), (24000, .75)]),
+                                              channel("blink-right", [(0, 0), (1133, .8), (24000, 0)])])
+    options = {"schemaVersion": "bubo-performance-recipe/v2", "mode": "generated", "rig": rig, "clock": clock,
+               "frameRate": {"numerator": 60, "denominator": 1},
+               "sources": [{"track": speech, "authorization": grant("speech", speech, "speech-animation")}, {"track": authored}],
+               "expressionResidual": {"schemaVersion": "bubo-performance-expression-residual/v1", "rules": [
+                   {"channel": "smile-left", "closureChannel": "lip-seal", "expressionSource": "authored",
+                    "maximumResidual": .5, "closureThreshold": .75}]}}
+    recipe = admit(save(prefix + "/recipe.json", options))
+    if validator is not None:
+        validator.validate(options)
+        capture_policy = {**options["expressionResidual"], "rules": [
+            {**options["expressionResidual"]["rules"][0], "expressionSource": "capture"}]}
+        assert not validator.is_valid({**options, "expressionResidual": capture_policy})
+        validator.validate({**options, "mode": "hybrid", "expressionResidual": capture_policy})
+        print("PASS: residual JSON schema accepts authored generation and restricts captured residuals to hybrid.")
+    if blender is None:
+        legacy = admit(save(prefix + "/invalid-legacy.json", {**options, "schemaVersion": "bubo-performance-recipe/v1",
+                                                               "expressionResidual": None}))
+        invoke("init", output=output, recipe=legacy, expected="Only a v2 recipe can declare")
+        capture = track("capture", "capture", [articulation])
+        swapped = admit(save(prefix + "/substituted-speech.json", {
+            **options, "sources": [{"track": capture, "authorization": grant("capture", capture, "capture-retarget")},
+                                   {"track": authored}]}))
+        invoke("init", output=output, recipe=swapped, expected="do not satisfy the explicit mode")
+        assert not (project / output).exists(), "Ineligible speech inputs must not reserve a version."
+    manifest = admit(invoke("init", output=output, recipe=recipe)["manifest"])
+    composed = invoke("compose", manifest=manifest)
+    assert invoke("validate", manifest=manifest) == composed
+    curves = json.loads((project / composed["curves"]["path"]).read_bytes())
+    smile = {key["tick"]: key["value"] for key in curves["channels"][0]["keys"]}
+    assert smile["500"] == smile["502"] == .53125 and smile["501"] == .25
+    assert abs(smile["333"] - (.25 + .75 * .75 * .5 * (1 - .1675 / .75))) < 1e-12
+    assert abs(smile["1200"] - .59375) < 1e-12
+    if blender is None:
+        print("PASS: protected v2 recipe opt-in, isolated closure and deterministic exact v1 compatibility.")
+        return
+
+    args = {"manifest": manifest, "source": source, "blender": str(blender), "authorization": rig_grant}
+    prepared = invoke("prepare-rig", **args)
+    inspection = prepared["inspection"]["sha256"]
+    reviewer = "fixture-residual-review"
+    review = admit(save(prefix + "/review.json", {
+        "kind": "rig", "human": False, "decision": "approved", "reviewer": reviewer, "fingerprint": inspection,
+        "reason": "Synthetic review fixture for protected numerical rig control round trip.",
+        "modelReview": {"schemaVersion": "hephaera-model-review/v1", "subject": "rig/" + inspection, "summary": "Fixture.",
+                        "reviewer": {"id": reviewer, "mode": "higher-effort", "model": "fixture", "effort": "high"},
+                        "workers": [{"id": "fixture-author", "model": "fixture", "effort": "medium"}],
+                        "verdict": "pass", "findings": []}}), "review")
+    baked = invoke("bake", **args, rigReview=review, bodyClip="ForgeIdle",
+                   audio={"assetId": "synthetic-residual", "playableStart": "0", "playableEnd": "24000"})
+    verification = json.loads((project / baked["verification"]["path"]).read_bytes())
+    package = json.loads((project / baked["package"]["path"]).read_bytes())
+    assert verification["freshImport"] and verification["metrics"]["bodyPreserved"] and verification["curves"] == composed["curves"]
+    assert verification["metrics"]["reimport"]["maxWeightError"] <= .001
+    assert package["schemaVersion"] == "hephaera-performance-package/v1"
+    assert {row["id"] for row in package["channels"]} == {"smile-left", "lip-seal", "blink-right"}
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ROOT / "resources/model-to-performance/blender"))
+    from performance_glb import animation, encoded_times, read_glb, track, weight_binding
+
+    document, binary = read_glb(project / baked["package"]["path"].rsplit("/", 1)[0] / package["glb"]["path"])
+    clip = animation(document, package["clip"])
+    seal = next(channel for channel in package["channels"] if channel["id"] == "lip-seal")
+    sample = next(channel for channel in clip["channels"] if channel["target"] == {"node": seal["node"], "path": "weights"})
+    times, vectors, interpolation = track(document, binary, clip, sample)
+    weights = [value[0] for value in vectors[seal["targetIndex"]::weight_binding(document, seal)]]
+    assert interpolation == "LINEAR"
+    for tick, expectation in ((200, .5), (333, .1675), (400, 0), (501, 1)):
+        expected_time = encoded_times([{"tick": str(tick)}], clock["rate"])[0]
+        index = min(range(len(times)), key=lambda offset: abs(times[offset] - expected_time))
+        assert abs(times[index] - expected_time) < 1e-8 and abs(weights[index] - expectation) < 1e-6
+    smile_binding = next(channel for channel in package["channels"] if channel["id"] == "smile-left")
+    expected_time = encoded_times([{"tick": "1133"}], clock["rate"])[0]
+    inserted = min(range(len(times)), key=lambda offset: abs(times[offset] - expected_time))
+    progress = 133 / 400
+    expectation = progress + .375 * (1 - progress) ** 2
+    measured = vectors[inserted * weight_binding(document, smile_binding) + smile_binding["targetIndex"]][0]
+    assert abs(times[inserted] - expected_time) < 1e-8 and abs(measured - expectation) < .000251
+    assert invoke("verify-package", manifest=manifest, bakeReceipt=admit(baked["bakeReceipt"])) == baked
+    print("PASS: Blender 4.5 baked and independently reread the exact v2 expression controls and preserved body clip.")
+
+def expanded_morph_preflight(project, output, cli, admit, save, invoke):
+    clock = {"rate": 1000, "length": "600000"}
+    variants = [(f"shape-{index}", f"Shape{index}") for index in (1, 2)]
+    rig = admit(save("inputs/expanded-rig.json", {"schemaVersion": "bubo-face-rig/v1", "rigFingerprint": "b" * 64,
+                     "channels": [{"id": identity, "region": "expression", "neutral": 0, "minimum": 0, "maximum": 1,
+                                   "target": {"kind": "shapeKeyWeight", "object": "Face", "name": shape}}
+                                  for identity, shape in variants]}))
+    track = admit(save("inputs/expanded-track.json", {"schemaVersion": "bubo-face-track/v1", "kind": "authored", "clock": clock,
+                       "channels": [{"id": "shape-1", "neutral": 0, "keys": [{"tick": str(tick), "value": 0}
+                                     for tick in range(60001)]}, {"id": "shape-2", "neutral": 0,
+                                     "keys": [{"tick": "0", "value": 0}]}]}))
+    recipe = admit(save("inputs/expanded-recipe.json", {"schemaVersion": "bubo-performance-recipe/v1", "mode": "directed",
+                        "clock": clock, "frameRate": {"numerator": 1, "denominator": 1}, "rig": rig, "sources": [{"track": track}]}))
+    manifest = admit(invoke("init", output=output, recipe=recipe)["manifest"])
+    invoke("bake", manifest=manifest, source=track, blender=str(cli), authorization=track, rigReview=track,
+           expected="Common morph sampler times exceed the Blender performance key limit")
+    assert not (project / "stage").exists(), "Expanded shape sampling must stop before Blender staging or launch."
+    print("PASS: protected CPU admission rejects an oversized shared shape time grid before Blender.")
+
+
+def wide_morph_preflight(project, prefix, output, blender, execute, refs, admit, save, invoke, review):
+    source_path = prefix + "/wide-smith.blend"
+    execute("fixtures/rigs/create_actor.py", "--output", project / source_path, "--wide-morphs")
+    source = admit(refs(source_path))
+    inspection_dir = prefix + "/wide-inspection"
+    job = save(prefix + "/wide-inspect.json", {"schemaVersion": "bubo-performance-blender-job/v1", "operation": "inspect",
+                                              "root": str(project), "input": source, "outputDir": inspection_dir})
+    execute("blender/performance.py", "--job", project / job["path"])
+    inspection = json.loads((project / inspection_dir / "inspection.json").read_bytes())
+    assert sum(item["kind"] == "shapeKeyWeight" and item["object"] == "SmithFace" and item["exported"]
+               for item in inspection["targets"]) >= 100
+    assert not next(item for item in inspection["targets"] if item["name"] == "MutedFixture")["exported"]
+    rig = admit(save(prefix + "/wide-rig.json", {"schemaVersion": "bubo-face-rig/v1", "rigFingerprint": inspection["rigFingerprint"],
+        "channels": [{"id": "blink.right", "region": "upper-face", "target": {"kind": "shapeKeyWeight", "object": "SmithFace",
+                         "name": "BlinkRight"}, "neutral": 0, "minimum": 0, "maximum": 1}]}))
+    clock = {"rate": 24000, "length": "60000"}
+    track = admit(save(prefix + "/wide-track.json", {"schemaVersion": "bubo-face-track/v1", "kind": "authored", "clock": clock,
+        "channels": [{"id": "blink.right", "neutral": 0, "keys": [{"tick": str(tick), "value": 0} for tick in range(60_001)]}]}))
+    recipe = admit(save(prefix + "/wide-recipe.json", {"schemaVersion": "bubo-performance-recipe/v1", "mode": "directed", "rig": rig,
+                       "clock": clock, "frameRate": {"numerator": 60, "denominator": 1}, "sources": [{"track": track}]}))
+    grant = admit(save(prefix + "/wide-rights.json", {"schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture",
+        "purpose": "model-to-performance", "scope": "rig-authoring", "source": source, "authorized": True,
+        "expiresAt": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}), "rights")
+    manifest = admit(invoke("init", output=output, recipe=recipe)["manifest"])
+    args = {"manifest": manifest, "source": source, "blender": str(blender), "authorization": grant}
+    prepared = invoke("prepare-rig", **args)
+    accepted = admit(save(prefix + "/wide-review.json", {**review, "fingerprint": prepared["inspection"]["sha256"],
+        "modelReview": {**review["modelReview"], "subject": prepared["review"]["subject"]}}), "review")
+    invoke("compose", manifest=manifest)
+    before = set((project / "native-staging").iterdir())
+    invoke("bake", **args, rigReview=accepted, expected="Packed morph sampler weights exceed the Blender performance limit")
+    assert set((project / "native-staging").iterdir()) == before, "Packed preflight must precede any Blender bake launch."
+    print("PASS: a real rig with unbound morphs is inspected and its packed export rejected before Blender bake.")
 
 
 def native_fixture(blender, project, context, references, admit, save, ref, invoke):
@@ -439,6 +625,13 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
         stream.write(b"tamper")
     invoke("verify-package", **exact_bake, expected="Performance artifact changed")
     print("PASS: protected Blender 4.5 inspect/bake/re-import, preserved body, and independently reverified portable output.")
+    residual_output = state + "-residual"
+    context["roots"]["state"] = residual_output
+    residual_fixture(project, residual_output, inspection["rigFingerprint"], admit, save, invoke,
+                     source=source, blender=blender, rig_grant=authorized)
+    wide_output = state + "-wide"
+    context["roots"]["state"] = wide_output
+    wide_morph_preflight(project, prefix, wide_output, blender, execute, ref, admit, save, invoke, review)
 
 
 def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_bake, admit, save, ref, invoke):

@@ -36,8 +36,12 @@ public sealed record TrackChannel(string Id, double Neutral, TrackKey[] Keys);
 public sealed record Track(string SchemaVersion, string Kind, Clock Clock, TrackChannel[] Channels);
 public sealed record TimeAnchor(Tick DestinationTick, Tick SourceTick);
 public sealed record SourceBinding(FileIdentity Track, TimeAnchor[]? TimeMap = null, FileIdentity? Authorization = null);
+public sealed record ExpressionResidualRule(string Channel, string ClosureChannel, string ExpressionSource,
+    double MaximumResidual, double ClosureThreshold);
+public sealed record ExpressionResidualProfile(string SchemaVersion, ExpressionResidualRule[] Rules);
 public sealed record Recipe(string SchemaVersion, string Mode, FileIdentity Rig, Clock Clock,
-    FrameRate FrameRate, SourceBinding[] Sources);
+    FrameRate FrameRate, SourceBinding[] Sources,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ExpressionResidualProfile? ExpressionResidual = null);
 public sealed record CurveKey(Tick Tick, double Value);
 public sealed record CurveChannel(string Id, Target Target, double Neutral, CurveKey[] Keys);
 public sealed record Curves(string SchemaVersion, string RigFingerprint, Clock Clock, CurveChannel[] Channels);

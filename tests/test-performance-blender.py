@@ -21,7 +21,8 @@ SCRIPTS = RESOURCES / "blender"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SCRIPTS))
 
-from performance_glb import (CLIP, axis_quaternion, compare_keyframes, encoded_times, quaternion_product, read_glb,
+from performance import diagnostic_rate, diagnostic_samplers
+from performance_glb import (CLIP, axis_quaternion, compare_keyframes, encoded_times, float32, quaternion_product, read_glb,
                              verify, write_glb)
 from rig_preparation import maximum_distance
 
@@ -79,6 +80,62 @@ class PortableVerification(unittest.TestCase):
                                        "node": 0, "primitive": primitive, "targetIndex": 0,
                                        "name": "BlinkLeft", "neutral": .075, "min": 0., "max": 1.}
                                       for primitive in (0, 1)]}
+
+    def test_diagnostic_rate_rejects_close_long_clip_keys_without_representable_midpoints(self):
+        times = [float32(tick / 24000) for tick in (0, 9600002, 9600003, 9600004, 9600400)]
+        obsolete = [float32(time * 656) for time in times]
+        self.assertEqual(obsolete[2], obsolete[3])
+        with self.assertRaisesRegex(ValueError, "outside the supported frame range or key precision"):
+            diagnostic_rate([(times, [2000.] * 4)], 24, 32767, 1_048_574)
+
+    def test_diagnostic_rate_preserves_linear_midpoint_on_long_clip(self):
+        times = [0, float32(9600000 / 24000), float32(9600003 / 24000)]
+
+        def fraction(rate):
+            left, right = [float32(time * rate) for time in times[-2:]]
+            midpoint = float32(sum(times[-2:]) * rate / 2)
+            return (midpoint - left) / (right - left)
+
+        self.assertAlmostEqual(fraction(164), 1 / 3)
+        samplers = [(times, [2000.] * 2), ([0, 1, 400], [2000.] * 2)]
+        rate = diagnostic_rate(samplers, 24, 32767, 1_048_574)
+        self.assertEqual(rate, 256)
+        self.assertEqual(fraction(rate), .5)
+        with self.assertRaisesRegex(ValueError, "outside the supported frame range or key precision"):
+            diagnostic_rate(samplers, 24, 32767, 4_000)
+
+    def test_dense_sixty_hertz_sampler_can_select_a_standard_diagnostic_rate(self):
+        times = [float32(frame / 60) for frame in range(24 * 60 + 1)]
+        samplers = [(times, [20000.] * (len(times) - 1)), ([0, 1, 24], [20000.] * 2)]
+        self.assertEqual(diagnostic_rate(samplers, 24, 32767, 1_048_574), 30)
+
+    def test_fractional_morph_sampler_accounts_for_actual_delivered_weight_changes(self):
+        times = [float32(frame * 1001 / 24000) for frame in range(7201)]
+        weights = [float32(.1) if frame % 2 else 0. for frame in range(len(times))]
+        packed = struct.pack(f"<{len(times) * 2}f", *times, *weights)
+        for index in (0, 1):
+            self.document["bufferViews"][index].update(byteOffset=index * len(times) * 4, byteLength=len(times) * 4)
+            self.document["accessors"][index]["count"] = len(times)
+        samplers = diagnostic_samplers(self.document, packed, self.document["animations"][0])
+        self.assertEqual(diagnostic_rate(samplers, 24, 32767, 1_048_574), 24)
+        errors = []
+        for left, right in zip(times, times[1:]):
+            start, end, midpoint = float32(left * 24), float32(right * 24), float32((left + right) * 12)
+            errors.append(abs((midpoint - start) / (end - start) - .5) * .1)
+        self.assertGreater(max(errors), .000005)
+        self.assertLess(max(errors), .0005)
+
+    def test_oversize_packed_morph_rows_fail_before_decoding_accessors(self):
+        self.document["accessors"][1]["count"] = 2_000_001
+        with self.assertRaisesRegex(ValueError, "Packed morph sampler weights exceed"):
+            diagnostic_samplers(self.document, b"", self.document["animations"][0])
+
+    def test_mismatched_shape_times_require_the_interpolated_weight(self):
+        keys = [{"tick": str(tick), "value": value} for tick, value in [(0, 0), (200, .5), (400, 0)]]
+        times = encoded_times([{"tick": str(tick)} for tick in (0, 200, 333, 400)], 24_000)
+        self.assertLess(compare_keyframes(times, [0, .5, .1675, 0], keys, 24_000, .001), .001)
+        with self.assertRaisesRegex(ValueError, "changed a declared facial weight"):
+            compare_keyframes(times, [0, .5, 0, 0], keys, 24_000, .001)
 
     def check_clip(self):
         return verify(self.document, self.binary, self.curves, self.bindings)
@@ -283,6 +340,7 @@ def native_fixture(blender):
         reported_frame_rate = reported_frame_rate["numerator"] / reported_frame_rate["denominator"]
     assert abs(reported_frame_rate - 30000 / 1001) < 1e-5
 
+    long_clip_midpoint(work, baked, authored, report, stage, write, ref)
     cinematic_fixture(work, baked, source_id, run, write, ref, report)
 
     conflicting = copy.deepcopy(authored["channels"][-1])
@@ -308,6 +366,37 @@ def native_fixture(blender):
     stage("bake", body_morph, attempt="conflicting-morph", error="already owns a facial morph node",
           curves=ref(write("morph-conflict.json", fixture_curves(morph_rig))), bodyClip="ForgeIdle")
     print("PASS: actual Blender 4.5 independent directed pose round trip with two face primitives and prior body clip.", flush=True)
+
+
+def long_clip_midpoint(work, baked, authored, bindings, stage, write, ref):
+    document, binary = read_glb(baked / "performance.glb")
+    ticks = ["0", "9600000", "9600003"]
+    times = [float32(int(tick) / 24_000) for tick in ticks]
+    assert len(binary) % 4 == 0
+    replacement = struct.pack("<3f", *times)
+    view = len(document["bufferViews"])
+    document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(replacement)})
+    accessor = len(document["accessors"])
+    document["accessors"].append({"bufferView": view, "componentType": 5126, "count": 3,
+                                  "type": "SCALAR", "min": [0], "max": times[-1:]})
+    document["buffers"][0]["byteLength"] = len(binary) + len(replacement)
+    face = next(animation for animation in document["animations"] if animation["name"] == CLIP)
+    for sampler in face["samplers"]:
+        sampler["input"] = accessor
+
+    curves = copy.deepcopy(authored)
+    curves["clock"]["length"] = ticks[-1]
+    for channel in curves["channels"]:
+        for key, tick in zip(channel["keys"], ticks, strict=True):
+            key["tick"] = tick
+    binding = {**bindings, "clock": curves["clock"], "durationSeconds": int(ticks[-1]) / 24_000}
+    clip_path = work / "long-midpoint.glb"
+    write_glb(clip_path, document, bytes(binary) + replacement)
+    stage("verify", clip_path, attempt="long-midpoint", curves=ref(write("long-curves.json", curves)),
+          authored=ref(write("long-bindings.json", binding)))
+    result = json.loads((work / "long-midpoint/verification.json").read_bytes())
+    assert result["freshImport"] and result["metrics"]["maxWeightError"] <= .001
+    assert result["metrics"]["bodyPreserved"]
 
 
 def cinematic_fixture(work, baked, source_id, run, write, ref, bindings):
