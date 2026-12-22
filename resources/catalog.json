@@ -136,7 +136,7 @@
     "resources/model-to-animation/recipes/README.md": "429ab1d703ebf14a1fd11d5b6c98caee6687f5de2e9f3c2ea4a5cd2dbac8ea03",
     "resources/model-to-animation/recipes/rigid-ship.example.json": "e328ea1045551f8b8ad023c5a066ed39780fd5029c432b2aaee36d21bec56d7e",
     "resources/model-to-performance/audio2face/CMakeLists.txt": "724c596ea4e21878e53c5254e23750da21b32f6a6d259981b65a26574b2f2c75",
-    "resources/model-to-performance/audio2face/README.md": "d851ed92eae80bf7c3aff1009fc8b7f93ea7e7163b6a25199c47a1c210c6a4d8",
+    "resources/model-to-performance/audio2face/README.md": "2fa5f2b6f032f89cd7b561ed5e9067620739fd1c122afa230273b88b01a6703a",
     "resources/model-to-performance/audio2face/linux_crypto_identity.h": "bdd35db0b67602d4bc3fbde955261637df2d008da2cbc6a0123fb13436eb0f19",
     "resources/model-to-performance/audio2face/pcm_packet.h": "3513136e85b1e2a89a5faf21bde8cce8bdb401067656582d0ab81471cb8bf9ec",
     "resources/model-to-performance/audio2face/stream_packets.h": "ba792a2ebc75edabbce1159f5e0b5a8f816a66e82a672a3d168519f3d73245b2",

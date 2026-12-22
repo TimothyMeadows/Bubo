@@ -89,6 +89,10 @@ REF_FIELDS = {"path", "sha256"}
 MAX_JSON = 64 * 1024 * 1024
 MAX_ASSET = 8 * 1024 * 1024 * 1024
 MAX_CALLBACK_BYTES = 8 * 1024 * 1024
+CONDITIONING_PROFILE = "audio2emotion-v2.2"
+CONDITIONING_RELEASE = "ce1358310179ed7f6b6ea63fe4fa9de5694c1b87"
+CONDITIONING_NETWORK = "92eab06c234b78ee3d5efe4762d0ac198cf39e085f942fe8e1065120e3d411b7"
+CONDITIONING_FILES = {"LICENSE", "model.json", "model_config.json", "network_info.json", "network.onnx", "network.trt"}
 
 
 class NotRun(ValueError):
@@ -524,7 +528,46 @@ def provider_policies(context):
     return references
 
 
-def provider_authority(root, case, selection, context, installation, *, guard=None):
+def conditioning_input(root, selection, context, installation, *, guard=None, observe=None):
+    choice = selection.get("conditioning")
+    if choice is None:
+        return None
+    require(context is not None and isinstance(choice, dict) and set(choice) == {"profile", "installation", "terms"}
+            and choice["profile"] == CONDITIONING_PROFILE,
+            "Speech qualification requires the exact opted-in internal conditioning profile.")
+    reference = file_ref(choice["installation"])
+    require_provider_reference(context, reference, "input")
+    require(not reference["path"].lower().endswith(".wav"), "A WAV cannot be a conditioning installation descriptor.")
+    installed, _ = document(root, reference, 1_048_576, guard=guard, observe=observe)
+    tool = installed["toolRoot"]
+    project_path(root, tool)
+    conditioned_root, speech_root = [tuple(os.path.normcase(part) for part in PurePosixPath(name).parts)
+                                     for name in (tool, installation["toolRoot"])]
+    require(conditioned_root != speech_root[:len(conditioned_root)] and speech_root != conditioned_root[:len(speech_root)],
+            "Internal conditioning requires a separate closed tool root.")
+    inventory = installed["files"]
+    require(isinstance(inventory, list) and len(inventory) == len(CONDITIONING_FILES)
+            and {file_ref(item)["path"] for item in inventory} == {tool + "/" + name for name in CONDITIONING_FILES},
+            "Internal conditioning needs its exact closed installation inventory.")
+    require(installed.get("schemaVersion") == "bubo-audio2emotion-installation/v1"
+            and installed.get("releaseRevision") == CONDITIONING_RELEASE
+            and installed.get("sdkRevision") == installation["sdkRevision"] and installed.get("target") == installation["target"]
+            and installed["model"]["path"] == tool + "/model.json" and installed["license"]["path"] == tool + "/LICENSE"
+            and installed["sourceNetwork"] == {"path": tool + "/network.onnx", "sha256": CONDITIONING_NETWORK}
+            and all(installed[field] in inventory for field in ("model", "license", "sourceNetwork")),
+            "The conditioning installation differs from the exact pinned release, network or local inventory.")
+    return installed
+
+
+def verify_conditioning_receipt(receipt, selection, installed):
+    expected = None if installed is None else {
+        **selection["conditioning"], "releaseRevision": CONDITIONING_RELEASE,
+        "model": installed["model"], "sourceNetwork": installed["sourceNetwork"]}
+    require(receipt.get("conditioning") == expected,
+            "The speech receipt does not bind the exact opted-in conditioning evidence.")
+
+
+def provider_authority(root, case, selection, context, installation, *, guard=None, conditioning=None):
     def authority(reference, kind):
         require_provider_reference(context, reference, kind)
         require(not reference["path"].lower().endswith(".wav"), "A WAV cannot be an authority descriptor.")
@@ -565,6 +608,19 @@ def provider_authority(root, case, selection, context, installation, *, guard=No
                 and terms.get("sharedState") == context["roots"]["mediaState"],
                 "GNM terms differ from the exact backend and shared media state.")
     deadline = min(grant_expires, terms_expire)
+    if speech and selection.get("conditioning") is not None:
+        require(conditioning is not None, "Speech qualification is missing its registered conditioning installation.")
+        choice = selection["conditioning"]
+        conditioned_terms, conditioned_expiry = authority(choice["terms"], "rights")
+        require(conditioned_terms.get("schemaVersion") == "bubo-audio2emotion-terms/v1"
+                and conditioned_terms.get("purpose") == "offline-audio2face-internal-conditioning"
+                and conditioned_terms.get("releaseRevision") == CONDITIONING_RELEASE
+                and conditioned_terms.get("installation") == selection["installation"]
+                and conditioned_terms.get("conditioningInstallation") == choice["installation"]
+                and all(conditioned_terms.get(key) == conditioning[key] for key in ("model", "sourceNetwork", "license"))
+                and all(conditioned_terms.get(key) == selection[key] for key in ("wav", "playableStart", "playableEnd")),
+                "Current conditioning terms must bind the exact selected model, license and playable take.")
+        deadline = min(deadline, conditioned_expiry)
     require(datetime.now(timezone.utc) < deadline,
             "Provider authority expired before protected media verification.")
     return grant, deadline
@@ -598,10 +654,15 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         check_dispatch()
 
     installation, _ = document(root, selection["installation"], 8_388_608, observe=track, guard=guard)
+    conditioning = conditioning_input(root, selection, context, installation, guard=guard, observe=track) if speech else None
+
     def verify_authority():
         if check_dispatch:
             check_dispatch()
-        return provider_authority(root, case, selection, context, installation, guard=guard)
+        if conditioning is not None:
+            require(conditioning_input(root, selection, context, installation, guard=guard, observe=track) == conditioning,
+                    "The retained conditioning installation changed.")
+        return provider_authority(root, case, selection, context, installation, guard=guard, conditioning=conditioning)
 
     grant, _ = verify_authority() if context is not None else (None, None)
     def verify_private_read():
@@ -627,8 +688,15 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
     inventory = installation["files"]
     require(isinstance(inventory, list) and 0 < len(inventory) <= (256 if speech else 32_768),
             "The selected provider inventory must be bounded.")
-    snapshot = tool_inventory(root, installation["toolRoot"], inventory, roots, speech) if rehash else None
-    before = snapshot() if snapshot else None
+    primary_snapshot = tool_inventory(root, installation["toolRoot"], inventory, roots, speech) if rehash else None
+    conditioning_snapshot = (tool_inventory(root, conditioning["toolRoot"], conditioning["files"], roots, True)
+                             if rehash and conditioning is not None else None)
+
+    def snapshot():
+        primary = primary_snapshot()
+        return primary | conditioning_snapshot() if conditioning_snapshot is not None else primary
+
+    before = snapshot() if rehash else None
 
     def verify_protected_read():
         deadline = verify_private_read() if context is not None else None
@@ -643,6 +711,9 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
 
     files = [(selection[key], 65_536, 1) for key in ("terms", "authorization")]
     files.extend((item, MAX_ASSET, 1 if speech else 0) for item in inventory)
+    if conditioning is not None:
+        files.extend((item, MAX_ASSET if item != conditioning["model"] else 65_536, 1) for item in conditioning["files"])
+        files.append((selection["conditioning"]["terms"], 65_536, 1))
     media = []
     if speech:
         files.append((selection["map"], 262_144, 1))
@@ -655,6 +726,8 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         typed = [selection["authorization"], selection["terms"], *retained_references]
         if speech:
             typed.append(selection["map"])
+            if conditioning is not None:
+                typed.append(selection["conditioning"]["terms"])
         else:
             typed.append(selection["source"])
         if claim_ref is not None:
@@ -682,10 +755,15 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
                     raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
 
     verify_files(files, file_guard=guard)
-    if snapshot:
+    if rehash and conditioning is not None:
+        verify_protected_read()
+        local_model, _ = document(root, conditioning["model"], 65_536, observe=track, guard=guard)
+        require(local_model == {"networkInfoPath": "network_info.json", "networkPath": "network.trt", "modelConfigPath": "model_config.json"},
+                "Conditioning must bind its exact local TensorRT plan and vendor configuration.")
+    if rehash:
         verify_files(media, verify_protected_read)
         recheck_retained_inputs()
-    return (installation, source), recheck_retained_inputs if snapshot else None
+    return (installation, source), recheck_retained_inputs if rehash else None
 
 
 def callback_ticks(raw, receipt, mapping, track, clock, installation):
@@ -837,6 +915,8 @@ def provider_claim(root, case, attempt, dispatch, build_id, source, retained_cla
     original = selection["wav"] if speech else (source.get("capture") or {}).get("original", selection["source"])
     claim_source = {"wav": original} if speech else {
         "backend": backend, "original": original, "source": selection["source"], "authorization": selection["authorization"]}
+    if speech and (conditioning := selection.get("conditioning")) is not None:
+        claim_source["conditioning"] = conditioning
     family = "audio2face" if speech else "gnm/" + backend
     claim_name = (context["roots"]["mediaState"] + "/model-to-performance/" + family + "/" + file_ref(original)["sha256"]
                   + "/claim-" + PurePosixPath(attempt).name + ".json")
@@ -875,6 +955,8 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
     measured_ticks = None
     worker_evidence = {}
     if case == "speech":
+        conditioning = conditioning_input(root, selection, context, installation, guard=guard, observe=observe)
+        verify_conditioning_receipt(receipt, selection, conditioning)
         require(all(receipt[key] == selection[key] for key in ("map", "playableStart", "playableEnd"))
                 and receipt["model"] == installation["model"] and receipt["sdkRevision"] == installation["sdkRevision"]
                 and receipt["filterDelay"] == "0" and receipt["resampler"] == "centered-hann-sinc-v1"
@@ -1069,6 +1151,12 @@ def qualify(options, report):
     available = [item for item in performance["backends"] if item["operation"] == options.case and item["id"] == backend]
     if performance["schemaVersions"]["request"] != "bubo-performance-request/v1" or not available:
         raise NotRun("The pinned runtime does not advertise the selected native provider.")
+    if speech and selection.get("conditioning") is not None:
+        conditioning_capability = performance.get("audio2FaceConditioning", {})
+        if (conditioning_capability.get("operation"), conditioning_capability.get("profile"),
+                conditioning_capability.get("releaseRevision"), conditioning_capability.get("optIn")) != (
+                    "speech", CONDITIONING_PROFILE, CONDITIONING_RELEASE, True):
+            raise NotRun("The pinned runtime does not advertise the exact optional offline conditioning profile.")
     authenticated = {}
 
     def observe_authentication(name, identity):
@@ -1264,6 +1352,83 @@ def arguments():
 
 
 class Fixtures(unittest.TestCase):
+    def test_conditioned_retention_requires_exact_claim_receipt_and_current_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            references = []
+
+            def put(name, value, kind=None):
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                data = value if isinstance(value, bytes) else json.dumps(value).encode()
+                file.write_bytes(data)
+                reference = {"path": name, "sha256": sha256(data).hexdigest()}
+                if kind:
+                    references.append(dict(reference, kind=kind))
+                return reference
+
+            roots = {"state": "state", "staging": "stage", "mediaState": "media", "tools": ["tools"]}
+            context = {"task": "fixture", "roots": roots, "references": references}
+            dependency = put("tools/face/model.json", b"fixture dependency")
+            installation = {"toolRoot": "tools/face", "files": [dependency], "modelId": "fixture",
+                            "sdkRevision": "a" * 40, "target": "win-x64"}
+            installed = put("inputs/face.json", installation, "input")
+            wav = put("inputs/take.wav", b"synthetic private source fixture", "input")
+            grant = {"task": context["task"], "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
+            selection = {"wav": wav, "playableStart": "0", "playableEnd": "100", "installation": installed,
+                         "authorization": put("inputs/grant.json", {**grant, "schemaVersion": "bubo-performance-input-authorization/v1",
+                             "purpose": WORKFLOW, "scope": "speech-analysis", "source": wav}, "rights"),
+                         "terms": put("inputs/terms.json", {**grant, "schemaVersion": "bubo-audio2face-terms/v1",
+                             "purpose": "local-audio2face-inference", "installation": installed, "modelId": "fixture",
+                             "maximumAttempts": 1}, "rights"),
+                         "map": put("inputs/map.json", {"fixture": True}, "input")}
+            tool = "tools/conditioning"
+            local_model = {"networkInfoPath": "network_info.json", "networkPath": "network.trt",
+                           "modelConfigPath": "model_config.json"}
+            inventory = {name: put(tool + "/" + name, local_model if name == "model.json" else b"synthetic closure fixture")
+                         for name in CONDITIONING_FILES}
+            conditioning = {"schemaVersion": "bubo-audio2emotion-installation/v1", "releaseRevision": CONDITIONING_RELEASE,
+                            "sdkRevision": installation["sdkRevision"], "target": installation["target"], "toolRoot": tool,
+                            "model": inventory["model.json"], "sourceNetwork": inventory["network.onnx"],
+                            "license": inventory["LICENSE"], "files": list(inventory.values())}
+            conditioner = put("inputs/conditioner.json", conditioning, "input")
+            conditioned_terms = put("inputs/conditioner-terms.json", {**grant, "schemaVersion": "bubo-audio2emotion-terms/v1",
+                "purpose": "offline-audio2face-internal-conditioning", "releaseRevision": CONDITIONING_RELEASE,
+                "installation": installed, "conditioningInstallation": conditioner, "wav": wav, "playableStart": "0",
+                "playableEnd": "100", **{field: conditioning[field] for field in ("model", "sourceNetwork", "license")}}, "rights")
+            choice = {"profile": CONDITIONING_PROFILE, "installation": conditioner, "terms": conditioned_terms}
+            selection["conditioning"] = choice
+            attempt = "state/audio2face/attempts/" + "a" * 32
+            claim_name = "media/model-to-performance/audio2face/" + wav["sha256"] + "/claim-" + "a" * 32 + ".json"
+            unconditioned_claim = {"attempt": attempt, "requestId": "fixture", "task": context["task"], "runtimeBuildSha256": "b" * 64,
+                                   "wav": wav, "installation": installed, "terms": selection["terms"]}
+            claim = put(claim_name, dict(unconditioned_claim, conditioning=choice))
+            dispatch = ({"speech": selection, "requestId": "fixture"}, None, context, None)
+            with mock.patch.dict(globals(), {"CONDITIONING_NETWORK": inventory["network.onnx"]["sha256"]}):
+                _, recheck = provider_inputs(root, "speech", selection, roots, rehash=True, context=context)
+                recheck()
+                self.assertEqual(provider_claim(root, "speech", attempt, dispatch, "b" * 64, selection), claim)
+                receipt = {"conditioning": {**choice, "releaseRevision": CONDITIONING_RELEASE,
+                                            "model": conditioning["model"], "sourceNetwork": conditioning["sourceNetwork"]}}
+                verify_conditioning_receipt(receipt, selection, conditioning)
+                with self.assertRaisesRegex(ValueError, "exact opted-in conditioning evidence"):
+                    verify_conditioning_receipt({}, selection, conditioning)
+                with self.assertRaisesRegex(ValueError, "exact opted-in conditioning evidence"):
+                    verify_conditioning_receipt(receipt, selection, None)
+                put(claim_name, unconditioned_claim)
+                with self.assertRaisesRegex(ValueError, "never reserved"):
+                    provider_claim(root, "speech", attempt, dispatch, "b" * 64, selection)
+
+                (root / conditioned_terms["path"]).write_bytes(b"terms withdrawn")
+                original_open = Path.open
+
+                def watch_open(file, *args, **kwargs):
+                    self.assertNotEqual(file, root / wav["path"], "A withdrawn scope must leave the WAV unopened.")
+                    return original_open(file, *args, **kwargs)
+
+                with mock.patch.object(Path, "open", watch_open), self.assertRaisesRegex(ValueError, "conditioner-terms"):
+                    provider_inputs(root, "speech", selection, roots, rehash=True, context=context)
+
     def baked_rig_fixture(self, put, manifest):
         rig = put("baked/rig.json", {"manifest": manifest,
             "inspection": put("baked/inspection.json", {"fixture": "rig neutral"}),

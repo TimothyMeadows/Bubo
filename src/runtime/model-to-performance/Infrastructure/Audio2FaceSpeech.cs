@@ -33,6 +33,14 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     {
         var admission = AdmitSpeech(input, additional, cancellation);
         input = admission.Input;
+        using var conditioningDeadline = input.Conditioning is null ? null : CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        if (conditioningDeadline is not null)
+        {
+            var remaining = admission.Deadline - AuthorityTime.GetUtcNow();
+            if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("Audio2Emotion conditioning authorization expired.");
+            if (remaining <= TimeSpan.FromMilliseconds(uint.MaxValue - 1)) conditioningDeadline.CancelAfter(remaining);
+            cancellation = conditioningDeadline.Token;
+        }
         var prepared = Prepare(admission, keepPlayableAudio: false, cancellation);
         var resultPath = input.Attempt + "/result.bin";
         await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation, admission.Verify);
@@ -95,15 +103,13 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 
     NativeSpeechAdmission AdmitSpeech(SpeechNativeInput input, Action? additional, CancellationToken cancellation)
     {
-        if (input.Conditioning is not null && additional is null)
-            throw new InvalidOperationException("Internal conditioning requires current offline authorization.");
         _ = host.RegisteredReferenceByteLimit(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes);
         var scope = ScopeSpeech(input, cancellation);
         scope.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
         var scopedWorkspace = new Workspace(scope.Root, scope);
         var bound = input.BindRegisteredSelection(scopedWorkspace, cancellation);
-        var authority = bound.BindAuthority(scopedWorkspace, cancellation, additional, out var deadline, AuthorityTime);
-        return new(bound, scope, authority, deadline);
+        var authority = bound.BindAuthority(scopedWorkspace, cancellation, additional, out var deadline, out var conditioning, AuthorityTime);
+        return new(bound with { Conditioning = conditioning }, scope, authority, deadline);
     }
 
     HostExecutionContext ScopeSpeech(SpeechNativeInput input, CancellationToken cancellation)

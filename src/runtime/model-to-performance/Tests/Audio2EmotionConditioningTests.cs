@@ -31,7 +31,7 @@ internal static class Audio2EmotionConditioningTests
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             foreach (var mode in new[] { "neutral", "selected", "profile", "release", "source", "expired", "denied", "wrong-take",
-                "wrong-role", "overlap", "revoked", "live" })
+                "wrong-role", "overlap", "revoked", "live", "direct-diffusion-without-identity" })
                 await Exercise(Path.Combine(root, mode), mode, check, deadline.Token);
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -52,31 +52,38 @@ internal static class Audio2EmotionConditioningTests
             Save("inputs/" + name + ".json", PerformanceJson.Encode(value), role);
 
         var policy = Json("media", new { fixture = "CPU-only conditioning contract" }, "policy");
-        var install = Json("face", new SpeechInstallation("bubo-audio2face-installation/v1", Sdk, "win-x64", "regression",
-            "fixture", "tools/face", new("tools/face/bubo-audio2face.exe", Digest), new("tools/face/model.json", Digest), [], 16_000));
+        var profile = scenario == "direct-diffusion-without-identity" ? "diffusion" : "regression";
+        var faceInstall = new SpeechInstallation("bubo-audio2face-installation/v1", Sdk, "win-x64", profile,
+            "fixture", "tools/face", new("tools/face/bubo-audio2face.exe", Digest), new("tools/face/model.json", Digest), [], 16_000);
+        var install = Json("face", faceInstall);
         var expiry = DateTimeOffset.UtcNow.AddMinutes(5);
         var terms = Json("face-terms", new SpeechTerms("bubo-audio2face-terms/v1", TaskId, "local-audio2face-inference",
             install, "fixture", expiry, true, 1), "rights");
         var wav = Save("inputs/line.wav", Enumerable.Repeat((byte)1, 128).ToArray(), "input");
         var authorization = Json("analysis", new InputAuthorization("bubo-performance-input-authorization/v1", TaskId,
             "model-to-performance", "speech-analysis", wav, expiry, true), "rights");
-        var mapping = Json("map", new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "JawOpen", "jaw", .1)]));
+        var speechMap = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "JawOpen", "jaw", .1)]);
+        var mapping = Json("map", speechMap);
         var speech = new SpeechRequest(wav, authorization, install, terms, mapping, Clock, new(0), Clock.Length);
         FileIdentity emotionTerms = new("unused", Digest);
         Audio2EmotionConditioning? chosen = null;
-        if (scenario != "neutral")
+        Audio2EmotionInstallation? conditioner = null;
+        var conditioningExpiry = expiry.AddMinutes(-1);
+        if (scenario is not ("neutral" or "direct-diffusion-without-identity"))
         {
             var toolRoot = scenario == "overlap" ? "tools/face/capture" : ModelRoot;
             var model = new FileIdentity(toolRoot + "/model.json", new string('a', 64));
             var source = new FileIdentity(toolRoot + "/network.onnx", scenario == "source" ? Digest : Source);
             var license = new FileIdentity(toolRoot + "/LICENSE", new string('c', 64));
             var modelRelease = scenario == "release" ? new string('a', 40) : PerformanceService.ConditioningRelease;
-            var conditioningInstall = Json("conditioner", new Audio2EmotionInstallation("bubo-audio2emotion-installation/v1", modelRelease, Sdk,
+            conditioner = new Audio2EmotionInstallation("bubo-audio2emotion-installation/v1", modelRelease, Sdk,
                 "win-x64", toolRoot, model, source, license, [model, source, license, new(toolRoot + "/network_info.json", Digest),
-                    new(toolRoot + "/model_config.json", Digest), new(toolRoot + "/network.trt", Digest)]));
+                    new(toolRoot + "/model_config.json", Digest), new(toolRoot + "/network.trt", Digest)]);
+            var conditioningInstall = Json("conditioner", conditioner);
             emotionTerms = Json("conditioner-terms", new Audio2EmotionTerms("bubo-audio2emotion-terms/v1", TaskId,
                 "offline-audio2face-internal-conditioning", modelRelease, install, conditioningInstall, model, source, license,
-                wav, new(0), scenario == "wrong-take" ? new Tick(2399) : Clock.Length, scenario == "expired" ? expiry.AddDays(-1) : expiry,
+                wav, new(0), scenario == "wrong-take" ? new Tick(2399) : Clock.Length,
+                scenario == "expired" ? expiry.AddDays(-1) : conditioningExpiry,
                 scenario != "denied"), scenario == "wrong-role" ? "input" : "rights");
             chosen = new Audio2EmotionConditioning(scenario == "profile" ? "unselected" : PerformanceService.ConditioningProfile,
                 conditioningInstall, emotionTerms);
@@ -106,6 +113,34 @@ internal static class Audio2EmotionConditioningTests
         }));
         var host = HostExecutionContext.Load(root, "context.json");
         var workspace = new Workspace(root, host);
+        var input = new SpeechNativeInput("state/direct", faceInstall, install, terms, wav, authorization, mapping, speechMap,
+            Clock, new(0), Clock.Length, 1) { Conditioning = chosen is null ? null : new Audio2EmotionNativeInput(chosen, conditioner!) };
+        if (scenario is "denied" or "expired" or "wrong-take" or "direct-diffusion-without-identity")
+        {
+            var direct = new Audio2FaceSpeech(workspace, host);
+            var diagnostic = scenario == "direct-diffusion-without-identity" ? "selected identity" : "Current Audio2Emotion v2.2 terms";
+            try
+            {
+                _ = await direct.Generate(input, static () => { }, _ => throw new Exception("The CPU control cannot reserve a worker."), cancellation);
+                throw new Exception("Expected the public native worker to reject incomplete authorization or profile.");
+            }
+            catch (InvalidOperationException error) when (error.Message.Contains(diagnostic, StringComparison.Ordinal))
+            {
+                check(!Directory.Exists(workspace.Resolve("state")),
+                    "public native speech rejects " + scenario + " before preparation or reservation");
+            }
+            if (scenario == "direct-diffusion-without-identity") return;
+        }
+        if (scenario == "selected")
+        {
+            var scoped = PerformanceAudioContext.EnsureWaveCustody(host, cancellation, metadata:
+                PerformanceAudioContext.SpeechMetadataBounds(install, mapping, authorization, terms, conditioning: chosen));
+            var owned = new Workspace(root, scoped);
+            var verify = input.BindAuthority(owned, cancellation, null, out var deadline, out var bound);
+            verify(cancellation);
+            check(deadline == conditioningExpiry && bound?.Selection == chosen && !ReferenceEquals(bound!.Installation, conditioner),
+                "intrinsic native authority binds the registered conditioning bytes and shortest deadline without a caller callback");
+        }
         var worker = new SyntheticWorker(workspace, scenario == "revoked" ? () => File.Delete(workspace.Resolve(emotionTerms.Path)) : null);
         var service = new PerformanceService(workspace, host, Digest, null!, worker);
 

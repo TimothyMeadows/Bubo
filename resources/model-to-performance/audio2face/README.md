@@ -40,7 +40,7 @@ The current terms carry purpose `offline-audio2face-internal-conditioning` and b
 
 The worker drains the classifier into Audio2Face on the shared CUDA stream and exports the same named skin and tongue weights as the neutral path. The private receipt records which installation and terms were used. Model-free tests cover admission and source binding, and provider qualification requires the exact licensed installation and successful linked inference on the intended target. [Pinned NVIDIA SDK offline benchmark](https://github.com/NVIDIA/Audio2Face-3D-SDK/blob/1ca0f02535ed774f5dbcd724a31cd486368dc783/audio2face-sdk/source/benchmarks/executor_blendshape.cpp)
 
-Device-solver callbacks and Audio2Emotion remain outside these profiles. The GPU worker has no native run evidence on the current ARM64 fixture environment. Execute the exact worker on a compatible x64 host with a permitted WAV and inventoried SDK/model installation, then measure marked visible contacts and every required runtime preview before accepting a performance.
+These profiles use the SDK's host blendshape callbacks. The GPU worker has no native run evidence on the current ARM64 fixture environment. Execute the exact worker on a compatible x64 host with a permitted WAV and inventoried SDK/model installation, then measure marked visible contacts and every required runtime preview before accepting a performance.
 
 The 60 Hz regression profile preserves signed preroll up to 30 seconds. Admission reserves enough of the canonical track's key budget for the retained preroll, any partial playable frame, and a terminal key before claiming an inference attempt.
 
