@@ -17,7 +17,8 @@ static class Audio2FacePacketCaptureFixtures
             var shared = Directory.CreateDirectory(Path.Combine(root.FullName, "shared")).FullName;
             const UnixFileMode ownerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             const UnixFileMode ownerDirectory = ownerFile | UnixFileMode.UserExecute;
-            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(shared, ownerDirectory
+            if (OperatingSystem.IsWindows()) PrivateAttemptAclFixtures.Share(new DirectoryInfo(shared));
+            else File.SetUnixFileMode(shared, ownerDirectory
                 | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
             var pcmAttempt = Path.Combine(shared, "attempt");
             Audio2FaceSpeech.CreateAttemptDirectory(pcmAttempt);
@@ -28,7 +29,14 @@ static class Audio2FacePacketCaptureFixtures
             var admitted = Audio2FaceSpeech.WriteOwnedPcm(path, "attempt/audio.pcm", 16_000, original);
             check(admitted.Path == "attempt/audio.pcm" && File.ReadAllBytes(path).AsSpan().SequenceEqual(expected.ToArray()),
                 "Audio2Face hashes the exact existing PCM format as it writes the admitted samples");
-            if (!OperatingSystem.IsWindows())
+            if (OperatingSystem.IsWindows())
+            {
+                var packets = Directory.CreateDirectory(Path.Combine(pcmAttempt, "packets"));
+                File.WriteAllBytes(Path.Combine(packets.FullName, "open.bin"), [1]);
+                PrivateAttemptAclFixtures.Check(pcmAttempt, check, "audio.pcm", "packets", Path.Combine("packets", "open.bin"));
+                PrivateAttemptAclFixtures.ExistingDirectoryRemainsUntouched(shared, check);
+            }
+            else
                 check(File.GetUnixFileMode(pcmAttempt) == ownerDirectory && File.GetUnixFileMode(path) == ownerFile,
                     "Audio2Face restricts the attempt directory and derived PCM despite a shared parent");
             File.Move(path, path + ".original");

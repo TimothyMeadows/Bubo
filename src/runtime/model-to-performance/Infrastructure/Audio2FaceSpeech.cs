@@ -129,11 +129,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    internal static void CreateAttemptDirectory(string directory)
-    {
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
-        else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-    }
+    internal static void CreateAttemptDirectory(string directory) => PrivateAttemptDirectory.Create(directory);
 
     internal static FileIdentity WriteOwnedPcm(string outputPath, string relative, int rate, float[] pcm)
     {

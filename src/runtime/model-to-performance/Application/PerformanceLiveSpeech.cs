@@ -28,9 +28,7 @@ public sealed partial class PerformanceService
 
         cancellation.ThrowIfCancellationRequested();
         var folder = context.StateRoot + "/audio2face/live/" + Guid.NewGuid().ToString("N");
-        var evidenceDirectory = workspace.ResolveWrite(folder);
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(evidenceDirectory);
-        else Directory.CreateDirectory(evidenceDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Hephaera.AssetProduction.PrivateAttemptDirectory.Create(workspace.ResolveWrite(folder));
         var started = PerformanceJson.Write(workspace, folder + "/started.json", new
         {
             schemaVersion = "bubo-audio2face-live-attempt/v1", request, selection.Open, open.Ticket,

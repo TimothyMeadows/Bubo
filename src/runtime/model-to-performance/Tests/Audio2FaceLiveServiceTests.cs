@@ -128,9 +128,11 @@ internal static class Audio2FaceLiveServiceTests
                 check(outcome.GetProperty("terminal").GetString() == "failed" && worker.Retired && worker.AudioCleared
                     && Progress(outcome) == new BufferedPerformanceProgress(new Tick(2 * Block), new Tick(Block), new Tick(401)),
                     "worker failure under backpressure retains exact progress without delivering more private PCM");
-                if (!OperatingSystem.IsWindows())
+                var attempt = Directory.EnumerateDirectories(fixture.Workspace.Resolve("state/audio2face/live")).Single();
+                if (OperatingSystem.IsWindows())
+                    PrivateAttemptAclFixtures.Check(attempt, check, "started.json", "outcome.json");
+                else
                 {
-                    var attempt = Directory.EnumerateDirectories(fixture.Workspace.Resolve("state/audio2face/live")).Single();
                     var privateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
                     check(File.GetUnixFileMode(Path.GetDirectoryName(attempt)!) != privateMode
                         && File.GetUnixFileMode(attempt) == privateMode,
@@ -329,10 +331,11 @@ internal static class Audio2FaceLiveServiceTests
         var admission = Save("admission", "rights", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", TaskId,
             "model-to-performance-audio2face-live", true, expiry, speech, rig));
         var narrowQueue = scenario == "backpressure";
-        if (narrowQueue && !OperatingSystem.IsWindows())
+        if (narrowQueue)
         {
             var parent = Directory.CreateDirectory(workspace.Resolve("state/audio2face/live"));
-            File.SetUnixFileMode(parent.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            if (OperatingSystem.IsWindows()) PrivateAttemptAclFixtures.Share(parent);
+            else File.SetUnixFileMode(parent.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
                 | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
         }
         var limits = new LivePerformanceLimits(Rate, 1, Duration, Block, narrowQueue ? 3 : 16, narrowQueue ? 399 : 100, 400, 400, 400, Duration,
