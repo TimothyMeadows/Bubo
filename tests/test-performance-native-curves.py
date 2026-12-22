@@ -277,6 +277,58 @@ class CinematicAssembly(unittest.TestCase):
         self.assertEqual(receipt["timing"]["bodyEndTick"], "48049")
         self.assertEqual(receipt["clock"]["length"], "48049")
 
+    def test_float32_predecessor_excludes_the_next_tick_from_body_markers(self):
+        self.make_package(1 - 2 ** -24)
+        inventory = json.loads(self.markers.read_bytes())
+        inventory["markers"][0]["tick"] = "24000"
+        put(self.markers, inventory)
+        rejected = self.invoke("hold-shorter")
+        self.assertIn("out-of-range body marker", rejected.stderr)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+        inventory["markers"][0]["tick"] = "23999"
+        put(self.markers, inventory)
+        result = self.invoke("hold-shorter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.output / "cinematic.json").read_bytes())
+        self.assertEqual(receipt["timing"]["bodyEndTick"], "24000")
+        self.assertEqual(receipt["markers"], inventory["markers"])
+
+    def test_float32_successor_keeps_the_previous_marker_and_ceils_the_body_duration(self):
+        self.make_package(1 + 2 ** -23)
+        inventory = json.loads(self.markers.read_bytes())
+        inventory["markers"][0]["tick"] = "24000"
+        put(self.markers, inventory)
+        result = self.invoke("hold-shorter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.output / "cinematic.json").read_bytes())
+        self.assertEqual(receipt["timing"]["bodyEndTick"], "24001")
+        self.assertEqual(receipt["clock"]["length"], "24001")
+        self.assertEqual(receipt["markers"], inventory["markers"])
+
+    def test_invalid_body_endpoints_fail_before_writing_outputs(self):
+        self.make_package(1)
+        path = self.source / "performance.glb"
+        model, original = read_glb(path)
+        body = model["animations"][-1]
+        input_index, output_index = [body["samplers"][0][key] for key in ("input", "output")]
+        offset = model["bufferViews"][model["accessors"][input_index]["bufferView"]]["byteOffset"]
+        model["accessors"][input_index]["count"] = model["accessors"][output_index]["count"] = 1
+        for endpoint, error in [(-0.0, "Cinematic body duration"), (0.0, "Cinematic body duration"),
+                                (-1.0, "Invalid animation times"), (600.5, "Cinematic body duration"),
+                                (float("inf"), "Nonfinite animation value"), (float("nan"), "Nonfinite animation value")]:
+            with self.subTest(endpoint=endpoint):
+                binary = bytearray(original)
+                struct.pack_into("<f", binary, offset, endpoint)
+                path.unlink()
+                write_glb(path, model, binary)
+                self.package_digest = seal(self.source)
+                result = self.invoke("hold-shorter")
+                self.assertIn(error, result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
+
     def reject_ambiguous_body(self, frame, expected, rounded):
         body_seconds = float(Fraction(frame * 1001, 30_000))
         self.assertEqual(Fraction(frame * 1001 * 24_000, 30_000), expected)

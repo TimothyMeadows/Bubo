@@ -3,7 +3,7 @@
 from fractions import Fraction
 from hashlib import sha256
 import json
-from math import ceil, floor
+from math import ceil, floor, isfinite
 import re
 import struct
 
@@ -28,6 +28,10 @@ def weights_width(document, node):
     widths = {len(primitive.get("targets", ())) for primitive in mesh["primitives"]}
     require(len(widths) == 1 and next(iter(widths)) > 0, "Body animation has inconsistent morph target widths")
     return next(iter(widths))
+
+
+def require_body_duration(seconds):
+    require(isfinite(seconds) and 0 < seconds <= MAX_SECONDS, "Cinematic body duration is outside the supported bounds")
 
 
 def collect_tracks(document, binary, body, face):
@@ -65,7 +69,7 @@ def collect_tracks(document, binary, body, face):
                 body_end = max(body_end, track_times(document, binary, sampler["input"])[-1])
             channels.append({"sampler": len(samplers), "target": target})
             samplers.append({"input": sampler["input"], "output": sampler["output"], "interpolation": interpolation})
-    require(0 < body_end <= MAX_SECONDS, "Cinematic body duration is outside the supported bounds")
+    require_body_duration(body_end)
     return channels, samplers, body_end
 
 
@@ -91,6 +95,7 @@ def checked_markers(value, clip, signature, rate, endpoint):
 
 
 def body_end_bounds(seconds, rate):
+    require_body_duration(seconds)
     position = Fraction(seconds) * rate
     bits, = struct.unpack("<I", struct.pack("<f", seconds))
     before, after = (Fraction(struct.unpack("<f", struct.pack("<I", value))[0])
@@ -104,9 +109,8 @@ def body_end_bounds(seconds, rate):
     else:
         first, last = ceil(lower), floor(upper)
     require(first >= last, "Ambiguous body endpoint: adjacent master ticks share the same glTF float32 timestamp")
-    nearest = first if first == last else round(position)
-    if nearest > 0 and matching_time(seconds, nearest / rate, rate):
-        return nearest, nearest
+    if first == last:
+        return first, first
     return ceil(position), floor(position)
 
 
