@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
+using Bubo.Performance.Infrastructure;
 using Hephaera.AssetProduction;
 using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
@@ -47,9 +48,38 @@ internal static class SpeechMetadataCapFixtures
                 }
             }
             if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+            {
                 await VerifyCrossExtensionAlias(parent.FullName, cli, check);
+                VerifyDirectNativeRigBound(parent.FullName, check);
+            }
         }
         finally { parent.Delete(recursive: true); }
+    }
+
+    static void VerifyDirectNativeRigBound(string parent, Action<bool, string> check)
+    {
+        var fixture = Create(Path.Combine(parent, "native-live-rig"), "stream", "rig");
+        var selected = Path.GetFullPath(fixture.Metadata["rig"].Identity.Path, fixture.Root);
+        var observe = false;
+        var observedReads = 0;
+        var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
+            path => path == selected && observe ? new ObservedMetadata(path, () => observedReads++) : File.OpenRead(path),
+            item => item.Kind == "input" && item.Path.EndsWith(".wav", StringComparison.Ordinal));
+        var host = HostExecutionContext.Load(fixture.Root, HostPath, verification, default);
+        var workspace = new Workspace(fixture.Root, host);
+        var decision = fixture.Metadata["live"].Identity;
+        T Read<T>(string file) => JsonSerializer.Deserialize<T>(File.ReadAllBytes(workspace.Resolve(file)), Workspace.Json)!;
+        var selection = Read<Audio2FaceLiveAdmission>(decision.Path).Speech;
+        var installation = Read<SpeechInstallation>(selection.Installation.Path);
+        var map = Read<Audio2FaceMap>(selection.Map.Path);
+        var input = new SpeechNativeInput("state/speech-fixture", installation, selection.Installation,
+            selection.Terms, selection.Wav, selection.Authorization, selection.Map, map, selection.Clock,
+            selection.PlayableStart, selection.PlayableEnd, 1) { LiveAdmission = decision };
+        var native = new Audio2FaceSpeech(workspace, host);
+        observe = true;
+        AssertBound(() => _ = native.StartLive(input, static () => { }, static _ => Task.CompletedTask, default),
+            () => observedReads, check, "direct native live rig derived from exact admission");
+        check(!Directory.Exists(workspace.Resolve("state")), "the oversized admitted rig reaches no native attempt or guardian state");
     }
 
     static async Task VerifyCrossExtensionAlias(string parent, string? cli, Action<bool, string> check)

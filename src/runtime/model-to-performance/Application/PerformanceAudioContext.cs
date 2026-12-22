@@ -143,7 +143,7 @@ public static class PerformanceAudioContext
 
     public static IReadOnlyDictionary<FileIdentity, long> SpeechMetadataBounds(FileIdentity installation, FileIdentity map,
         FileIdentity authorization, FileIdentity terms, FileIdentity? liveAdmission = null,
-        SpeechDispatchMetadata? dispatch = null)
+        SpeechDispatchMetadata? dispatch = null, FileIdentity? admittedRig = null)
     {
         var bounds = new Dictionary<FileIdentity, long>();
         foreach (var (reference, _, limit) in SpeechReferences(installation, map, authorization, terms))
@@ -152,6 +152,7 @@ public static class PerformanceAudioContext
         Bound(dispatch?.Request, MetadataMaximum);
         Bound(dispatch?.LiveOpen, MetadataMaximum);
         Bound(dispatch?.LiveRig, InstallationMaximum);
+        Bound(admittedRig, InstallationMaximum);
         return bounds;
 
         void Bound(FileIdentity? reference, long limit)
@@ -159,6 +160,27 @@ public static class PerformanceAudioContext
             if (reference is not null)
                 bounds[reference] = Math.Min(limit, bounds.GetValueOrDefault(reference, long.MaxValue));
         }
+    }
+
+    public static FileIdentity ReadSpeechAdmissionRig(HostExecutionContext context, SpeechNativeInput input,
+        FileIdentity admission, CancellationToken cancellation)
+    {
+        var scope = GuardMetadata(context);
+        var workspace = new Workspace(scope.Root, scope);
+        RequireMetadataPath(admission.Path);
+        var decision = PerformanceJson.LoadRegistered<Audio2FaceLiveAdmission>(workspace, admission, "rights",
+            MetadataMaximum, cancellation: cancellation).Value;
+        var selected = new SpeechRequest(input.Wav, input.Authorization, input.InstallationRef, input.Terms,
+            input.Map, input.Clock, input.PlayableStart, input.PlayableEnd);
+        if (decision.SchemaVersion != "bubo-audio2face-live-admission/v1" || decision.Task != scope.TaskId
+            || decision.Purpose != "model-to-performance-audio2face-live" || !decision.Authorized || decision.Speech != selected
+            || decision.ExpiresAt <= DateTimeOffset.UtcNow
+            || input.DispatchMetadata?.LiveRig is { } declared && decision.Rig != declared)
+            throw new InvalidOperationException("The live speech admission must bind the exact selected take and rig.");
+        PerformanceJson.ValidateIdentity(decision.Rig);
+        RequireMetadataPath(decision.Rig.Path);
+        _ = scope.RegisteredReferenceByteLimit(decision.Rig.Path, "input", decision.Rig.Sha256, InstallationMaximum);
+        return decision.Rig;
     }
 
     static IEnumerable<(FileIdentity Reference, string Kind, long Limit)> SpeechReferences(FileIdentity installation,

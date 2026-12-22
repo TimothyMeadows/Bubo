@@ -99,10 +99,14 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         return new(bound, scope, authority, deadline);
     }
 
-    HostExecutionContext ScopeSpeech(SpeechNativeInput input, CancellationToken cancellation) =>
-        PerformanceAudioContext.EnsureWaveCustody(host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput,
+    HostExecutionContext ScopeSpeech(SpeechNativeInput input, CancellationToken cancellation)
+    {
+        var rig = input.LiveAdmission is { } reference
+            ? PerformanceAudioContext.ReadSpeechAdmissionRig(host, input, reference, cancellation) : null;
+        return PerformanceAudioContext.EnsureWaveCustody(host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput,
             PerformanceAudioContext.SpeechMetadataBounds(input.InstallationRef, input.Map, input.Authorization, input.Terms,
-                input.LiveAdmission, input.DispatchMetadata));
+                input.LiveAdmission, input.DispatchMetadata, rig));
+    }
 
     PreparedSpeech Prepare(NativeSpeechAdmission admission, bool keepPlayableAudio, CancellationToken cancellation)
     {

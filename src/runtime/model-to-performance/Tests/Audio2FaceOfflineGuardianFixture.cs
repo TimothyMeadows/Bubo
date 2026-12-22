@@ -221,8 +221,12 @@ internal static class Audio2FaceOfflineGuardianFixture
             mode == "native-expired-grant" ? DateTimeOffset.UnixEpoch : expiry, true));
         var mapping = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "jaw", "jaw", 0)]);
         var map = Json("inputs/map.json", mapping);
-        var liveAdmission = Json("inputs/live-admission.json", new { authorized = true, task = TaskId, source });
         var clock = new Clock(Rate, new Tick(2));
+        var speechSelection = new SpeechRequest(source, authorization, installationRef, terms, map, clock, new Tick(0), new Tick(2));
+        var liveRig = Json("inputs/live-rig.json", new Rig("bubo-face-rig/v1", new string('e', 64),
+            [new("jaw", "articulation", new("shapeKeyWeight", "Face", "Jaw"), 0, 0, 1)]));
+        var liveAdmission = Json("inputs/live-admission.json", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", TaskId,
+            "model-to-performance-audio2face-live", true, expiry, speechSelection, liveRig));
         var request = Json("inputs/request.json", new
         {
             schemaVersion = "bubo-performance-request/v1", requestId = "guardian-wav", operation = "speech",
@@ -242,7 +246,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                     definitionSha256 = policy.Sha256, registrySha256 = policy.Sha256 }, libraries = Array.Empty<string>() },
             references = new[] { Reference(policy, "policy"), Reference(installationRef, "input"), Reference(terms, "rights"),
                 Reference(authorization, "rights"), Reference(source, "input"), Reference(unrelated, "input"), Reference(map, "input"),
-                Reference(request, "input"), Reference(liveAdmission, "rights") }
+                Reference(request, "input"), Reference(liveAdmission, "rights"), Reference(liveRig, "input") }
                 .Concat(independentControl ? [Reference(independent, "input")] : []),
             tools = new[] { new { path = Path.Combine(root, worker.Path), worker.Sha256, kind = "audio2face" } },
             budgets = new { timeoutSeconds = 30, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
