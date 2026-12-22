@@ -213,6 +213,7 @@ await DirectoryMoveTests.Run(Check);
 RigPublicationTests.Run(Check, Reject);
 ExpressionResidualTests.Run(Check, Reject);
 await Audio2FaceRegistrationTests.Run(Check);
+await Audio2FaceLiveServiceTests.Run(Check);
 await GnmDispatchFixtures.Run(Check);
 PreparedCaptureFixtures.Run(Check, Reject);
 ContactTimingFixtures.Run(Check, Reject);

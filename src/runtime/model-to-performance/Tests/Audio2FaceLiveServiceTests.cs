@@ -1,0 +1,507 @@
+using System.IO.Pipes;
+using System.Text;
+using System.Text.Json;
+using Bubo.Performance.Application;
+using Bubo.Performance.Domain;
+using Hephaera.AssetProduction;
+using HostExecutionContext = Bubo.Host.HostExecutionContext;
+
+internal static class Audio2FaceLiveServiceTests
+{
+    const string TaskId = "inferred-stream-fixture";
+    const string Profile = "audio2face-3d-regression";
+    const int Rate = 24_000;
+    const int ProviderRate = 16_000;
+    const int Duration = 2_400;
+    const int Block = 800;
+    const int Trim = 3;
+    static readonly string Build = new('a', 64);
+    static readonly string RigFingerprint = new('d', 64);
+    static readonly BufferedPerformanceTicket Ticket = new(Guid.Parse("73a70198-cff9-4b14-b7db-d6a811fa8767"), 7);
+    static readonly Clock Clock = new(Rate, new Tick(Duration));
+    static readonly float[] Playable = Enumerable.Range(0, Duration).Select(index => ((index % 31) - 15) / 32f).ToArray();
+
+    public static async Task Run(Action<bool, string> check)
+    {
+        var root = Directory.CreateDirectory(Path.Combine(".bubo", "live-service", Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission" })
+                await Exercise(Path.Combine(root, scenario), scenario, check);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    static async Task Exercise(string root, string scenario, Action<bool, string> check)
+    {
+        var endpoint = BufferedPerformancePipe.CreateEndpoint();
+        var fixture = Prepare(root, endpoint, scenario);
+        var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos");
+        var service = new PerformanceService(fixture.Workspace, fixture.Context, Build, null!, worker);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var serving = service.Execute("stream", fixture.Request.Path, token);
+        try
+        {
+            if (scenario == "profile")
+            {
+                await Reject(serving, "declared local performance stream profile", token);
+                check(worker.Calls == 0 && !Directory.Exists(fixture.Workspace.Resolve("state/audio2face/live")),
+                    "protected stream rejects an unrecognized inference profile before starting a worker or opening a session");
+                return;
+            }
+
+            using var client = new Client(endpoint, token);
+            await client.Connect();
+            check(worker.Calls == 0, "no inference worker starts merely by connecting to the protected local pipe");
+
+            if (scenario is "open" or "scope")
+            {
+                var response = await client.Send("open", request: scenario == "open" ? fixture.AlternateOpen : fixture.Open);
+                await Reject(serving, scenario == "open"
+                    ? "exact protected buffered open request" : "current speech-analysis rights", token);
+                var outcome = ReadOutcome(fixture.Workspace);
+                check(response is null && worker.Calls == 0
+                    && outcome.GetProperty("terminal").GetString() == "failed"
+                    && (!outcome.TryGetProperty("workerAttempt", out var attempt) || attempt.ValueKind == JsonValueKind.Null)
+                    && Claims(fixture.Workspace) == 0,
+                    "rejected " + scenario + " closes the pipe without starting inference or consuming an allowance");
+                return;
+            }
+
+            var open = await client.Require("open", request: fixture.Open);
+            var info = Data(open).GetProperty("info");
+            var input = worker.Input!;
+            check(Status(open) == "accepted" && worker.Calls == 1 && worker.ProviderSamples == 1_600
+                && info.GetProperty("rigFingerprint").GetString() == RigFingerprint
+                && info.GetProperty("clock").Deserialize<Clock>(Workspace.Json) == Clock
+                && info.GetProperty("ticket").Deserialize<BufferedPerformanceTicket>(Workspace.Json) == Ticket
+                && info.GetProperty("channels").EnumerateArray().Select(value => value.GetString()).SequenceEqual(["jaw"])
+                && input.Wav == fixture.Speech.Wav && input.InstallationRef == fixture.Speech.Installation
+                && input.Authorization == fixture.Speech.Authorization && input.Terms == fixture.Speech.Terms
+                && input.Map == fixture.Speech.Map && input.Clock == Clock
+                && input.PlayableStart == new Tick(Trim) && input.PlayableEnd == new Tick(Trim + Duration)
+                && Claims(fixture.Workspace) == 1,
+                "exact protected open reserves one inferred attempt and selects the approved take, interval, installation, mapping and rig");
+
+            check(Samples(await client.Require("read-audio", frames: Block)).Length == 0,
+                "provider packets cannot authorize audio before the game pushes samples");
+            check(Status(await client.Require("push-audio", sequence: 0, position: 0, frames: Block)) == "accepted",
+                "current actor queues the first block");
+            var first = await client.ReadAudio();
+            var atStart = await client.Require("present", position: 0);
+            var firstObserved = await client.Require("present", position: 401);
+            check(first.SequenceEqual(Playable[..Block]) && Pose(atStart, "Applied", .15f)
+                && Pose(firstObserved, "Applied", .3f),
+                "the pipe plays the exact trimmed PCM and maps callback samples at master ticks across the negative preroll");
+
+            if (scenario == "cancel")
+            {
+                check(Status(await client.Require("cancel", ticket: Ticket with { Generation = Ticket.Generation - 1 })) == "stale"
+                    && Status(await client.Require("cancel")) == "accepted", "only the selected actor generation can cancel this line");
+                await worker.Stopping.WaitAsync(token);
+                check(!serving.IsCompleted && !worker.Retired,
+                    "stream completion waits for the canceled worker's owned resources to retire");
+                worker.AllowRetirement();
+                var canceled = await serving.WaitAsync(token);
+                AssertTerminal(canceled, fixture, worker, "canceled", Block, Block, 401, check);
+                return;
+            }
+
+            check(Status(await client.Require("push-audio", sequence: 1, position: Block, frames: Block)) == "accepted",
+                "the current actor queues its next exact block");
+            if (scenario is "terms" or "admission")
+            {
+                await RevokeAuthority(scenario, client, serving, fixture, worker, token, check);
+                return;
+            }
+
+            check(Samples(await client.Require("read-audio", frames: Block)).Length == 0
+                && Status(await client.Require("close")) == "rejected",
+                "a queued block and future provider packets cannot advance playback or close before the verified PCM watermark");
+            check(Status(await client.Require("push-audio", sequence: 2, position: 2 * Block, frames: Block)) == "accepted"
+                && Data(await client.Require("flush")).GetProperty("end").GetString() == "2400",
+                "flushing declares the fully queued take without assigning facial coverage");
+
+            worker.FinishPackets();
+            worker.AllowRetirement();
+            if (scenario == "eos")
+            {
+                check(await client.Ended(), "the pipe closes when the real callback decoder rejects the final packet");
+                await Reject(serving, "does not match its observed packet counts", token);
+                var outcome = ReadOutcome(fixture.Workspace);
+                check(outcome.GetProperty("terminal").GetString() == "failed" && worker.Retired && worker.AudioCleared
+                    && worker.ClosedVerifications == 1
+                    && outcome.GetProperty("workerAttempt").GetString() == input.Attempt
+                    && Progress(outcome) == new BufferedPerformanceProgress(new Tick(Duration), new Tick(Block), new Tick(401)),
+                    "a malformed native EOS retains exact delivered progress and a retired failed attempt with no successful terminal");
+                return;
+            }
+
+            var second = await client.ReadAudio();
+            var third = await client.ReadAudio();
+            var midOne = await client.Require("present", position: 800);
+            var midTwo = await client.Require("present", position: 1200);
+            var midThree = await client.Require("present", position: 1601);
+            var last = await client.Require("present", position: 2000);
+            var end = await client.Require("present", position: Duration);
+            check(first.Concat(second).Concat(third).SequenceEqual(Playable)
+                && Pose(midOne, "Applied", .5f) && Pose(midTwo, "Applied", .35f)
+                && Pose(midThree, "Applied", .25f) && Pose(last, "Applied", .2f)
+                && Pose(end, "Ended", .1f),
+                "every selected PCM sample and all provider face keys survive the pipe, with a neutral pose at the verified end");
+            check(Status(await client.Require("close")) == "accepted" && await client.Ended(),
+                "verified EOS and full presentation close the current user's pipe cleanly");
+            AssertTerminal(await serving.WaitAsync(token), fixture, worker, "closed", Duration, Duration, Duration, check);
+        }
+        finally
+        {
+            worker.AllowRetirement();
+            timeout.Cancel();
+            try { await serving; }
+            catch when (serving.IsCompleted) { }
+        }
+    }
+
+    static async Task RevokeAuthority(string scenario, Client client, Task serving, Fixture fixture,
+        CallbackFixture worker, CancellationToken token, Action<bool, string> check)
+    {
+        // The next callback packet is already validated and queued before authority is removed.
+        worker.PublishPackets();
+        await worker.ReadFullWatermark.WaitAsync(token);
+        var revoked = scenario == "terms" ? fixture.Speech.Terms : fixture.Admission;
+        var workspace = fixture.Workspace;
+        check(workspace.HashProjectFile(revoked.Path) == revoked.Sha256,
+            "the live fixture removes an exact current decision after its first private PCM reply");
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try { File.Delete(workspace.Resolve(revoked.Path)); break; }
+            catch (IOException error) when (OperatingSystem.IsWindows() && (error.HResult & 0xffff) == 32)
+            {
+                await Task.Delay(10, token);
+            }
+        }
+
+        // A command checks terms, and an idle session must notice withdrawn admission on its own.
+        var withheld = scenario == "terms" ? await client.NoAudioReply() : await client.Ended();
+        await worker.Stopping.WaitAsync(token);
+        check(withheld && !serving.IsCompleted && !worker.Retired,
+            "removing the live " + scenario + " closes the pipe before another PCM reply and cancels the active owner");
+        worker.AllowRetirement();
+        try { await Reject(serving, "Host reference is missing", token); }
+        catch (FileNotFoundException error) when (error.FileName == workspace.Resolve(revoked.Path)) { }
+        var outcome = ReadOutcome(workspace);
+        check(outcome.GetProperty("terminal").GetString() == "failed"
+            && Progress(outcome) == new BufferedPerformanceProgress(new Tick(2 * Block), new Tick(Block), new Tick(401))
+            && outcome.GetProperty("workerAttempt").GetString() == worker.Input!.Attempt
+            && worker.Retired && worker.AudioCleared && Claims(workspace) == 1,
+            "removing the live " + scenario + " preserves the exact failed attempt and releases the owner and retained audio");
+    }
+
+    static async Task Reject(Task action, string message, CancellationToken token)
+    {
+        try { await action.WaitAsync(token); }
+        catch (InvalidOperationException error) when (error.Message.Contains(message, StringComparison.Ordinal)) { return; }
+        throw new InvalidOperationException("Expected protected stream rejection: " + message);
+    }
+
+    static void AssertTerminal(PerformanceExecution<object> result, Fixture fixture, CallbackFixture worker,
+        string expected, int queued, int delivered, int presented, Action<bool, string> check)
+    {
+        var data = JsonSerializer.SerializeToElement(result.Data, Workspace.Json);
+        var receipt = data.GetProperty("evidence").Deserialize<FileIdentity>(Workspace.Json)!;
+        var outcome = ReadOutcome(fixture.Workspace);
+        var started = outcome.GetProperty("started").Deserialize<FileIdentity>(Workspace.Json)!;
+        using var start = JsonDocument.Parse(File.ReadAllBytes(fixture.Workspace.Resolve(started.Path)));
+        check(result.RequestSha256 == fixture.Request.Sha256
+            && data.GetProperty("stage").GetString() == "inferred-session-ended"
+            && data.GetProperty("profile").GetString() == Profile
+            && !data.GetProperty("qualified").GetBoolean()
+            && data.GetProperty("terminal").GetString() == expected && outcome.GetProperty("terminal").GetString() == expected
+            && Progress(outcome) == new BufferedPerformanceProgress(new Tick(queued), new Tick(delivered), new Tick(presented))
+            && outcome.GetProperty("workerAttempt").GetString() == worker.Input!.Attempt
+            && fixture.Workspace.HashProjectFile(receipt.Path) == receipt.Sha256
+            && fixture.Workspace.HashProjectFile(started.Path) == started.Sha256
+            && start.RootElement.GetProperty("open").Deserialize<FileIdentity>(Workspace.Json) == fixture.Open
+            && worker.Retired && worker.AudioCleared && worker.ClosedVerifications == (expected == "closed" ? 1 : 0),
+            "the " + expected + " inferred fixture binds exact request and progress, retires owned work and leaves no model qualification");
+    }
+
+    static JsonElement ReadOutcome(Workspace workspace)
+    {
+        var path = Directory.EnumerateFiles(workspace.Resolve("state/audio2face/live"), "outcome.json", SearchOption.AllDirectories).Single();
+        using var document = JsonDocument.Parse(File.ReadAllBytes(path));
+        return document.RootElement.Clone();
+    }
+
+    static int Claims(Workspace workspace)
+    {
+        var folder = workspace.Resolve("media/model-to-performance/audio2face");
+        return Directory.Exists(folder) ? Directory.EnumerateFiles(folder, "claim-*.json", SearchOption.AllDirectories).Count() : 0;
+    }
+
+    static BufferedPerformanceProgress? Progress(JsonElement data) =>
+        data.GetProperty("progress").Deserialize<BufferedPerformanceProgress>(Workspace.Json);
+    static string? Status(JsonElement response) => response.GetProperty("status").GetString();
+    static JsonElement Data(JsonElement response) => response.GetProperty("data");
+    static float[] Samples(JsonElement response) => Data(response).GetProperty("samples").EnumerateArray().Select(sample => sample.GetSingle()).ToArray();
+    static bool Pose(JsonElement response, string pose, float value) => Status(response) == "accepted"
+        && Data(response).GetProperty("pose").GetString() == pose
+        && Math.Abs(Data(response).GetProperty("values")[0].GetSingle() - value) < 1e-6f;
+
+    sealed record Fixture(Workspace Workspace, HostExecutionContext Context, FileIdentity Request, FileIdentity Open,
+        FileIdentity AlternateOpen, FileIdentity Admission, SpeechRequest Speech);
+
+    static Fixture Prepare(string root, string endpoint, string scenario)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "inputs"));
+        var workspace = new Workspace(root);
+        var references = new List<object>();
+        FileIdentity SaveBytes(string path, string kind, byte[] bytes)
+        {
+            File.WriteAllBytes(workspace.Resolve(path), bytes);
+            var identity = new FileIdentity(path, workspace.HashProjectFile(path));
+            references.Add(new { path, identity.Sha256, kind });
+            return identity;
+        }
+        FileIdentity Save<T>(string name, string kind, T record) =>
+            SaveBytes("inputs/" + name + ".json", kind, PerformanceJson.Encode(record));
+
+        var policy = Save("media", "policy", new { fixture = "synthetic CPU callback packets" });
+        var wav = SaveBytes("inputs/line.wav", "input", Wave());
+        var expiry = DateTimeOffset.UtcNow.AddMinutes(3);
+        var authorization = Save("authorization", "rights", new InputAuthorization(
+            "bubo-performance-input-authorization/v1", TaskId, "model-to-performance",
+            scenario == "scope" ? "speech-animation" : "speech-analysis", wav, expiry, true));
+        var payload = new FileIdentity("local-tools/inert", Build);
+        var installation = Save("installation", "input", new SpeechInstallation("bubo-audio2face-installation/v1",
+            "1ca0f02535ed774f5dbcd724a31cd486368dc783", "fixture", "regression", "test-model", "local-tools",
+            payload, payload, [], ProviderRate));
+        var terms = Save("terms", "rights", new SpeechTerms("bubo-audio2face-terms/v1", TaskId,
+            "local-audio2face-inference", installation, "test-model", expiry, true, 1));
+        var map = Save("map", "input", new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "JawOpen", "jaw", .1, .5)]));
+        var rig = Save("rig", "input", new Rig("bubo-face-rig/v1", RigFingerprint,
+            [new("jaw", "articulation", new("shapeKeyWeight", "Face", "Jaw"), .1, 0, 1)]));
+        var speech = new SpeechRequest(wav, authorization, installation, terms, map, Clock, new(Trim), new(Trim + Duration));
+        var admission = Save("admission", "rights", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", TaskId,
+            "model-to-performance-audio2face-live", true, expiry, speech, rig));
+        var limits = new LivePerformanceLimits(Rate, 1, Duration, Block, 16, 100, 400, 400, 400, Duration,
+            TimeSpan.FromSeconds(20), LiveUnderrun.HoldThenRelease);
+        var selection = new Audio2FaceLiveOpen("bubo-audio2face-live-open/v1", true, Ticket, speech, rig, admission, limits);
+        var open = Save("open", "input", selection);
+        var alternate = Save("alternate-open", "input", selection with { Ticket = Ticket with { Generation = 8 } });
+        var request = Save("request", "input", new PerformanceRequest("bubo-performance-request/v1", "inferred-stream", "stream",
+            Stream: new(true, open, endpoint) { Profile = scenario == "profile" ? "unregistered-profile" : Profile }));
+
+        File.WriteAllBytes(workspace.Resolve("context.json"), PerformanceJson.Encode(new
+        {
+            schemaVersion = "bubo-host-context/v1", projectRoot = root, task = TaskId,
+            roots = new { state = "state", staging = "staging", mediaState = "media", tools = new[] { "local-tools" },
+                inputs = new[] { "inputs" }, outputs = Array.Empty<string>() },
+            policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy,
+                engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = Build, registrySha256 = Build },
+                libraries = Array.Empty<string>() },
+            references, tools = Array.Empty<object>(),
+            budgets = new { timeoutSeconds = 20, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
+        }));
+        var context = HostExecutionContext.Load(root, "context.json");
+        return new(new Workspace(root, context), context, request, open, alternate, admission, speech);
+    }
+
+    sealed class Client(string endpoint, CancellationToken cancellation) : IDisposable
+    {
+        readonly NamedPipeClientStream pipe = new(".", endpoint, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        StreamReader? reader;
+
+        public async Task Connect()
+        {
+            await pipe.ConnectAsync(cancellation);
+            reader = new StreamReader(pipe, leaveOpen: true);
+        }
+
+        public async Task<JsonElement?> Send(string operation, FileIdentity? request = null, BufferedPerformanceTicket? ticket = null,
+            long? sequence = null, long? position = null, int? frames = null)
+        {
+            Tick? at = position is long tick ? new Tick(tick) : null;
+            var command = PerformanceJson.Encode(new { schemaVersion = "bubo-buffered-live-command/v1", operation,
+                request, ticket = request is null ? ticket ?? Ticket : null, sequence, position = at, frames }, indented: false);
+            await pipe.WriteAsync(command, cancellation);
+            await pipe.WriteAsync("\n"u8.ToArray(), cancellation);
+            var line = await reader!.ReadLineAsync(cancellation);
+            if (line is null) return null;
+            using var json = JsonDocument.Parse(line);
+            return json.RootElement.Clone();
+        }
+
+        public async Task<JsonElement> Require(string operation, FileIdentity? request = null, BufferedPerformanceTicket? ticket = null,
+            long? sequence = null, long? position = null, int? frames = null) =>
+            await Send(operation, request, ticket, sequence, position, frames)
+                ?? throw new EndOfStreamException("Inferred fixture disconnected during " + operation + ".");
+
+        public async Task<float[]> ReadAudio()
+        {
+            var received = new List<float>(Block);
+            while (received.Count < Block)
+            {
+                var samples = Samples(await Require("read-audio", frames: Block - received.Count));
+                received.AddRange(samples);
+                if (received.Count < Block) await Task.Delay(10, cancellation);
+            }
+            return received.ToArray();
+        }
+
+        public async Task<bool> Ended() => await reader!.ReadLineAsync(cancellation) is null;
+
+        public async Task<bool> NoAudioReply()
+        {
+            try { return await Send("read-audio", frames: Block) is null; }
+            catch (IOException) { return true; }
+        }
+
+        public void Dispose()
+        {
+            reader?.Dispose();
+            pipe.Dispose();
+        }
+    }
+
+    sealed class CallbackFixture(Workspace workspace, bool malformedEnd) : IPerformanceSpeech
+    {
+        static readonly long[] Ticks = [-267, 0, 267, 533, 800, 1067, 1333, 1600];
+        static readonly float[] Weights = [0f, .1f, .4f, .8f, .5f, .3f, .2f];
+        readonly TaskCompletionSource publish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource fullWatermark = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource retire = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        float[]? samples;
+        int calls, retired, closedVerifications;
+        public int Calls => Volatile.Read(ref calls);
+        public SpeechNativeInput? Input { get; private set; }
+        public int ProviderSamples { get; private set; }
+        public bool Retired => Volatile.Read(ref retired) != 0;
+        public bool AudioCleared => samples is not null && samples.All(value => value == 0);
+        public int ClosedVerifications => Volatile.Read(ref closedVerifications);
+        public Task Stopping => stopping.Task;
+        public Task ReadFullWatermark => fullWatermark.Task;
+        public void PublishPackets() => publish.TrySetResult();
+        public void FinishPackets()
+        {
+            PublishPackets();
+            finish.TrySetResult();
+        }
+        public void AllowRetirement() => retire.TrySetResult();
+
+        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+            CancellationToken cancellation) => throw new InvalidOperationException("Live fixture unexpectedly fell back to offline inference.");
+
+        public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+            CancellationToken cancellation)
+        {
+            Interlocked.Increment(ref calls);
+            Input = input;
+            revalidate();
+            using var wave = File.OpenRead(workspace.Resolve(input.Wav.Path));
+            var decoded = PcmWave.Decode(wave, input.PlayableStart.Value, input.PlayableEnd.Value, cancellation);
+            samples = decoded.Samples;
+            ProviderSamples = PcmWave.Resample(decoded, input.Installation.SamplingRate, cancellation).Length;
+            return new(decoded, ProviderSamples, input.Attempt + "/fixture-packets", Own(reserve, cancellation), ReadPacket, VerifyClosedPackets);
+        }
+
+        Task VerifyClosedPackets(int expectedBatches, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (!Retired || !fullWatermark.Task.IsCompletedSuccessfully || expectedBatches != 2)
+                throw new InvalidOperationException("The closed fixture must own exactly two frame packets.");
+            Interlocked.Increment(ref closedVerifications);
+            return Task.CompletedTask;
+        }
+
+        async Task Own(Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+        {
+            try
+            {
+                await reserve(cancellation);
+                await finish.Task.WaitAsync(cancellation);
+            }
+            finally
+            {
+                stopping.TrySetResult();
+                await retire.Task;
+                Interlocked.Exchange(ref retired, 1);
+            }
+        }
+
+        async Task<byte[]?> ReadPacket(Audio2FacePacketKind kind, int sequence, CancellationToken cancellation)
+        {
+            if (kind == Audio2FacePacketKind.Open)
+                return Bytes(writer =>
+                {
+                    writer.Write("BUBOAFS1"u8);
+                    writer.Write(ProviderRate);
+                    writer.Write(60);
+                    writer.Write(1);
+                    writer.Write(ProviderSamples);
+                    writer.Write(1);
+                    writer.Write((byte)0);
+                    writer.Write((byte)7);
+                    writer.Write("JawOpen"u8);
+                });
+            if (kind == Audio2FacePacketKind.Complete)
+                return Bytes(writer =>
+                {
+                    writer.Write("BUBOAFC1"u8);
+                    writer.Write(2);
+                    writer.Write(Weights.Length - (malformedEnd ? 1 : 0));
+                    writer.Write(ProviderSamples);
+                });
+            if (sequence > 1)
+            {
+                fullWatermark.TrySetResult();
+                return null;
+            }
+            if (sequence == 1) await publish.Task.WaitAsync(cancellation);
+            var from = sequence == 0 ? 0 : 3;
+            var to = sequence == 0 ? 3 : Weights.Length;
+            return Bytes(writer =>
+            {
+                writer.Write("BUBOAFB1"u8);
+                writer.Write(sequence);
+                writer.Write(sequence == 0 ? 533 : ProviderSamples);
+                writer.Write(to - from);
+                for (var index = from; index < to; index++)
+                {
+                    writer.Write(Ticks[index]);
+                    writer.Write(Ticks[index + 1]);
+                    writer.Write(Weights[index]);
+                }
+            });
+        }
+    }
+
+    static byte[] Wave() => Bytes(writer =>
+    {
+        float[] wave = [.825f, .875f, .925f, .. Playable, -.925f, -.975f];
+        writer.Write("RIFF"u8);
+        writer.Write(36 + sizeof(float) * wave.Length);
+        writer.Write("WAVEfmt "u8);
+        writer.Write(16);
+        writer.Write((ushort)3);
+        writer.Write((ushort)1);
+        writer.Write(Rate);
+        writer.Write(Rate * sizeof(float));
+        writer.Write((ushort)sizeof(float));
+        writer.Write((ushort)32);
+        writer.Write("data"u8);
+        writer.Write(sizeof(float) * wave.Length);
+        foreach (var sample in wave) writer.Write(sample);
+    });
+
+    static byte[] Bytes(Action<BinaryWriter> write)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true)) write(writer);
+        return stream.ToArray();
+    }
+}
