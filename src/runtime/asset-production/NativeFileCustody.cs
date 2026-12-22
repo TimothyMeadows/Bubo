@@ -69,6 +69,40 @@ public static class NativeFileCustody
 
     public static Stream OpenSingleLinkInput(string source) => OpenPhysicalReadFile(source, requireSingleLink: true);
 
+    internal static void RequireNoPrivateWaveAlias(string path, Stream opened, IReadOnlyList<string> privateWaves)
+    {
+        if (privateWaves.Count == 0 || !(OperatingSystem.IsWindows() || OperatingSystem.IsLinux())) return;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (privateWaves.Any(wave => path.Equals(wave, comparison))) return;
+
+        // Production verification opens actual FileStreams. A trusted injected
+        // stream can wrap the descriptor for instrumentation.
+        using var fallback = opened is FileStream ? null : OpenPhysicalReadFile(path);
+        var metadata = OpenedFileIdentity((opened as FileStream ?? fallback!).SafeFileHandle);
+        if (metadata.Links <= 1) return;
+        foreach (var wave in privateWaves)
+        {
+            using var physical = OpenPhysicalReadFile(wave);
+            var source = OpenedFileIdentity(physical.SafeFileHandle);
+            if (metadata.Device == source.Device && metadata.Index == source.Index)
+                throw new IOException("A registered metadata reference aliases a private WAV.");
+        }
+    }
+
+    static (ulong Device, ulong Index, uint Links) OpenedFileIdentity(SafeFileHandle handle)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (!GetFileInformationByHandle(handle, out var info) || (info.Attributes & 0x410) != 0 || info.Links == 0)
+                throw new IOException("The opened reference must be a physical regular Windows file.");
+            return (info.VolumeSerial, ((ulong)info.IndexHigh << 32) | info.IndexLow, info.Links);
+        }
+        var stat = LinuxStat(handle, "", 0x1000 /* AT_EMPTY_PATH */);
+        if ((stat.Mask & 0x105) != 0x105 || (stat.Mode & 0xf000) != 0x8000 || stat.LinkCount == 0)
+            throw new IOException("The opened reference must be a physical regular Linux file.");
+        return (((ulong)stat.DeviceMajor << 32) | stat.DeviceMinor, stat.Inode, stat.LinkCount);
+    }
+
     internal static FileStream OpenPhysicalReadFile(string source, Action<string>? beforePhysicalOpen = null,
         bool requireSingleLink = false)
     {

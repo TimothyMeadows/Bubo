@@ -33,6 +33,7 @@ public sealed class HostExecutionContext
         Predicate<HostFileReference> DeferUntilAuthorized)
     {
         public Func<HostFileReference, long?>? MaximumVerifiedBytes { get; init; }
+        public Action<string, Stream>? VerifyOpenedFile { get; init; }
     }
 
     public string Root { get; }
@@ -59,6 +60,7 @@ public sealed class HostExecutionContext
     public IReadOnlyList<HostFileReference> References { get; }
     public IReadOnlyList<HostFileReference> Tools { get; }
     public IReadOnlyList<string> ToolRoots => System.Array.AsReadOnly(toolRoots);
+    public bool HasReferenceOpenValidation => verification?.VerifyOpenedFile is not null;
 
     public static HostExecutionContext Load(string projectRoot, string contextPath) => Load(projectRoot, contextPath, null, default);
 
@@ -82,7 +84,8 @@ public sealed class HostExecutionContext
                 ? additional.OpenFile(file) : existing.OpenFile(file);
         }, reference => existing.DeferUntilAuthorized(reference) || additional.DeferUntilAuthorized(reference))
         {
-            MaximumVerifiedBytes = reference => Math.Min(ReferenceMaximum(existing, reference), ReferenceMaximum(additional, reference))
+            MaximumVerifiedBytes = reference => Math.Min(ReferenceMaximum(existing, reference), ReferenceMaximum(additional, reference)),
+            VerifyOpenedFile = existing.VerifyOpenedFile + additional.VerifyOpenedFile
         };
         return Load(Root, ContextPath, combined, cancellation, null, ContextSha256);
     }
@@ -359,7 +362,7 @@ public sealed class HostExecutionContext
     {
         if (verification is not null) maximumBytes = Math.Min(maximumBytes, ReferenceMaximum(verification, reference));
         return VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference", cancellation,
-            maximumBytes, minimumBytes, verification?.OpenFile, beforeBody);
+            maximumBytes, minimumBytes, verification is null ? null : OpenVerifiedReference, beforeBody);
     }
 
     static long ReferenceMaximum(ReferenceVerification verification, HostFileReference reference)
@@ -377,7 +380,18 @@ public sealed class HostExecutionContext
             throw Invalid("A matching registered host reference is required");
         var full = Full(Root, reference.Path);
         CheckComponents(full, false);
-        return verification is null ? File.OpenRead(full) : verification.OpenFile(full);
+        return OpenVerifiedReference(full);
+    }
+
+    Stream OpenVerifiedReference(string full)
+    {
+        var stream = verification is null ? File.OpenRead(full) : verification.OpenFile(full);
+        try
+        {
+            verification?.VerifyOpenedFile?.Invoke(full, stream);
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
     }
 
     public void EnsureReadAllowed(string path) => _ = ResolveReadPath(path);

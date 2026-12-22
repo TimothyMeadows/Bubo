@@ -342,14 +342,14 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             if (incremental && !usesCrypto)
                 throw new InvalidOperationException("Select a Linux incremental Audio2Face worker with the inventoried OpenSSL 3 mapping guard.");
         }
-        if (verifyBytes) CheckRegressionModel(install.Model, closure);
+        CheckRegressionModel(install.Model, closure);
         return install.Files;
     }
 
     void CheckRegressionModel(FileIdentity model, Dictionary<string, FileIdentity> closure)
     {
         var path = workspace.Resolve(model.Path);
-        using var stream = File.OpenRead(path);
+        using var stream = NativePerformanceDirectoryMover.OpenPhysicalReadFile(path, requireSingleLink: true);
         if (stream.Length is < 2 or > 65_536) throw new InvalidOperationException("Invalid regression model descriptor size.");
         var bytes = new byte[(int)stream.Length];
         stream.ReadExactly(bytes);

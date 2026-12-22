@@ -19,14 +19,19 @@ public static class PerformanceAudioContext
     internal static HostExecutionContext Load(string root, string path, string operation, string requestPath,
         Func<string, Stream> openWave, Func<string, Stream> openMetadata, CancellationToken cancellation)
     {
+        string[] privateWaves = [];
         var audio = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
-            file => IsWavePath(file) ? openWave(file) : openMetadata(file), IsPrivateWave);
+            file => IsWavePath(file) ? openWave(file) : openMetadata(file), IsPrivateWave)
+        {
+            VerifyOpenedFile = (path, stream) => NativeFileCustody.RequireNoPrivateWaveAlias(path, stream, privateWaves)
+        };
         return HostExecutionContext.Load(root, path, audio, cancellation, context =>
         {
             if (context.InspectionOnly)
                 throw new InvalidOperationException("Inspection-only context cannot execute an asset workflow");
             if (context.MediaOnly)
                 throw new InvalidOperationException("Local-media context cannot execute an asset workflow or inspection");
+            privateWaves = PrivateWavePaths(context);
             var workspace = new Workspace(context.Root, context);
             var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             var registry = context.References.ToDictionary(reference => reference.Path, comparer);
@@ -44,7 +49,7 @@ public static class PerformanceAudioContext
             var sha = context.HashReference(requestPath, "input", cancellation, MetadataMaximum);
             var requestRef = new FileIdentity(requestPath, sha);
             Bound(requestRef, "input", MetadataMaximum);
-            var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestRef, MetadataMaximum,
+            var request = PerformanceJson.LoadRegistered<PerformanceRequest>(workspace, requestRef, "input", MetadataMaximum,
                 PerformanceRequests.ValidateShape, cancellation).Value;
             PerformanceRequests.Validate(request, operation);
             if (request.Speech is not null || request.Stream?.Profile == PerformanceService.Audio2FaceRegressionBackend)
@@ -62,7 +67,7 @@ public static class PerformanceAudioContext
                 context.VerifyBoundedReference(stream.Open.Path, "input", stream.Open.Sha256, MetadataMaximum, cancellation);
                 if (stream.Profile is null)
                 {
-                    var open = PerformanceJson.Load<BufferedPerformanceOpen>(workspace, stream.Open, MetadataMaximum,
+                    var open = PerformanceJson.LoadRegistered<BufferedPerformanceOpen>(workspace, stream.Open, "input", MetadataMaximum,
                         cancellation: cancellation).Value;
                     Bound(open.Admission, "rights", MetadataMaximum);
                     Bound(open.Face, "input", FaceMaximum);
@@ -70,7 +75,7 @@ public static class PerformanceAudioContext
                 }
                 else if (stream.Profile == PerformanceService.Audio2FaceRegressionBackend)
                 {
-                    var open = PerformanceJson.Load<Audio2FaceLiveOpen>(workspace, stream.Open, MetadataMaximum,
+                    var open = PerformanceJson.LoadRegistered<Audio2FaceLiveOpen>(workspace, stream.Open, "input", MetadataMaximum,
                         cancellation: cancellation).Value;
                     Bound(open.Admission, "rights", MetadataMaximum);
                     Bound(open.Rig, "input", InstallationMaximum);
@@ -111,10 +116,15 @@ public static class PerformanceAudioContext
         var needsBounds = metadata is not null && context.References.Any(reference =>
             MetadataLimit(reference) is long bound
             && context.RegisteredReferenceByteLimit(reference.Path, reference.Kind, reference.Sha256, long.MaxValue) > bound);
-        if (!needsDeferral && !needsBounds) return context;
+        var privateWaves = PrivateWavePaths(context);
+        var needsAliasCheck = privateWaves.Length > 0 && !context.HasReferenceOpenValidation;
+        if (!needsDeferral && !needsBounds && !needsAliasCheck) return context;
         var verification = WaveVerification(openWave ?? OpenDefaultWave) with
         {
-            MaximumVerifiedBytes = MetadataLimit
+            MaximumVerifiedBytes = MetadataLimit,
+            VerifyOpenedFile = needsAliasCheck
+                ? (path, stream) => NativeFileCustody.RequireNoPrivateWaveAlias(path, stream, privateWaves)
+                : null
         };
         return context.WithDeferredReferences(verification, cancellation);
     }
@@ -139,6 +149,9 @@ public static class PerformanceAudioContext
         yield return (authorization, "rights", MetadataMaximum);
         yield return (terms, "rights", MetadataMaximum);
     }
+
+    static string[] PrivateWavePaths(HostExecutionContext context) => context.References.Where(IsPrivateWave)
+        .Select(reference => Path.GetFullPath(reference.Path, context.Root)).ToArray();
 
     static bool IsPrivateWave(Bubo.Host.HostFileReference reference) => reference.Kind == "input" && IsWavePath(reference.Path);
 

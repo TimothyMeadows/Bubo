@@ -143,6 +143,7 @@ public static class GpuGuardian
             // and never pass the protected WAV body through this child.
             var verification=new HostExecutionContext.ReferenceVerification(1,openReference,
                 reference=>deferWave && IsPrivateWave(reference));
+            string[] privateWaves=[];
             string? path=null;
             var context=HostExecutionContext.Load(options["root"],options["host-context"],verification,cancel.Token, admitted=>
             {
@@ -165,6 +166,9 @@ public static class GpuGuardian
                 job=parsed;
                 state=prefix+parsed.Id;
                 workspace=candidateWorkspace;
+                if(deferWave)
+                    privateWaves=admitted.References.Where(IsPrivateWave)
+                        .Select(reference=>Path.GetFullPath(reference.Path,admitted.Root)).ToArray();
                 var limits=AdmitReferenceLimits(admitted,parsed.Process);
                 RequireCurrentAuthority(parsed.Process);
                 if(parsed.Process.AuthorityExpiresAt is { } expires)
@@ -173,7 +177,11 @@ public static class GpuGuardian
                     if(remaining<=TimeSpan.Zero)throw new InvalidOperationException("GPU launch authority expired");
                     if(remaining.TotalMilliseconds<uint.MaxValue-1)cancel.CancelAfter(remaining);
                 }
-                return verification with {MaximumVerifiedBytes=reference=>limits.TryGetValue(reference,out var limit)?limit:null};
+                return verification with
+                {
+                    MaximumVerifiedBytes=reference=>limits.TryGetValue(reference,out var limit)?limit:null,
+                    VerifyOpenedFile=deferWave?(file,stream)=>NativeFileCustody.RequireNoPrivateWaveAlias(file,stream,privateWaves):null
+                };
             });
             if(job is null || workspace is null || state is null || path is null)
                 throw new InvalidOperationException("Missing authenticated guardian job");

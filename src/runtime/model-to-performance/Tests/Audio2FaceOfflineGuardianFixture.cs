@@ -113,7 +113,7 @@ internal static class Audio2FaceOfflineGuardianFixture
             {
                 foreach (var mode in new[] { "public-generate", "native-generate-refuse", "native-generate-cap",
                     "native-generate-prepare-withdrawal", "native-generate-prepare-expiry", "native-generate-lease-eof",
-                    "native-generate-inventory-withdrawal", "native-generate-reservation-expiry" })
+                    "native-generate-inventory-withdrawal", "native-generate-inventory-model", "native-generate-reservation-expiry" })
                     await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
                 if (OperatingSystem.IsWindows())
                     foreach (var mode in new[] { "native-live-refuse", "native-live-cap", "native-live-prepare-withdrawal",
@@ -146,7 +146,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         var leaseEof = mode.EndsWith("-lease-eof", StringComparison.Ordinal);
         var reservationExpiry = mode.EndsWith("-reservation-expiry", StringComparison.Ordinal);
         var inventoryWithdrawal = mode.EndsWith("-inventory-withdrawal", StringComparison.Ordinal);
-        var stageControl = prepareWithdrawal || prepareExpiry || leaseEof || reservationExpiry || inventoryWithdrawal;
+        var inventoryModelChange = mode == "native-generate-inventory-model";
+        var stageControl = prepareWithdrawal || prepareExpiry || leaseEof || reservationExpiry || inventoryWithdrawal || inventoryModelChange;
         var nativeLive = mode.StartsWith("native-live-", StringComparison.Ordinal);
         var realPreparation = publicGenerate || nativePublic;
         var workerName = (realPreparation ? "bubo-audio2face" : Image) + (OperatingSystem.IsWindows() ? ".exe" : "");
@@ -185,9 +186,12 @@ internal static class Audio2FaceOfflineGuardianFixture
         var policy = Json("inputs/media.json", new { fixture = true });
         var clockControl = new AuthorityClock(DateTimeOffset.UtcNow);
         var expiry = clockControl.GetUtcNow().AddMinutes(5);
+        var termsDeadline = expiry.AddMinutes(inventoryModelChange ? -1 : 1);
+        var liveDeadline = nativeLive ? expiry.AddMinutes(-2) : (DateTimeOffset?)null;
+        var expectedDeadline = liveDeadline ?? (termsDeadline < expiry ? termsDeadline : expiry);
         var terms = Json("inputs/terms.json", new SpeechTerms("bubo-audio2face-terms/v1", TaskId,
             "local-audio2face-inference", installationRef, installation.ModelId,
-            mode == "native-expired-terms" ? DateTimeOffset.UnixEpoch : expiry, true, 1));
+            mode == "native-expired-terms" ? DateTimeOffset.UnixEpoch : termsDeadline, true, 1));
         var sourcePath = Path.Combine(root, "inputs", "source.wav");
         WriteWave(sourcePath);
         var source = Identity("inputs/source.wav");
@@ -248,7 +252,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         {
             if (!file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
             {
-                if (mode == "initial-eof-withdrawal" && initialEof != 0 && file == Path.GetFullPath(map.Path, root))
+                if (mode == "initial-eof-withdrawal" && initialEof != 0 && file == Path.GetFullPath(installationRef.Path, root))
                     genericReadsAfterWaveEof++;
                 if (!observeMetadataGrowth || metadataGrowth.Item1 is not { } selected || file != Path.GetFullPath(selected.Path, root))
                     return File.OpenRead(file);
@@ -317,11 +321,20 @@ internal static class Audio2FaceOfflineGuardianFixture
         var speech = new Audio2FaceSpeech(workspace, host)
         {
             AuthorityTime = stageControl ? clockControl : TimeProvider.System,
-            ObserveLeasedInventoryEntry = inventoryWithdrawal ? entry =>
+            ObserveLeasedInventoryEntry = inventoryWithdrawal || inventoryModelChange ? entry =>
             {
                 if (entry != installation.Model.Path) return;
                 inventoryObservedAfterWav = stageEof.SequenceEqual([1, 1]);
-                WithdrawAuthorization();
+                if (inventoryWithdrawal) WithdrawAuthorization();
+                else
+                {
+                    var descriptor = Path.GetFullPath(installation.Model.Path, root);
+                    var bytes = File.ReadAllBytes(descriptor);
+                    var offset = bytes.AsSpan().IndexOf("fixture.bin"u8);
+                    if (offset < 0) throw new InvalidOperationException("The test model needs a known resource path.");
+                    bytes[offset] = (byte)'F';
+                    File.WriteAllBytes(descriptor, bytes);
+                }
             } : null
         };
         Audio2FaceSpeech.PreparedSpeech Prepare(string attempt)
@@ -497,6 +510,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 "native-expired-grant" or "native-expired-terms" => "authority or installation terms expired",
                 _ when prepareExpiry || reservationExpiry => "authority or installation terms expired",
                 _ when prepareWithdrawal || leaseEof || inventoryWithdrawal => "Host reference hash changed",
+                _ when inventoryModelChange => "Regression model descriptor changed",
                 _ when openRefusal => "registered WAV opener refused",
                 _ => "exact WAV size",
             };
@@ -504,7 +518,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 input = input with { Installation = installation with { SamplingRate = 24_000 } };
             if (mode == "native-wrong-map")
                 input = input with { Mapping = mapping with { Bindings = [mapping.Bindings[0] with { Gain = .25 }] } };
-            if (nativeLive) input = input with { LiveAdmission = liveAdmission };
+            if (nativeLive) input = input with { LiveAdmission = liveAdmission, LaunchDeadline = liveDeadline };
             var rejected = false;
             try
             {
@@ -519,15 +533,19 @@ internal static class Audio2FaceOfflineGuardianFixture
             { rejected = true; }
             if (stageControl)
             {
-                var leased = leaseEof || reservationExpiry || inventoryWithdrawal;
-                var retired = !leased || ReadGuardian(root).Outcome is { NativeRetired: true, Status: "failed" };
-                check(rejected && retired && (!inventoryWithdrawal || inventoryObservedAfterWav)
+                var leased = leaseEof || reservationExpiry || inventoryWithdrawal || inventoryModelChange;
+                var actual = leased ? ReadGuardian(root) : default;
+                var retired = !leased || actual.Outcome is { NativeRetired: true, Status: "failed" };
+                check(rejected && retired && (!(inventoryWithdrawal || inventoryModelChange) || inventoryObservedAfterWav)
                     && nativeReservations == (reservationExpiry ? 1 : 0)
                     && nativeOpens == (leased ? 2 : 1) && (leased ? stageEof.SequenceEqual([1, 1])
                         : stageReads[0] == 1 && stageEof[0] == 0)
                     && !File.Exists(workspace.Resolve(attempt + "/worker.log"))
                     && !File.Exists(workspace.Resolve(attempt + "/" + Observation)),
                     "production speech stops protected reads or launch when authority changes at its actual boundary: " + mode);
+                if (leased)
+                    check(actual.Job!.Process.AuthorityExpiresAt == expectedDeadline,
+                        "the original public native entry binds the earliest distinct protected deadline in the actual guardian job: " + mode);
                 return;
             }
             check(rejected && nativeReservations == 0 && nativeOpens == (openRefusal || growthCap ? 1 : 0)
@@ -657,7 +675,7 @@ internal static class Audio2FaceOfflineGuardianFixture
             Func<CancellationToken, Task> reserve, CancellationToken cancellation) => launch(input, reserve, cancellation);
     }
 
-    static void CreateHardLink(string source, string link)
+    internal static void CreateHardLink(string source, string link)
     {
         var created = OperatingSystem.IsWindows()
             ? CreateHardLinkWindows(link, source, IntPtr.Zero)

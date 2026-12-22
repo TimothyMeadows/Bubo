@@ -3,6 +3,7 @@ using System.Text.Json;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
+using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
 internal static class SpeechMetadataCapFixtures
 {
@@ -44,8 +45,60 @@ internal static class SpeechMetadataCapFixtures
                     if (cli is not null) await CliBound(cli, oversized, operation, role, check);
                 }
             }
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+                await VerifyCrossExtensionAlias(parent.FullName, cli, check);
         }
         finally { parent.Delete(recursive: true); }
+    }
+
+    static async Task VerifyCrossExtensionAlias(string parent, string? cli, Action<bool, string> check)
+    {
+        const string alias = "inputs/registered-sample.bin";
+        const string expected = "A registered metadata reference aliases a private WAV.";
+        var selected = Path.GetFullPath(alias, parent);
+        var aliasReads = 0;
+        var waveOpens = 0;
+        var aliasOpens = 0;
+        Stream Observe(string path)
+        {
+            if (path != selected) return File.OpenRead(path);
+            aliasOpens++;
+            return new ObservedMetadata(path, () => aliasReads++);
+        }
+        Stream OpenWave(string path)
+        {
+            waveOpens++;
+            throw new InvalidOperationException("The protected WAV cannot open for a generic reference scan.");
+        }
+        HostExecutionContext Load(Fixture fixture) => PerformanceAudioContext.Load(fixture.Root, HostPath, "speech",
+            fixture.Dispatch.Path, OpenWave, Observe, default);
+
+        var standalone = Create(Path.Combine(parent, "same-bytes-independent"), "speech", addAlias: true, crossLinked: false);
+        selected = Path.GetFullPath(alias, standalone.Root);
+        var admitted = Load(standalone);
+        check(aliasOpens == 1 && aliasReads > 0 && waveOpens == 0,
+            "an unrelated registered hard link with the WAV's exact bytes retains its distinct readable physical identity");
+
+        var linked = Create(Path.Combine(parent, "cross-extension"), "speech", addAlias: true, crossLinked: true);
+        selected = Path.GetFullPath(alias, linked.Root);
+        AssertAliasBoundary(() => _ = Load(linked), linked.Root, "startup");
+        if (cli is not null) await CliBound(cli, linked, "speech", "cross-extension alias", check, expected);
+
+        selected = Path.GetFullPath(alias, standalone.Root);
+        File.Delete(selected);
+        Audio2FaceOfflineGuardianFixture.CreateHardLink(Path.Combine(standalone.Root, "inputs/take.wav"), selected);
+        AssertAliasBoundary(() => admitted.ValidateFresh(), standalone.Root, "repeated");
+
+        void AssertAliasBoundary(Action attempt, string root, string stage)
+        {
+            aliasOpens = aliasReads = 0;
+            var rejected = false;
+            try { attempt(); }
+            catch (IOException error) when (error.Message == expected) { rejected = true; }
+            check(rejected && aliasOpens == 1 && aliasReads == 0 && waveOpens == 0
+                && !Directory.Exists(Path.Combine(root, "state")),
+                "a registered cross-extension WAV hard link is refused before any protected bytes are read: " + stage);
+        }
     }
 
     static void AssertBound(Action action, Func<int> readCount, Action<bool, string> check, string boundary)
@@ -57,7 +110,8 @@ internal static class SpeechMetadataCapFixtures
         check(rejected && readCount() == 0, "selected speech metadata is bounded before any body read: " + boundary);
     }
 
-    static async Task CliBound(string cli, Fixture fixture, string operation, string role, Action<bool, string> check)
+    static async Task CliBound(string cli, Fixture fixture, string operation, string role, Action<bool, string> check,
+        string expected = "size is outside its verified byte bounds")
     {
         var info = new ProcessStartInfo(Path.GetExtension(cli).Equals(".dll", StringComparison.OrdinalIgnoreCase) ? "dotnet" : cli)
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
@@ -74,10 +128,10 @@ internal static class SpeechMetadataCapFixtures
             using var response = JsonDocument.Parse(await stdout);
             var detail = await stderr;
             check(process.ExitCode != 0 && response.RootElement.GetProperty("status").GetString() == "failed"
-                && response.RootElement.GetProperty("error").GetString()!.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)
-                && detail.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)
+                && response.RootElement.GetProperty("error").GetString()!.Contains(expected, StringComparison.Ordinal)
+                && detail.Contains(expected, StringComparison.Ordinal)
                 && !Directory.Exists(Path.Combine(fixture.Root, "state")),
-                "real CLI refuses the independently oversized metadata before publishing session or worker state: " + operation + " " + role);
+                "real CLI refuses the invalid protected metadata before publishing session or worker state: " + operation + " " + role);
         }
         finally
         {
@@ -86,7 +140,7 @@ internal static class SpeechMetadataCapFixtures
         }
     }
 
-    static Fixture Create(string root, string operation, string? oversized = null)
+    static Fixture Create(string root, string operation, string? oversized = null, bool addAlias = false, bool crossLinked = false)
     {
         Directory.CreateDirectory(Path.Combine(root, "inputs"));
         var references = new List<object>();
@@ -109,6 +163,14 @@ internal static class SpeechMetadataCapFixtures
         const string task = "guard-metadata";
         var expires = DateTimeOffset.UtcNow.AddMinutes(10);
         var wav = SaveBytes("take.wav", "input", [7, 4, 2]);
+        if (addAlias)
+        {
+            const string alias = "inputs/registered-sample.bin";
+            var source = crossLinked ? Path.GetFullPath(wav.Path, root) : Path.Combine(root, "inputs", "independent.bin");
+            if (!crossLinked) File.Copy(Path.GetFullPath(wav.Path, root), source);
+            Audio2FaceOfflineGuardianFixture.CreateHardLink(source, Path.GetFullPath(alias, root));
+            references.Add(new { Path = alias, wav.Sha256, kind = "input" });
+        }
         var policy = Save("media", "policy", new { fixture = true });
         var payload = new FileIdentity("tools/inert", new string('a', 64));
         var installation = Save("installation", "input", new SpeechInstallation("bubo-audio2face-installation/v1",
