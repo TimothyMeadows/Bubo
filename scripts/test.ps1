@@ -40,6 +40,8 @@ try {
     if (Get-Command node -ErrorAction SilentlyContinue) {
         node tests/test-performance-web-adapters.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Facial playback adapter checks failed.' }
+        node tests/test-performance-review-preview.mjs
+        if ($LASTEXITCODE -ne 0) { throw 'Facial review preview checks failed.' }
     }
     python -X utf8 tests/test-floor-plan-authoring.py
     if ($LASTEXITCODE -ne 0) { throw 'Floor-plan fixed authoring admission checks failed.' }

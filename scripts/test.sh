@@ -23,6 +23,7 @@ python3 -I -B tests/test-performance-gnm.py
 python3 -B tests/test-performance-native-curves.py
 if command -v node >/dev/null 2>&1; then
   node tests/test-performance-web-adapters.mjs
+  node tests/test-performance-review-preview.mjs
 fi
 python3 tests/test-floor-plan-authoring.py
 python3 tests/test-floor-plan-export-geometry.py

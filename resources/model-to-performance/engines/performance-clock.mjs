@@ -59,9 +59,18 @@ export function playableAudio(sealed) {
   return {assetId, start};
 }
 
-export function bindClockedPerformance({
+export function bindClockedPerformance(options) {
+  return bindClock(options, false);
+}
+
+/** Bind the local review controller with paused sampling from the ready state. */
+export function bindClockedPerformanceReview(options) {
+  return bindClock(options, true);
+}
+
+function bindClock({
   actor, performance, curves, audio, now = () => globalThis.performance.now(), releaseMs = 100
-}) {
+}, review) {
   if (!actor || activeActors.has(actor) || typeof now !== 'function') fail('A free actor instance and a renderer clock are required.');
   const {rate, length} = playbackBounds(performance);
   range(releaseMs, 0, 1000, 'Interrupt release');
@@ -113,13 +122,21 @@ export function bindClockedPerformance({
         await Promise.allSettled([prior]);
       }
       controller.signal.throwIfAborted();
-      return transport[method](...args, operation);
+      if (review && ['seek', 'pause', 'setRate'].includes(method) && playbackLost()) return false;
+      await transport[method](...args, operation);
+      return true;
     });
     flight = {task, controller};
     try {
-      await task;
+      const applied = await task;
       controller.signal.throwIfAborted();
-      if (id === generation) state = next;
+      if (id !== generation) return;
+      if (applied) state = next;
+      else {
+        // Ending must not drain the control that just detected the loss.
+        flight = null;
+        endPlayback(true);
+      }
     } finally {
       if (flight?.task === task) flight = null;
     }
@@ -142,6 +159,10 @@ export function bindClockedPerformance({
     retirement = ending;
     const clear = () => { if (retirement === ending) retirement = undefined; };
     void ending.then(clear, clear);
+  }
+
+  function playbackLost() {
+    return state === 'playing' && transport.read().state === 'lost';
   }
 
   return Object.freeze({
@@ -201,7 +222,7 @@ export function bindClockedPerformance({
         endPlayback(true);
         return;
       }
-      if (sample.state === 'scheduled') {
+      if (sample.state === 'scheduled' && !review) {
         resetPose();
         return;
       }
@@ -221,6 +242,21 @@ export function bindClockedPerformance({
         activeTransports.delete(transport);
       });
       return disposal;
-    }
+    },
+    ...(review ? {
+      observeLoss() {
+        if (!playbackLost()) return false;
+        endPlayback(true);
+        return true;
+      },
+      async scrub(position) {
+        if (retirement) await retirement;
+        enforce('ready', 'paused', 'ended');
+        const destination = range(tick(position, 'Seek'), 0, length, 'Seek');
+        releasing = null;
+        await change('seek', [destination], 'paused');
+        lastTime = destination;
+      }
+    } : {})
   });
 }

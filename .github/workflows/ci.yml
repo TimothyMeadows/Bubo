@@ -26,11 +26,17 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/build.ps1 -Configuration Release
+      - name: Restore locked presentation fixture dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Executable regression fixtures
         if: runner.os != 'Windows'
+        env:
+          BUBO_REQUIRE_PERFORMANCE_REVIEW: '1'
         run: bash scripts/test.sh Release
       - name: Executable regression fixtures
         if: runner.os == 'Windows'
+        env:
+          BUBO_REQUIRE_PERFORMANCE_REVIEW: '1'
         shell: pwsh
         run: ./scripts/test.ps1 -Configuration Release
       - name: Archive complete prebuilt runtime
