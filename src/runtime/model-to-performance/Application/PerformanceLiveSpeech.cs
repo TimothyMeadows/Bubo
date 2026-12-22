@@ -13,6 +13,7 @@ public sealed partial class PerformanceService
     const string Audio2FaceLiveSchema = "bubo-audio2face-live-open/v1";
     const string Audio2FaceLiveAdmissionSchema = "bubo-audio2face-live-admission/v1";
     const string Audio2FaceLivePurpose = "model-to-performance-audio2face-live";
+    internal Action<BufferedPipeOutcome>? ObserveLiveTerminalReply { get; init; }
 
     sealed record AdmittedLiveSpeech(AdmittedSpeech Speech, BufferedPerformanceTicket Ticket,
         LivePerformanceLimits Limits, string RigFingerprint, string[] Channels, float[] Neutral, DateTimeOffset ExpiresAt,
@@ -48,7 +49,7 @@ public sealed partial class PerformanceService
         Task? readerMonitor = null;
         Task? workerMonitor = null;
         Action? verifyPlaybackAuthority = null;
-        Func<FileIdentity>? verifyReservation = null;
+        Func<bool, FileIdentity?>? verifyReservation = null;
         Exception? failure = null;
 
         ILocalPerformanceTransport OpenTransport(Hephaera.AssetProduction.Workspace _, FileIdentity exactOpen,
@@ -56,17 +57,18 @@ public sealed partial class PerformanceService
         {
             endpointRegistration = token.Register(retirement.Cancel);
             var admitted = AdmitLiveSpeech(exactOpen, requestId, retirement.Token);
-            verifyReservation = admitted.Speech.VerifyClaim;
+            verifyReservation = required => required ? admitted.Speech.VerifyClaim() : admitted.Speech.VerifyIssuedClaim();
             var input = admitted.Speech.Input with { LaunchDeadline = admitted.ExpiresAt };
             workerAttempt = input.Attempt;
             var remaining = admitted.ExpiresAt - (time ?? TimeProvider.System).GetUtcNow();
             if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("Incremental Audio2Face access expired before opening playback.");
             deadline.CancelAfter(remaining);
             authorityWatcher = WatchAuthority(admitted.VerifyPlaybackAuthority, retirement.Token);
-            var startedWorker = speech.StartLive(input, () => admitted.VerifyPlaybackAuthority(retirement.Token), reserveToken =>
+            var startedWorker = speech.StartLive(input, () => admitted.VerifyPlaybackAuthority(retirement.Token), async reserveToken =>
             {
-                admitted.VerifyPlaybackAuthority(reserveToken);
-                return admitted.Speech.Reserve(reserveToken);
+                using var activeReservation = CancellationTokenSource.CreateLinkedTokenSource(reserveToken, retirement.Token);
+                admitted.VerifyPlaybackAuthority(activeReservation.Token);
+                await admitted.Speech.Reserve(activeReservation.Token);
             }, retirement.Token);
             worker = startedWorker;
             workerMonitor = InterruptOnFailure(startedWorker.Completion);
@@ -111,8 +113,9 @@ public sealed partial class PerformanceService
         {
             outcome = await BufferedPerformancePipe.ServeOnce(workspace, selection.Endpoint, null, pipe.Token,
                 selection.Open, counters => progress = counters, OpenTransport, () => verifyPlaybackAuthority!.Invoke(),
-                verifyClose: () => _ = verifyReservation!.Invoke());
+                verifyTerminal: operation => _ = verifyReservation!.Invoke(operation == "close"));
             deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+            if (outcome.Terminal is "closed" or "canceled") ObserveLiveTerminalReply?.Invoke(outcome);
             if (outcome.Terminal == "closed") verifyPlaybackAuthority!.Invoke();
         }
         catch (Exception error) { failure = error; }
@@ -133,12 +136,13 @@ public sealed partial class PerformanceService
         }
 
         FileIdentity? claim = null;
-        if (failure is null && outcome?.Terminal == "closed")
+        if (failure is null && outcome is { Terminal: "closed" or "canceled" })
         {
             try
             {
-                cancellation.ThrowIfCancellationRequested();
-                claim = verifyReservation!.Invoke();
+                var closed = outcome.Terminal == "closed";
+                if (closed) cancellation.ThrowIfCancellationRequested();
+                claim = verifyReservation!.Invoke(closed);
             }
             catch (Exception error) { failure = error; }
         }

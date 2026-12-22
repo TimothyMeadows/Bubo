@@ -125,7 +125,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             var scoped = PerformanceAudioContext.GuardMetadata(context);
             if (!ReferenceEquals(scoped, context))
                 return new PerformanceService(new Workspace(workspace.Root, scoped), scoped, buildSha256, authoring, speech,
-                    gnm, directoryMover, captureDecoder) { SpeechTime = SpeechTime }
+                    gnm, directoryMover, captureDecoder) { SpeechTime = SpeechTime, ObserveLiveTerminalReply = ObserveLiveTerminalReply }
                     .ExecuteCore(operation, requestPath, cancellation, execute);
         }
         return ExecuteCore(operation, requestPath, cancellation, execute);

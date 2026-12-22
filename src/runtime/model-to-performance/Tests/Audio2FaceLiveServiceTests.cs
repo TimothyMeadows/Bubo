@@ -28,7 +28,8 @@ internal static class Audio2FaceLiveServiceTests
         {
             await RawEndpoint(check);
             foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large",
-                "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "cancel-reservation", "claim-closure" })
+                "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "cancel-reservation",
+                "claim-closure", "claim-cancel", "claim-publication" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
@@ -67,12 +68,33 @@ internal static class Audio2FaceLiveServiceTests
             using var file = File.OpenWrite(fixture.Workspace.Resolve(fixture.Speech.Wav.Path));
             file.SetLength(PcmWave.MaximumBytes + 1);
         }
-        var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos", deferReservation: scenario == "cancel-reservation");
-        var service = new PerformanceService(fixture.Workspace, fixture.Context, Build, null!, worker)
-        { SpeechTime = scenario == "speech-expiry-during-live-check" ? time : TimeProvider.System };
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
+        var replyWritten = new TaskCompletionSource<BufferedPipeOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowPublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos", deferReservation: scenario == "cancel-reservation");
+        var service = new PerformanceService(fixture.Workspace, fixture.Context, Build, null!, worker)
+        {
+            SpeechTime = scenario == "speech-expiry-during-live-check" ? time : TimeProvider.System,
+            ObserveLiveTerminalReply = scenario == "claim-publication" ? outcome =>
+            {
+                replyWritten.TrySetResult(outcome);
+                allowPublication.Task.WaitAsync(token).GetAwaiter().GetResult();
+            } : null
+        };
         var serving = service.Execute("stream", fixture.Request.Path, token);
+
+        async Task CheckFailedReservation(FileIdentity originalClaim, BufferedPerformanceProgress expected, int closedVerifications, string name)
+        {
+            await Reject(serving, "Performance reference digest changed: " + originalClaim.Path, token);
+            var outcome = ReadOutcome(fixture.Workspace);
+            var workerInput = worker.Input!;
+            check(outcome.GetProperty("terminal").GetString() == "failed" && !outcome.TryGetProperty("claim", out _)
+                && outcome.GetProperty("workerAttempt").GetString() == workerInput.Attempt && Progress(outcome) == expected
+                && Claims(fixture.Workspace) == 1 && Reservation(fixture.Workspace, workerInput.Wav) != originalClaim
+                && worker.Retired && worker.AudioCleared && worker.ClosedVerifications == closedVerifications, name);
+        }
+
         try
         {
             if (scenario == "profile")
@@ -166,14 +188,30 @@ internal static class Audio2FaceLiveServiceTests
                     "the pipe plays the exact trimmed PCM and maps callback samples at master ticks across the negative preroll");
             }
 
-            if (scenario == "cancel")
+            if (scenario is "cancel" or "claim-cancel")
             {
-                check(Status(await client.Require("cancel", ticket: Ticket with { Generation = Ticket.Generation - 1 })) == "stale"
-                    && Status(await client.Require("cancel")) == "accepted", "only the selected actor generation can cancel this line");
+                check(Status(await client.Require("cancel", ticket: Ticket with { Generation = Ticket.Generation - 1 })) == "stale",
+                    "only the selected actor generation can cancel this line");
+                var changedClaim = scenario == "claim-cancel" ? worker.ChangeReservation() : null;
+                if (changedClaim is null)
+                    check(Status(await client.Require("cancel")) == "accepted", "a charged active actor receives its cancellation acknowledgement promptly");
+                else
+                {
+                    var replyWithheld = false;
+                    try { replyWithheld = await client.Send("cancel") is null; }
+                    catch (IOException) { replyWithheld = true; }
+                    check(replyWithheld, "a changed charged reservation withholds the cancel acknowledgement");
+                }
                 await worker.Stopping.WaitAsync(token);
                 check(!serving.IsCompleted && !worker.Retired,
                     "stream completion waits for the canceled worker's owned resources to retire");
                 worker.AllowRetirement();
+                if (changedClaim is not null)
+                {
+                    await CheckFailedReservation(changedClaim, new(new Tick(Block), new Tick(Block), new Tick(401)), 0,
+                        "cancel stops the worker promptly and preserves its changed charged reservation and failed outcome");
+                    return;
+                }
                 var canceled = await serving.WaitAsync(token);
                 AssertTerminal(canceled, fixture, worker, "canceled", Block, Block, 401, check);
                 return;
@@ -268,23 +306,29 @@ internal static class Audio2FaceLiveServiceTests
                 var replyWithheld = false;
                 try { replyWithheld = await client.Send("close") is null; }
                 catch (IOException) { replyWithheld = true; }
-                await Reject(serving, "Performance reference digest changed: " + originalClaim.Path, token);
-                var outcome = ReadOutcome(fixture.Workspace);
-                check(replyWithheld && outcome.GetProperty("terminal").GetString() == "failed"
-                    && !outcome.TryGetProperty("claim", out _)
-                    && outcome.GetProperty("workerAttempt").GetString() == input.Attempt
-                    && Progress(outcome) == new BufferedPerformanceProgress(new Tick(Duration), new Tick(Duration), new Tick(Duration))
-                    && Claims(fixture.Workspace) == 1 && Reservation(fixture.Workspace, input.Wav) != originalClaim
-                    && worker.Retired && worker.AudioCleared && worker.ClosedVerifications == 1,
-                    "changing the original reservation with complete live playback withholds the close acknowledgement and leaves a charged failed attempt");
+                check(replyWithheld, "changing the original reservation withholds the close acknowledgement");
+                await CheckFailedReservation(originalClaim, new(new Tick(Duration), new Tick(Duration), new Tick(Duration)), 1,
+                    "complete playback with a changed reservation leaves a charged failed attempt");
                 return;
             }
             check(Status(await client.Require("close")) == "accepted" && await client.Ended(),
                 "verified EOS and full presentation close the current user's pipe cleanly");
+            if (scenario == "claim-publication")
+            {
+                var outcome = await replyWritten.Task.WaitAsync(token);
+                check(outcome.Terminal == "closed" && !Directory.EnumerateFiles(fixture.Workspace.Resolve("state/audio2face/live"),
+                    "outcome.json", SearchOption.AllDirectories).Any(), "the real close acknowledgement precedes publication");
+                var originalClaim = worker.ChangeReservation(replaceFile: true);
+                allowPublication.TrySetResult();
+                await CheckFailedReservation(originalClaim, new(new Tick(Duration), new Tick(Duration), new Tick(Duration)), 1,
+                    "a reservation replacement after the accepted close cannot publish successful evidence");
+                return;
+            }
             AssertTerminal(await serving.WaitAsync(token), fixture, worker, "closed", Duration, Duration, Duration, check);
         }
         finally
         {
+            allowPublication.TrySetResult();
             worker.AllowRetirement();
             timeout.Cancel();
             try { await serving; }
@@ -478,9 +522,12 @@ internal static class Audio2FaceLiveServiceTests
         var started = outcome.GetProperty("started").Deserialize<FileIdentity>(Workspace.Json)!;
         using var start = JsonDocument.Parse(File.ReadAllBytes(fixture.Workspace.Resolve(started.Path)));
         var hasClaim = outcome.TryGetProperty("claim", out var retainedClaim);
-        var bindingMatches = expected == "closed"
-            ? hasClaim && retainedClaim.Deserialize<FileIdentity>(Workspace.Json) == Reservation(fixture.Workspace, fixture.Speech.Wav)
-            : !hasClaim;
+        var bindingMatches = Claims(fixture.Workspace) switch
+        {
+            1 => hasClaim && retainedClaim.Deserialize<FileIdentity>(Workspace.Json) == Reservation(fixture.Workspace, fixture.Speech.Wav),
+            0 => expected == "canceled" && !hasClaim,
+            _ => false
+        };
         check(result.RequestSha256 == fixture.Request.Sha256
             && data.GetProperty("stage").GetString() == "inferred-session-ended"
             && data.GetProperty("profile").GetString() == Profile
@@ -721,10 +768,18 @@ internal static class Audio2FaceLiveServiceTests
         public void AllowReservation() => reservation.TrySetResult();
         public void Fail() => finish.TrySetException(new InvalidOperationException("Synthetic provider failure under backpressure."));
 
-        public FileIdentity ChangeReservation()
+        public FileIdentity ChangeReservation(bool replaceFile = false)
         {
             var original = Reservation(workspace, Input!.Wav);
-            File.AppendAllText(workspace.Resolve(original.Path), "\n");
+            var file = workspace.Resolve(original.Path);
+            if (replaceFile)
+            {
+                var replacement = file + ".fixture-replacement";
+                File.Copy(file, replacement);
+                File.AppendAllText(replacement, "\n");
+                File.Move(replacement, file, overwrite: true);
+            }
+            else File.AppendAllText(file, "\n");
             return original;
         }
 

@@ -9,7 +9,11 @@ public sealed partial class PerformanceService
     internal TimeProvider SpeechTime { get; init; } = TimeProvider.System;
     sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
         Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority,
-        Func<CancellationToken, Task> Reserve, Func<FileIdentity> VerifyClaim);
+        Func<CancellationToken, Task> Reserve, Func<FileIdentity?> VerifyIssuedClaim)
+    {
+        internal FileIdentity VerifyClaim() => VerifyIssuedClaim()
+            ?? throw new InvalidOperationException("Audio2Face output requires the original attempt reservation.");
+    }
 
     async Task<object> GenerateSpeech(PerformanceRequest request, CancellationToken cancellation)
     {
@@ -91,6 +95,7 @@ public sealed partial class PerformanceService
         var input = new SpeechNativeInput(attempt, install, selection.Installation, selection.Terms, selection.Wav,
             selection.Authorization, selection.Map, mapping, selection.Clock, selection.PlayableStart, selection.PlayableEnd,
             terms.MaximumAttempts) { LiveAdmission = liveAdmission };
+        var reservationWrite = new object();
         FileIdentity? reserved = null;
         Task Reserve(CancellationToken token)
         {
@@ -99,7 +104,8 @@ public sealed partial class PerformanceService
             Directory.CreateDirectory(workspace.ResolveWrite(claims));
             using var ownership = workspace.Lock(claims + "/claim.lock");
             token.ThrowIfCancellationRequested();
-            if (reserved is not null) throw new InvalidOperationException("This Audio2Face attempt already has a reservation.");
+            lock (reservationWrite)
+                if (reserved is not null) throw new InvalidOperationException("This Audio2Face attempt already has a reservation.");
             var allowance = claims + "/allowance.json";
             if (!File.Exists(workspace.Resolve(allowance)))
                 _ = PerformanceJson.Write(workspace, allowance, input.MaximumAttempts);
@@ -108,21 +114,26 @@ public sealed partial class PerformanceService
                     .Take(Math.Min(original, input.MaximumAttempts)).Count() >= Math.Min(original, input.MaximumAttempts))
                 throw new InvalidOperationException("The immutable Audio2Face attempt allowance for this source is exhausted.");
             VerifyPlaybackAuthority(token);
-            reserved = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
+            lock (reservationWrite)
             {
-                task = context.TaskId, attempt, RequestId = requestId, selection.Wav, selection.Installation, selection.Terms,
-                runtimeBuildSha256 = buildSha256, reservedAt = DateTimeOffset.UtcNow
-            });
+                token.ThrowIfCancellationRequested();
+                reserved = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
+                {
+                    task = context.TaskId, attempt, RequestId = requestId, selection.Wav, selection.Installation, selection.Terms,
+                    runtimeBuildSha256 = buildSha256, reservedAt = DateTimeOffset.UtcNow
+                });
+            }
             return Task.CompletedTask;
         }
-        FileIdentity VerifyClaim()
+        FileIdentity? VerifyIssuedClaim()
         {
-            var claim = reserved ?? throw new InvalidOperationException("Audio2Face output requires the original attempt reservation.");
-            _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
+            FileIdentity? claim;
+            lock (reservationWrite) claim = reserved;
+            if (claim is not null) _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
             return claim;
         }
         return new AdmittedSpeech(input, grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt,
-            Fresh, VerifyPlaybackAuthority, Reserve, VerifyClaim);
+            Fresh, VerifyPlaybackAuthority, Reserve, VerifyIssuedClaim);
     }
 
     (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef,

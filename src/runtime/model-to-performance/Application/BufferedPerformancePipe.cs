@@ -51,7 +51,7 @@ public static class BufferedPerformancePipe
     internal static async Task<BufferedPipeOutcome> ServeOnce(Workspace workspace, string endpoint,
         TimeProvider? time, CancellationToken cancellation, FileIdentity? expectedOpen,
         Action<BufferedPerformanceProgress>? retainProgress, OpenLocalPerformanceTransport? openTransport = null,
-        Action? verifyAuthority = null, Action? verifyClose = null)
+        Action? verifyAuthority = null, Action<string>? verifyTerminal = null)
     {
         ValidateEndpoint(endpoint);
         CheckTransportSelection(expectedOpen, openTransport);
@@ -66,12 +66,12 @@ public static class BufferedPerformancePipe
                 PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 4096, 4096);
         await pipe.WaitForConnectionAsync(overall.Token);
         return await ServeConnected(workspace, pipe, time, overall.Token, expectedOpen, retainProgress, openTransport,
-            verifyAuthority, verifyClose);
+            verifyAuthority, verifyTerminal);
     }
 
     internal static async Task<BufferedPipeOutcome> ServeConnected(Workspace workspace, Stream pipe, TimeProvider? time,
         CancellationToken overall, FileIdentity? expectedOpen, Action<BufferedPerformanceProgress>? retainProgress,
-        OpenLocalPerformanceTransport? openTransport = null, Action? verifyAuthority = null, Action? verifyClose = null)
+        OpenLocalPerformanceTransport? openTransport = null, Action? verifyAuthority = null, Action<string>? verifyTerminal = null)
     {
         CheckTransportSelection(expectedOpen, openTransport);
         var input = new CommandReader();
@@ -83,7 +83,7 @@ public static class BufferedPerformancePipe
         using var transport = openTransport is null
             ? new PreparedTransport(BufferedPerformanceTransport.Open(workspace, open, time, overall))
             : openTransport(workspace, open, time, overall);
-        return await RunSession(pipe, input, transport, overall, retainProgress, verifyAuthority, verifyClose);
+        return await RunSession(pipe, input, transport, overall, retainProgress, verifyAuthority, verifyTerminal);
     }
 
     static void CheckTransportSelection(FileIdentity? expectedOpen, OpenLocalPerformanceTransport? openTransport)
@@ -93,7 +93,7 @@ public static class BufferedPerformancePipe
     }
 
     static async Task<BufferedPipeOutcome> RunSession(Stream pipe, CommandReader input, ILocalPerformanceTransport transport,
-        CancellationToken overall, Action<BufferedPerformanceProgress>? retainProgress, Action? verifyAuthority, Action? verifyClose)
+        CancellationToken overall, Action<BufferedPerformanceProgress>? retainProgress, Action? verifyAuthority, Action<string>? verifyTerminal)
     {
         long delivered = 0;
         BufferedPerformanceProgress Progress() => transport.Progress() with { HandedToPlayback = new Tick(delivered) };
@@ -123,10 +123,11 @@ public static class BufferedPerformancePipe
                 }
                 if (audioFrames != 0 || result is { Operation: "close" or "present", Status: "accepted" })
                     verifyAuthority?.Invoke();
-                if (result is { Operation: "close", Status: "accepted" }) verifyClose?.Invoke();
+                var terminal = result is { Operation: "cancel" or "close", Status: "accepted" };
+                if (terminal) verifyTerminal?.Invoke(result.Operation);
                 await Send(pipe, result, token);
                 delivered += audioFrames;
-                if (result.Status == "accepted" && result.Operation is ("cancel" or "close"))
+                if (terminal)
                     return new BufferedPipeOutcome(result.Operation == "close" ? "closed" : "canceled",
                         transport.Info.Ticket, Progress());
             }
