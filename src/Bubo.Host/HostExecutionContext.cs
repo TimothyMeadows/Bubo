@@ -60,7 +60,8 @@ public sealed class HostExecutionContext
     public IReadOnlyList<HostFileReference> References { get; }
     public IReadOnlyList<HostFileReference> Tools { get; }
     public IReadOnlyList<string> ToolRoots => System.Array.AsReadOnly(toolRoots);
-    public bool HasReferenceOpenValidation => verification?.VerifyOpenedFile is not null;
+    internal bool HasReferenceOpenValidation<T>() => verification?.VerifyOpenedFile?.GetInvocationList()
+        .Any(callback => callback.Target is T) is true;
 
     public static HostExecutionContext Load(string projectRoot, string contextPath) => Load(projectRoot, contextPath, null, default);
 

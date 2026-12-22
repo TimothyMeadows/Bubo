@@ -19,11 +19,11 @@ public static class PerformanceAudioContext
     internal static HostExecutionContext Load(string root, string path, string operation, string requestPath,
         Func<string, Stream> openWave, Func<string, Stream> openMetadata, CancellationToken cancellation)
     {
-        string[] privateWaves = [];
+        var guard = new NativeFileCustody.WaveReferenceGuard();
         var audio = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
             file => IsWavePath(file) ? openWave(file) : openMetadata(file), IsPrivateWave)
         {
-            VerifyOpenedFile = (path, stream) => NativeFileCustody.RequireNoPrivateWaveAlias(path, stream, privateWaves)
+            VerifyOpenedFile = guard.Verify
         };
         return HostExecutionContext.Load(root, path, audio, cancellation, context =>
         {
@@ -31,7 +31,7 @@ public static class PerformanceAudioContext
                 throw new InvalidOperationException("Inspection-only context cannot execute an asset workflow");
             if (context.MediaOnly)
                 throw new InvalidOperationException("Local-media context cannot execute an asset workflow or inspection");
-            privateWaves = NativeFileCustody.RegisteredPrivateWaves(context);
+            guard.PrivateWaves = NativeFileCustody.RegisteredPrivateWaves(context);
             var workspace = new Workspace(context.Root, context);
             var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             var registry = context.References.ToDictionary(reference => reference.Path, comparer);
@@ -117,13 +117,13 @@ public static class PerformanceAudioContext
             MetadataLimit(reference) is long bound
             && context.RegisteredReferenceByteLimit(reference.Path, reference.Kind, reference.Sha256, long.MaxValue) > bound);
         var privateWaves = NativeFileCustody.RegisteredPrivateWaves(context);
-        var needsAliasCheck = privateWaves.Length > 0 && !context.HasReferenceOpenValidation;
+        var needsAliasCheck = privateWaves.Length > 0 && !context.HasReferenceOpenValidation<NativeFileCustody.WaveReferenceGuard>();
         if (!needsDeferral && !needsBounds && !needsAliasCheck) return context;
         var verification = WaveVerification(openWave ?? OpenDefaultWave) with
         {
             MaximumVerifiedBytes = MetadataLimit,
             VerifyOpenedFile = needsAliasCheck
-                ? (path, stream) => NativeFileCustody.RequireNoPrivateWaveAlias(path, stream, privateWaves)
+                ? new NativeFileCustody.WaveReferenceGuard { PrivateWaves = privateWaves }.Verify
                 : null
         };
         return context.WithDeferredReferences(verification, cancellation);

@@ -143,7 +143,7 @@ public static class GpuGuardian
             // and never pass the protected WAV body through this child.
             var verification=new HostExecutionContext.ReferenceVerification(1,openReference,
                 reference=>deferWave && IsPrivateWave(reference));
-            string[] privateWaves=[];
+            var guard=new NativeFileCustody.WaveReferenceGuard();
             string? path=null;
             var context=HostExecutionContext.Load(options["root"],options["host-context"],verification,cancel.Token, admitted=>
             {
@@ -167,7 +167,7 @@ public static class GpuGuardian
                 state=prefix+parsed.Id;
                 workspace=candidateWorkspace;
                 if(deferWave)
-                    privateWaves=NativeFileCustody.RegisteredPrivateWaves(admitted);
+                    guard.PrivateWaves=NativeFileCustody.RegisteredPrivateWaves(admitted);
                 var limits=AdmitReferenceLimits(admitted,parsed.Process);
                 RequireCurrentAuthority(parsed.Process);
                 if(parsed.Process.AuthorityExpiresAt is { } expires)
@@ -179,7 +179,7 @@ public static class GpuGuardian
                 return verification with
                 {
                     MaximumVerifiedBytes=reference=>limits.TryGetValue(reference,out var limit)?limit:null,
-                    VerifyOpenedFile=deferWave?(file,stream)=>NativeFileCustody.RequireNoPrivateWaveAlias(file,stream,privateWaves):null
+                    VerifyOpenedFile=deferWave?guard.Verify:null
                 };
             });
             if(job is null || workspace is null || state is null || path is null)

@@ -97,7 +97,11 @@ public static class NativeFileCustody
         if (opened is not FileStream physicalMetadata)
             throw new IOException("A protected metadata reference requires a held physical file descriptor.");
         var metadata = OpenedFileIdentity(physicalMetadata.SafeFileHandle);
-        if (metadata.Links <= 1) return;
+        using var selected = OpenPhysicalReadFile(path);
+        var named = OpenedFileIdentity(selected.SafeFileHandle);
+        var matchesSelected = metadata.Device == named.Device && metadata.Index == named.Index;
+        // A single link only proves disjointness after matching the selected pathname.
+        if (matchesSelected && metadata.Links == 1) return;
         foreach (var wave in privateWaves)
         {
             using var physical = OpenPhysicalReadFile(wave);
@@ -105,6 +109,15 @@ public static class NativeFileCustody
             if (metadata.Device == source.Device && metadata.Index == source.Index)
                 throw new IOException("A registered metadata reference or native dependency aliases a private WAV.");
         }
+        if (!matchesSelected)
+            throw new IOException("The held metadata descriptor differs from the selected physical file.");
+    }
+
+    internal sealed class WaveReferenceGuard
+    {
+        internal string[] PrivateWaves { get; set; } = [];
+
+        internal void Verify(string path, Stream opened) => RequireNoPrivateWaveAlias(path, opened, PrivateWaves);
     }
 
     static (ulong Device, ulong Index, uint Links) OpenedFileIdentity(SafeFileHandle handle)
