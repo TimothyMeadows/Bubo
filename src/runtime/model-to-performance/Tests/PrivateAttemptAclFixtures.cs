@@ -8,6 +8,7 @@ static class PrivateAttemptAclFixtures
 {
     const AccessControlSections Sections = AccessControlSections.Owner | AccessControlSections.Access;
     static SecurityIdentifier Everyone => new(WellKnownSidType.WorldSid, null);
+    static SecurityIdentifier OwnerRights => new("S-1-3-4");
 
     internal static void Share(DirectoryInfo directory)
     {
@@ -22,19 +23,22 @@ static class PrivateAttemptAclFixtures
         using var identity = WindowsIdentity.GetCurrent();
         var owner = identity.User!;
         var directory = new DirectoryInfo(attempt);
-        check(Rules(directory.Parent!.GetAccessControl(Sections)).Any(rule => Everyone.Equals(rule.IdentityReference)
+        check(Rules(directory.Parent!.GetAccessControl(Sections)).Any(rule => Everyone.Equals(rule.IdentityReference) && !rule.IsInherited
                 && rule.AccessControlType == AccessControlType.Allow && rule.FileSystemRights.HasFlag(FileSystemRights.ReadAndExecute)),
             "the ordinary parent retains its explicit broad Windows access");
         var security = directory.GetAccessControl(Sections);
-        check(security.AreAccessRulesProtected && OwnerOnly(security, owner, inherited: false),
-            "the Windows attempt has a protected ACL for the current user only");
+        check(security.AreAccessRulesProtected && owner.Equals(security.GetOwner(typeof(SecurityIdentifier)))
+            && PrivateRules(security, owner, inherited: false),
+            "the Windows attempt has a protected current-user ACL and suppresses implicit owner access");
         foreach (var relative in files)
         {
             var path = Path.Combine(attempt, relative);
             var child = Directory.Exists(path) ? new DirectoryInfo(path).GetAccessControl(Sections)
                 : (FileSystemSecurity)new FileInfo(path).GetAccessControl(Sections);
-            check(OwnerOnly(child, owner, inherited: true),
-                "the actual Windows artifact or nested worker directory inherits only the current-user ACL: " + relative);
+            var childOwner = child.GetOwner(typeof(SecurityIdentifier));
+            check((owner.Equals(childOwner) || identity.Owner?.Equals(childOwner) is true)
+                && PrivateRules(child, owner, inherited: true),
+                "the Windows artifact inherits current-user access and suppresses implicit rights for its token owner: " + relative);
         }
     }
 
@@ -52,11 +56,11 @@ static class PrivateAttemptAclFixtures
     static IEnumerable<FileSystemAccessRule> Rules(FileSystemSecurity security) =>
         security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>();
 
-    static bool OwnerOnly(FileSystemSecurity security, SecurityIdentifier owner, bool inherited)
+    static bool PrivateRules(FileSystemSecurity security, SecurityIdentifier owner, bool inherited)
     {
         var rules = Rules(security).ToArray();
-        return owner.Equals(security.GetOwner(typeof(SecurityIdentifier))) && rules.Length == 1 && rules.All(rule =>
-            owner.Equals(rule.IdentityReference) && rule.IsInherited == inherited
-            && rule.AccessControlType == AccessControlType.Allow && rule.FileSystemRights == FileSystemRights.FullControl);
+        return rules.Length == 2 && rules.All(rule => rule.IsInherited == inherited && rule.AccessControlType == AccessControlType.Allow)
+            && rules.Any(rule => owner.Equals(rule.IdentityReference) && rule.FileSystemRights == FileSystemRights.FullControl)
+            && rules.Any(rule => OwnerRights.Equals(rule.IdentityReference) && rule.FileSystemRights == FileSystemRights.Synchronize);
     }
 }

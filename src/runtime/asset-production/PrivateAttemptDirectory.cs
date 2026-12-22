@@ -33,11 +33,16 @@ public static class PrivateAttemptDirectory
     {
         using var identity = WindowsIdentity.GetCurrent();
         var owner = identity.User ?? throw new IOException("The private attempt needs the current worker's Windows SID.");
+        var ownerRights = new SecurityIdentifier("S-1-3-4");
         const InheritanceFlags descendants = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
         var requested = new DirectorySecurity();
         requested.SetOwner(owner);
         requested.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         requested.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl,
+            descendants, PropagationFlags.None, AccessControlType.Allow));
+        // Descendants can default to a group owner under an elevated Windows token.
+        // OWNER RIGHTS suppresses implicit READ_CONTROL and WRITE_DAC for that owner.
+        requested.AddAccessRule(new FileSystemAccessRule(ownerRights, FileSystemRights.Synchronize,
             descendants, PropagationFlags.None, AccessControlType.Allow));
 
         var descriptor = GCHandle.Alloc(requested.GetSecurityDescriptorBinaryForm(), GCHandleType.Pinned);
@@ -60,12 +65,16 @@ public static class PrivateAttemptDirectory
         if (!created.Exists || (created.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new IOException("The newly created private attempt is unavailable or is a reparse point.");
         var actual = created.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
-        var rules = actual.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+        var rules = actual.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
+            .Cast<FileSystemAccessRule>().ToArray();
         if (!actual.AreAccessRulesProtected || !owner.Equals(actual.GetOwner(typeof(SecurityIdentifier)))
-            || rules.Count != 1 || rules[0] is not FileSystemAccessRule rule || !owner.Equals(rule.IdentityReference)
-            || rule.IsInherited || rule.AccessControlType != AccessControlType.Allow || rule.FileSystemRights != FileSystemRights.FullControl
-            || rule.InheritanceFlags != descendants || rule.PropagationFlags != PropagationFlags.None)
+            || rules.Length != 2 || !rules.Any(rule => ExactRule(rule, owner, FileSystemRights.FullControl))
+            || !rules.Any(rule => ExactRule(rule, ownerRights, FileSystemRights.Synchronize)))
             throw new IOException("The filesystem did not retain the protected, inheritable owner-only ACL for the private attempt.");
+
+        static bool ExactRule(FileSystemAccessRule rule, SecurityIdentifier sid, FileSystemRights rights) =>
+            sid.Equals(rule.IdentityReference) && !rule.IsInherited && rule.AccessControlType == AccessControlType.Allow
+            && rule.FileSystemRights == rights && rule.InheritanceFlags == descendants && rule.PropagationFlags == PropagationFlags.None;
     }
 
     static IOException CreationError(int error) =>
