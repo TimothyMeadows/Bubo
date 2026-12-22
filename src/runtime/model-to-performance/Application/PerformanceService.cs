@@ -43,7 +43,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     const string CompositionName = "receipt.json";
     const string ManifestSchema = "bubo-performance-manifest/v1";
     const string CompositionSchema = "bubo-performance-composition/v1";
-    const string Audio2FaceRegressionBackend = "audio2face-3d-regression";
+    internal const string Audio2FaceRegressionBackend = "audio2face-3d-regression";
 
     public static bool Supports(string operation) => PerformanceRequests.Operations.Contains(operation);
 

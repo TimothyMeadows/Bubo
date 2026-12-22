@@ -30,7 +30,10 @@ public sealed class HostExecutionContext
     readonly ReferenceVerification? verification;
 
     public sealed record ReferenceVerification(long DeferredMaximumBytes, Func<string, Stream> OpenFile,
-        Predicate<HostFileReference> DeferUntilAuthorized);
+        Predicate<HostFileReference> DeferUntilAuthorized)
+    {
+        public Func<HostFileReference, long?>? MaximumVerifiedBytes { get; init; }
+    }
 
     public string Root { get; }
     public string TaskId { get; }
@@ -60,7 +63,31 @@ public sealed class HostExecutionContext
     public static HostExecutionContext Load(string projectRoot, string contextPath) => Load(projectRoot, contextPath, null, default);
 
     public static HostExecutionContext Load(string projectRoot, string contextPath, ReferenceVerification? verification,
-        CancellationToken cancellation)
+        CancellationToken cancellation) => Load(projectRoot, contextPath, verification, cancellation, null, null);
+
+    /// <summary>Derive reference limits from the admitted registry before the first general freshness check.</summary>
+    public static HostExecutionContext Load(string projectRoot, string contextPath, ReferenceVerification verification,
+        CancellationToken cancellation, Func<HostExecutionContext, ReferenceVerification> configureReferences)
+        => Load(projectRoot, contextPath, verification, cancellation, configureReferences, null);
+
+    /// <summary>Add deferred reference custody to the same protected context bytes.</summary>
+    public HostExecutionContext WithDeferredReferences(ReferenceVerification additional, CancellationToken cancellation)
+    {
+        var existing = verification;
+        var combined = existing is null ? additional : new ReferenceVerification(long.MaxValue, file =>
+        {
+            var relative = ProjectRelative(Root, file);
+            return references.TryGetValue(relative, out var reference) && additional.DeferUntilAuthorized(reference)
+                ? additional.OpenFile(file) : existing.OpenFile(file);
+        }, reference => existing.DeferUntilAuthorized(reference) || additional.DeferUntilAuthorized(reference))
+        {
+            MaximumVerifiedBytes = reference => Math.Min(ReferenceMaximum(existing, reference), ReferenceMaximum(additional, reference))
+        };
+        return Load(Root, ContextPath, combined, cancellation, null, ContextSha256);
+    }
+
+    static HostExecutionContext Load(string projectRoot, string contextPath, ReferenceVerification? verification,
+        CancellationToken cancellation, Func<HostExecutionContext, ReferenceVerification>? configureReferences, string? expected)
     {
         cancellation.ThrowIfCancellationRequested();
         if (verification is not null) ArgumentOutOfRangeException.ThrowIfNegativeOrZero(verification.DeferredMaximumBytes);
@@ -69,15 +96,19 @@ public sealed class HostExecutionContext
         var full = Full(root, relative);
         CheckComponents(full, false);
         var bytes = ReadBounded(full, cancellation);
+        var digest = Digest(bytes);
+        if (expected is not null && digest != expected)
+            throw Invalid("Host context hash changed; refresh affected evidence explicitly");
         using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 64 });
         RejectDuplicateProperties(document.RootElement);
         var value = JsonNode.Parse(bytes, documentOptions: new JsonDocumentOptions { MaxDepth = 64 }) as JsonObject
             ?? throw Invalid("Host context must be a JSON object");
-        return new HostExecutionContext(root, relative, Digest(bytes), value, verification, cancellation);
+        return new HostExecutionContext(root, relative, digest, value, verification, configureReferences, cancellation);
     }
 
     HostExecutionContext(string root, string contextPath, string contextHash, JsonObject value,
-        ReferenceVerification? verification, CancellationToken cancellation)
+        ReferenceVerification? verification, Func<HostExecutionContext, ReferenceVerification>? configureReferences,
+        CancellationToken cancellation)
     {
         this.verification = verification;
         Root = root;
@@ -224,6 +255,11 @@ public sealed class HostExecutionContext
         if (MediaOnly && AllowPromotion)
             throw Invalid("Media execution cannot grant asset promotion; use separate reviewed host acceptance");
 
+        if (configureReferences is not null)
+        {
+            this.verification = configureReferences(this);
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(this.verification.DeferredMaximumBytes);
+        }
         ValidateFresh(cancellation);
         foreach (var tool in tools.Values)
             VerifyFile(tool.Path, tool.Sha256, "Registered tool", cancellation);
@@ -258,11 +294,13 @@ public sealed class HostExecutionContext
     /// <summary>Check the registered identity and deferral policy without opening its bytes.</summary>
     public void RequireDeferredReference(string path, string kind, string expected)
     {
-        var relative = ProjectRelative(Root, path);
-        if (!references.TryGetValue(relative, out var reference) || reference.Kind != kind
-            || reference.Sha256 != expected || verification is null || !verification.DeferUntilAuthorized(reference))
+        if (!IsDeferredReference(path, kind, expected))
             throw Invalid("A matching deferred host reference is required");
     }
+
+    public bool IsDeferredReference(string path, string kind, string expected) =>
+        references.TryGetValue(ProjectRelative(Root, path), out var reference) && reference.Kind == kind
+        && reference.Sha256 == expected && verification is not null && verification.DeferUntilAuthorized(reference);
 
     /// <summary>Verify an exact registered reference and return the admitted byte identity.</summary>
     public string HashReference(string path, string? kind = null) => HashReference(path, kind, default);
@@ -309,10 +347,15 @@ public sealed class HostExecutionContext
     string VerifyReference(HostFileReference reference, CancellationToken cancellation,
         long maximumBytes = long.MaxValue, long minimumBytes = 0, Action? beforeBody = null)
     {
-        if (verification is not null && verification.DeferUntilAuthorized(reference))
-            maximumBytes = Math.Min(maximumBytes, verification.DeferredMaximumBytes);
+        if (verification is not null) maximumBytes = Math.Min(maximumBytes, ReferenceMaximum(verification, reference));
         return VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference", cancellation,
             maximumBytes, minimumBytes, verification?.OpenFile, beforeBody);
+    }
+
+    static long ReferenceMaximum(ReferenceVerification verification, HostFileReference reference)
+    {
+        var limit = verification.MaximumVerifiedBytes?.Invoke(reference) ?? long.MaxValue;
+        return verification.DeferUntilAuthorized(reference) ? Math.Min(limit, verification.DeferredMaximumBytes) : limit;
     }
 
     /// <summary>Open the registered bytes through the same file policy used for admission.</summary>

@@ -376,11 +376,51 @@ internal static class BufferedPerformanceTests
         }
         if (streamCli is not null)
         {
+            FileIdentity SizedFace(string relative, int length)
+            {
+                var content = PerformanceJson.Encode(take);
+                var padding = new byte[65_536];
+                Array.Fill(padding, (byte)' ');
+                using (var file = File.Create(fixture.Resolve(relative)))
+                {
+                    file.Write(content);
+                    while (file.Position < length)
+                        file.Write(padding, 0, (int)Math.Min(padding.Length, length - file.Position));
+                }
+                return new(relative, fixture.HashProjectFile(relative));
+            }
+
             var endpoint = BufferedPerformancePipe.CreateEndpoint();
             var cliTicket = pipeTicket with { Generation = 4 };
-            var cliApproval = Save("inputs/cli-admission.json", Admit(wav, face) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1) });
-            var cli = Prepare(request with { Ticket = cliTicket, Admission = cliApproval }, endpoint: endpoint);
+            var admittedFace = SizedFace("inputs/cli-large-face.json", 9 * 1024 * 1024);
+            var cliApproval = Save("inputs/cli-admission.json", Admit(wav, admittedFace) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2) });
+            var cli = Prepare(request with { Ticket = cliTicket, Face = admittedFace, Admission = cliApproval },
+                endpoint: endpoint, otherInput: largerRef);
             CliCheck(streamCli, cli.Workspace, cli.Request, cli.Launch!, cliTicket, endpoint, check).GetAwaiter().GetResult();
+
+            var scoped = PerformanceAudioContext.Load(root, cli.Workspace.HostContext!.ContextPath,
+                "stream", cli.Launch!.Path, OpenFixtureWave, default);
+            using (var file = File.OpenWrite(fixture.Resolve(admittedFace.Path))) file.SetLength(16 * 1024 * 1024 + 1);
+            try
+            {
+                var bounded = false;
+                try { scoped.ValidateFresh(); }
+                catch (InvalidOperationException error) when
+                    (error.Message.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)) { bounded = true; }
+                check(bounded, "repeated CLI context freshness checks retain the exact prepared-face byte ceiling");
+            }
+            finally
+            {
+                using var file = File.OpenWrite(fixture.Resolve(admittedFace.Path));
+                file.SetLength(9 * 1024 * 1024);
+            }
+
+            var oversized = SizedFace("inputs/cli-oversized-face.json", 16 * 1024 * 1024 + 1);
+            var oversizedApproval = Save("inputs/cli-oversized-admission.json",
+                Admit(wav, oversized) with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2) });
+            var rejected = Prepare(request with { Ticket = cliTicket, Face = oversized, Admission = oversizedApproval },
+                endpoint: BufferedPerformancePipe.CreateEndpoint(), otherInput: largerRef);
+            CliRejectsOversizedFace(streamCli, rejected.Workspace, rejected.Launch!, check).GetAwaiter().GetResult();
         }
 
         void RejectsMemory(BufferedPerformanceOpen selection, long maximum, string use)
@@ -476,15 +516,7 @@ internal static class BufferedPerformanceTests
         BufferedPerformanceTicket ticket, string endpoint, Action<bool, string> check)
     {
         const string schema = "bubo-buffered-live-command/v1";
-        var info = new ProcessStartInfo(Path.GetExtension(cli).Equals(".dll", StringComparison.OrdinalIgnoreCase) ? "dotnet" : cli)
-        {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
-        };
-        if (info.FileName == "dotnet") info.ArgumentList.Add(cli);
-        foreach (var argument in new[] { "model-to-performance", "stream", "--api-version", "2", "--root",
-            workspace.Root, "--host-context", workspace.HostContext!.ContextPath, "--request", launch.Path })
-            info.ArgumentList.Add(argument);
-        using var process = Process.Start(info) ?? throw new InvalidOperationException("The protected stream CLI could not start.");
+        using var process = StartCli(cli, workspace, launch);
         using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = stopped.Token;
         var stdout = process.StandardOutput.ReadToEndAsync(token);
@@ -528,6 +560,46 @@ internal static class BufferedPerformanceTests
                 await process.WaitForExitAsync(CancellationToken.None);
             }
         }
+    }
+
+    static async Task CliRejectsOversizedFace(string cli, Workspace workspace, FileIdentity launch, Action<bool, string> check)
+    {
+        var directory = workspace.Resolve(workspace.HostContext!.StateRoot + "/buffered-live");
+        var prior = Directory.GetDirectories(directory).Order(StringComparer.Ordinal).ToArray();
+        using var process = StartCli(cli, workspace, launch);
+        using var stopped = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var stdout = process.StandardOutput.ReadToEndAsync(stopped.Token);
+        var stderr = process.StandardError.ReadToEndAsync(stopped.Token);
+        try
+        {
+            await process.WaitForExitAsync(stopped.Token);
+            using var packet = JsonDocument.Parse(await stdout);
+            var error = await stderr;
+            const string expected = "size is outside its verified byte bounds";
+            check(process.ExitCode != 0 && packet.RootElement.GetProperty("status").GetString() == "failed"
+                && packet.RootElement.GetProperty("error").GetString()!.Contains(expected, StringComparison.Ordinal)
+                && error.Contains(expected, StringComparison.Ordinal)
+                && Directory.GetDirectories(directory).Order(StringComparer.Ordinal).SequenceEqual(prior),
+                "real CLI rejects an already registered oversized prepared face before opening its playback session");
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync(CancellationToken.None);
+        }
+    }
+
+    static Process StartCli(string cli, Workspace workspace, FileIdentity launch)
+    {
+        var info = new ProcessStartInfo(Path.GetExtension(cli).Equals(".dll", StringComparison.OrdinalIgnoreCase) ? "dotnet" : cli)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        if (info.FileName == "dotnet") info.ArgumentList.Add(cli);
+        foreach (var argument in new[] { "model-to-performance", "stream", "--api-version", "2", "--root",
+            workspace.Root, "--host-context", workspace.HostContext!.ContextPath, "--request", launch.Path })
+            info.ArgumentList.Add(argument);
+        return Process.Start(info) ?? throw new InvalidOperationException("The protected stream CLI could not start.");
     }
 
     static async Task PipeChecks(Workspace workspace, FileIdentity request, BufferedPerformanceTicket ticket,

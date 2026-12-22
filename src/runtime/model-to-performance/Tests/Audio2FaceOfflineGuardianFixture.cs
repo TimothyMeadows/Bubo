@@ -61,7 +61,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         try
         {
             foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav",
-                "initial-withdrawal", "leased-withdrawal", "leased-partial-withdrawal", "wave-as-grant", "wave-as-installation" })
+                "initial-withdrawal", "leased-withdrawal", "leased-partial-withdrawal", "wave-as-grant", "wave-as-installation",
+                "public-loader", "public-loader-oversized" })
                 await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
         }
         finally { root.Delete(recursive: true); }
@@ -155,7 +156,9 @@ internal static class Audio2FaceOfflineGuardianFixture
                 if (mode == "leased-partial-withdrawal") WithdrawAuthorization();
             }, mode == "leased-partial-withdrawal" ? 32 : int.MaxValue);
         }, reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
-        var host = HostExecutionContext.Load(root, context.Path, verification, safety.Token);
+        var usePublicLoader = mode is "public-loader" or "public-loader-oversized";
+        var host = usePublicLoader ? HostExecutionContext.Load(root, context.Path)
+            : HostExecutionContext.Load(root, context.Path, verification, safety.Token);
         var workspace = new Workspace(root, host);
         var speech = new Audio2FaceSpeech(workspace, host);
         Audio2FaceSpeech.PreparedSpeech Prepare(string attempt)
@@ -238,19 +241,37 @@ internal static class Audio2FaceOfflineGuardianFixture
         var pcmPath = workspace.Resolve(pcm.Path);
         var reservations = 0;
         var successful = true;
+        if (mode == "public-loader-oversized")
+            using (var file = File.OpenWrite(sourcePath)) file.SetLength(PcmWave.MaximumBytes + 1);
         try
         {
             await speech.LaunchOwned(input, positive, result, incremental: false, token =>
             {
-                host.VerifyBoundedReference(source.Path, "input", source.Sha256, PcmWave.MaximumBytes, token, minimumBytes: 44);
+                if (!usePublicLoader)
+                    host.VerifyBoundedReference(source.Path, "input", source.Sha256, PcmWave.MaximumBytes, token, minimumBytes: 44);
                 if (Workspace.Hash(pcmPath) != pcm.Sha256) throw new InvalidOperationException("The fixture PCM changed before reservation.");
                 reservations++;
                 return Task.CompletedTask;
             }, safety.Token);
         }
         catch (InvalidOperationException) when (mode == "disagreement") { successful = false; }
+        catch (InvalidOperationException error) when (mode == "public-loader-oversized"
+            && error.Message.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)) { successful = false; }
 
         var (outcome, execution) = ReadGuardian(root);
+        if (usePublicLoader)
+            check(execution.Root == host.Root && execution.ContextPath == host.ContextPath
+                && execution.ContextSha256 == host.ContextSha256
+                && execution.Process.ParentVerifiedWave == new GpuInputIdentity(source.Path, source.Sha256)
+                && execution.Process.Inputs!.All(file => file.Path != source.Path),
+                "the original public loader derives the audio policy for the same protected job and context: " + mode);
+        if (mode == "public-loader-oversized")
+        {
+            check(!successful && reservations == 0 && outcome.Status == "failed" && outcome.NativeRetired
+                && !File.Exists(Path.Combine(directory, Observation)) && !File.Exists(Path.Combine(directory, "worker.log")),
+                "the real guardian reaches the bounded WAV check from the original public loader before any worker or reservation");
+            return;
+        }
         var observed = JsonSerializer.Deserialize<Observed>(File.ReadAllBytes(Path.Combine(directory, Observation)), Workspace.Json)!;
         var resultPath = workspace.ResolveWrite(result);
         string[] expected = [workspace.Resolve(model.Path), pcmPath, resultPath];
@@ -261,7 +282,7 @@ internal static class Audio2FaceOfflineGuardianFixture
             "The real offline guardian delivers three positional paths and the exact prepared PCM digest to the CPU worker: " + mode);
         check(outcome.NativeRetired && successful == (mode != "disagreement")
             && outcome.Status == (successful ? "succeeded" : "failed") && File.Exists(resultPath) == successful
-            && (observed.ConsumedSha256 == pcm.Sha256) == (mode == "exact"),
+            && (observed.ConsumedSha256 == pcm.Sha256) == (mode is "exact" or "public-loader"),
             "The real offline guardian retires the exact, changed or legacy CPU worker with the expected outcome: " + mode);
         if (mode == "disagreement")
             check(File.ReadAllText(Path.Combine(directory, "worker.log")).Contains("PCM differs from the admitted packet digest", StringComparison.Ordinal),

@@ -52,7 +52,9 @@ try
     var root = options.GetValueOrDefault("root") ?? throw new InvalidOperationException("Explicit --root required");
     var contextPath = options.GetValueOrDefault("host-context") ?? throw new InvalidOperationException("Explicit --host-context required");
     var context = workflow == "model-to-performance" && operation is "speech" or "stream"
-        ? LoadPerformanceAudioContext(root, contextPath) : HostExecutionContext.Load(root, contextPath);
+        ? LoadPerformanceAudioContext(root, contextPath, operation,
+            options.GetValueOrDefault("request") ?? throw new InvalidOperationException("Explicit --request required"))
+        : HostExecutionContext.Load(root, contextPath);
     if (context.InspectionOnly && workflow != "blender-inspection")
         throw new InvalidOperationException("Inspection-only context cannot execute an asset workflow");
     if (context.MediaOnly && workflow != "media")
@@ -295,7 +297,7 @@ catch (Exception error)
     return 1;
 }
 
-static HostExecutionContext LoadPerformanceAudioContext(string root, string path)
+static HostExecutionContext LoadPerformanceAudioContext(string root, string path, string operation, string requestPath)
 {
     using var cancellation = new CancellationTokenSource();
     ConsoleCancelEventHandler cancel = (_, args) => { args.Cancel = true; cancellation.Cancel(); };
@@ -303,11 +305,8 @@ static HostExecutionContext LoadPerformanceAudioContext(string root, string path
     try
     {
         var physicalOpen = OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
-        var verification = new HostExecutionContext.ReferenceVerification(Bubo.Performance.Domain.PcmWave.MaximumBytes,
-            file => physicalOpen && file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
-                ? NativePerformanceDirectoryMover.OpenSingleLinkInput(file) : File.OpenRead(file),
-            reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
-        return HostExecutionContext.Load(root, path, verification, cancellation.Token);
+        return PerformanceAudioContext.Load(root, path, operation, requestPath,
+            physicalOpen ? NativePerformanceDirectoryMover.OpenSingleLinkInput : File.OpenRead, cancellation.Token);
     }
     finally { Console.CancelKeyPress -= cancel; }
 }

@@ -196,6 +196,26 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         Func<CancellationToken, Task> reserve, CancellationToken cancellation, string? linuxCryptoIdentity = null)
     {
         var install = input.Installation;
+        var runner = prepared.Runner;
+        if (!host.IsDeferredReference(input.Wav.Path, "input", input.Wav.Sha256))
+        {
+            // Older native callers use the general host loader. Bind the
+            // audio policy to their already admitted context before launch.
+            var scoped = host.WithDeferredReferences(
+                PerformanceAudioContext.WaveVerification(NativePerformanceDirectoryMover.OpenSingleLinkInput), cancellation);
+            scoped.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
+            var scopedWorkspace = new Workspace(scoped.Root, scoped);
+            var previous = reserve;
+            reserve = token =>
+            {
+                void VerifyAuthority() => input.RevalidateAuthority(scopedWorkspace, token);
+                VerifyAuthority();
+                scoped.VerifyBoundedReference(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes,
+                    token, minimumBytes: 44, beforeBody: VerifyAuthority);
+                return previous(token);
+            };
+            runner = new HostNativeProcess(scoped, new NativeProcess());
+        }
         var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Authorization, input.Map,
             prepared.Pcm })
             .Select(reference => new GpuInputIdentity(reference.Path, reference.Sha256)).ToArray();
@@ -225,7 +245,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         {
             ParentVerifiedWave = new(input.Wav.Path, input.Wav.Sha256)
         };
-        return prepared.Runner.RunGpu(spec, cancellation, reserve);
+        return runner.RunGpu(spec, cancellation, reserve);
     }
 
     public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
