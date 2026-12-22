@@ -140,6 +140,9 @@ internal static class Audio2EmotionConditioningTests
         public int Completed { get; private set; }
         public Audio2EmotionConditioning? Conditioning { get; private set; }
 
+        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+            CancellationToken cancellation) => Generate(input, static () => { }, reserve, cancellation);
+
         public async Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate,
             Func<CancellationToken, Task> reserve, CancellationToken cancellation)
         {
