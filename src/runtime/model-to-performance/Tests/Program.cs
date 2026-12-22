@@ -8,6 +8,11 @@ if (Audio2FaceOfflineGuardianFixture.IsWorker)
     return Audio2FaceOfflineGuardianFixture.Worker(args);
 if (args is ["--gnm-process-fixture", var processMarker])
     return await GnmOwnedProcessFixture.Worker(processMarker);
+if (args is ["--gnm-closed-tool-fixture", var closedToolMarker])
+{
+    File.WriteAllText(closedToolMarker, "launched");
+    return 0;
+}
 if (args is ["--capture-process-fixture", var captureScenario])
     return await PreparedCaptureProcessFixtures.Worker(captureScenario);
 if (args is ["--gnm-child-fixture"])

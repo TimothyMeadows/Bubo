@@ -22,6 +22,7 @@ internal static class GnmDispatchFixtures
         try
         {
             await TestClosedInstallation(root, check);
+            await TestGuardianLaunchClosure(root, check);
             var firstSource = Write(root, "inputs/source.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose));
             var first = new Worker(root);
             var output = await Dispatch(root, "fixture-a", firstSource, first);
@@ -262,10 +263,24 @@ internal static class GnmDispatchFixtures
         var worker = new GnmPerformanceWorker(new Workspace(root, host), host, new AuditedResources(root, Build));
         check(worker.VerifyInstallation(install, "poses", default).Length == files.Length,
             "GNM exact closed installation inventory verifies without executing a fixture tool");
+        var guardian = new GpuProcessSpec(Path.Combine(root, files[0].Path), [], root, Path.Combine(root, "state/worker.log"),
+            host.TimeoutSeconds, host.MaxLogBytes, host.MaxPrivateBytes,
+            Inputs: [.. files.Select(file => new GpuInputIdentity(file.Path, file.Sha256)), new(policy.Path, policy.Sha256)])
+        { ClosedToolRoot = toolRoot, AuthorityExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1) };
+        check(GpuGuardian.VerifyClosedToolInputs(host, guardian, default)?.Count == files.Length,
+            "The guardian verifies the complete registered tool tree and leaves private project references to their original guard");
+        RejectGuardian(guardian with { Executable = Path.Combine(root, policy.Path) }, "declared tool root");
         await RegistrationChecks(root, install, policy, check);
         var extra = Write(root, site + "/unregistered.pth", new { fixture = true });
         RejectClosure("unexpected entry", "GNM rejects unexpected installation files before process admission");
+        RejectGuardian(guardian, "unexpected entry");
         File.Delete(Path.Combine(root, extra.Path));
+        var unlisted = Path.Combine(root, site, "unlisted-empty");
+        Directory.CreateDirectory(unlisted);
+        RejectGuardian(guardian, "unexpected entry");
+        Directory.Delete(unlisted);
+        check(GpuGuardian.VerifyClosedToolInputs(host, guardian, default)?.Count == files.Length,
+            "Repeated guardian checks admit the unmodified exact tool closure after ordinary cleanup");
         var glr = toolRoot + "/glr";
         var gmr = toolRoot + "/gmr";
         var glrParameters = Write(root, glr + "/metadata.json", new { fixture = true });
@@ -285,6 +300,7 @@ internal static class GnmDispatchFixtures
         Directory.Delete(Path.Combine(root, gmr));
         _ = Write(root, files[8].Path, new { fixture = "changed model bytes" });
         RejectClosure("exact inventory", "GNM rejects changed registered model bytes before process admission");
+        RejectGuardian(guardian, "exact inventory");
 
         void RejectClosure(string expected, string message, GnmInstallation? selection = null, string operation = "poses")
         {
@@ -295,6 +311,97 @@ internal static class GnmDispatchFixtures
                 return;
             }
             throw new InvalidOperationException("Expected GNM closure rejection: " + expected);
+        }
+
+        void RejectGuardian(GpuProcessSpec spec, string expected)
+        {
+            try { _ = GpuGuardian.VerifyClosedToolInputs(host, spec, default); }
+            catch (InvalidOperationException error) when (error.Message.Contains(expected, StringComparison.Ordinal))
+            {
+                check(true, "Guardian launch refuses an inexact GNM closure: " + expected);
+                return;
+            }
+            throw new InvalidOperationException("Expected guardian GNM closure rejection: " + expected);
+        }
+    }
+
+    static async Task TestGuardianLaunchClosure(string root, Action<bool, string> check)
+    {
+        var executable = Environment.ProcessPath;
+        if (executable is null || Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            || !OperatingSystem.IsWindows() && !OperatingSystem.IsLinux())
+        {
+            Console.WriteLine("NOT RUN: GNM closed-tool guardian fixture requires a built Windows or Linux test apphost.");
+            return;
+        }
+        const string toolRoot = "local-tools/guardian-closure";
+        var toolDirectory = Path.Combine(root, toolRoot);
+        Directory.CreateDirectory(toolDirectory);
+        foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory))
+        {
+            var copy = Path.Combine(toolDirectory, Path.GetFileName(file));
+            File.Copy(file, copy);
+            if (OperatingSystem.IsLinux()) File.SetUnixFileMode(copy, File.GetUnixFileMode(file));
+        }
+        var installed = Path.Combine(toolDirectory, Path.GetFileName(executable));
+        var notice = Path.Combine(toolDirectory, "fixture-notice.txt");
+        File.WriteAllText(notice, "original fixture notice");
+        var inventory = Directory.EnumerateFiles(toolDirectory).Select(file => new GpuInputIdentity(
+            Path.GetRelativePath(root, file).Replace('\\', '/'), Workspace.Hash(file))).ToArray();
+        var installedSha = Workspace.Hash(installed);
+        var policy = Write(root, "inputs/guardian-closure-policy.json", new { fixture = true });
+        foreach (var scenario in new[] { "exact", "extra-after-reservation", "changed-after-reservation" })
+        {
+            var state = "guardian-closure/" + scenario;
+            Directory.CreateDirectory(Path.Combine(root, state));
+            var context = Write(root, state + "/context.json", new
+            {
+                schemaVersion = "bubo-host-context/v1", projectRoot = root, task = "guardian-closure-fixture",
+                roots = new { state, staging = "staging/guardian-closure", tools = new[] { toolRoot }, inputs = new[] { "inputs" }, outputs = Array.Empty<string>() },
+                policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256,
+                    engine = new { effectiveEngine = "THREEJS", selectionSource = "default" }, libraries = Array.Empty<string>() },
+                references = new[] { Reference(policy, "policy") },
+                tools = new[] { new { path = installed, sha256 = installedSha, kind = "fixture-process" } },
+                budgets = new { timeoutSeconds = 45, maxLogBytes = 32_768 }
+            });
+            var host = HostExecutionContext.Load(root, context.Path);
+            var marker = Path.Combine(root, state, "launched.txt");
+            var extra = Path.Combine(toolDirectory, "new-cache.py");
+            var spec = new GpuProcessSpec(installed, ["--gnm-closed-tool-fixture", marker], Path.Combine(root, state),
+                Path.Combine(root, state, "worker.log"), host.TimeoutSeconds, host.MaxLogBytes, null,
+                Inputs: inventory, MaximumWaitSeconds: 10)
+            { ClosedToolRoot = toolRoot, AuthorityExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1) };
+            var reservations = 0;
+            using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            Task Run() => new HostNativeProcess(host, new NativeProcess()).RunGpu(spec, safety.Token, token =>
+            {
+                token.ThrowIfCancellationRequested();
+                reservations++;
+                if (scenario == "extra-after-reservation") File.WriteAllText(extra, "unlisted fixture cache");
+                if (scenario == "changed-after-reservation") File.AppendAllText(notice, " changed");
+                return Task.CompletedTask;
+            });
+            if (scenario == "exact")
+            {
+                await Run();
+                check(reservations == 1 && File.ReadAllText(marker) == "launched", "The real guardian launches its exact closed CPU tool after reservation");
+            }
+            else
+            {
+                var expected = scenario == "extra-after-reservation" ? "unexpected entry" : "exact inventory";
+                InvalidOperationException? failure = null;
+                try { await Run(); }
+                catch (InvalidOperationException error) { failure = error; }
+                check(failure?.Message.Contains(expected, StringComparison.Ordinal) == true,
+                    "The real guardian observes the changed tool closure: " + scenario);
+                check(reservations == 1 && !File.Exists(marker), "The real guardian rechecks the closed tool tree after reservation before native launch: " + scenario);
+            }
+            var result = Directory.EnumerateFiles(Path.Combine(root, state, "gpu-guardian"), "result.json", SearchOption.AllDirectories).Single();
+            var outcome = JsonSerializer.Deserialize<GpuGuardianOutcome>(File.ReadAllBytes(result), Workspace.Json)!;
+            check(outcome.NativeRetired && outcome.Status == (scenario == "exact" ? "succeeded" : "failed"),
+                "The real guardian retains a retired, measured closure outcome: " + scenario);
+            File.Delete(extra);
+            File.WriteAllText(notice, "original fixture notice");
         }
     }
 

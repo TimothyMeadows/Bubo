@@ -80,7 +80,8 @@ public static class GpuGuardian
             // The guardian has just checked the complete queued identity set under
             // its lease. Avoid repeating a multi-minute inventory in the bounded
             // start handshake; it rechecks the inputs after the callback as well.
-            Validate(context,job,validateInputs:false,cancellation:deadline.Token);
+            if(spec.ClosedToolRoot is null)Validate(context,job,validateInputs:false,cancellation:deadline.Token);
+            else RequireCurrentAuthority(spec);
             if(beforeStart is not null)
             {
                 using var callbackCancellation=CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
@@ -301,7 +302,8 @@ public static class GpuGuardian
     static Dictionary<Bubo.Host.HostFileReference,long> AdmitReferenceLimits(HostExecutionContext context,GpuProcessSpec spec)
     {
         var limits=spec.ReferenceLimits??[];
-        if(limits.Length>4096 || spec.ParentVerifiedWave is null && (limits.Length!=0 || spec.AuthorityExpiresAt is not null))
+        if(limits.Length>4096 || spec.ParentVerifiedWave is null && (limits.Length!=0
+            || spec.AuthorityExpiresAt is not null && spec.ClosedToolRoot is null))
             throw new InvalidOperationException("Unexpected guardian reference limits");
         var registered=context.References.ToHashSet();
         var result=new Dictionary<Bubo.Host.HostFileReference,long>();
@@ -362,12 +364,14 @@ public static class GpuGuardian
         if(spec.Inputs is {Count:>65536})throw new InvalidOperationException("GPU input identity set exceeds its bound");
         if(!validateInputs)return;
         var comparison=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
+        var closed=VerifyClosedToolInputs(context,spec,cancellation);
         var bounded=(spec.ReferenceLimits??[]).ToDictionary(item=>Path.GetFullPath(item.Path,context.Root),comparison);
         var privateWaves=spec.ParentVerifiedWave is null?[]:NativeFileCustody.RegisteredPrivateWaves(context);
         var custody=new NativeFileCustody.WaveReferenceGuard { PrivateWaves=privateWaves };
         foreach(var file in spec.Inputs??[])
         {
             cancellation.ThrowIfCancellationRequested();
+            if(closed?.Contains(file)==true)continue;
             if(bounded.TryGetValue(Path.GetFullPath(file.Path,context.Root),out var limit))
             {
                 context.VerifyBoundedReference(limit.Path,limit.Kind,file.Sha256,limit.MaximumBytes,cancellation);
@@ -378,6 +382,25 @@ public static class GpuGuardian
         }
         cancellation.ThrowIfCancellationRequested();
         RequireCurrentAuthority(spec);
+    }
+
+    internal static HashSet<GpuInputIdentity>? VerifyClosedToolInputs(HostExecutionContext context,GpuProcessSpec spec,
+        CancellationToken cancellation)
+    {
+        if(spec.ClosedToolRoot is not { } root)return null;
+        var workspace=new Workspace(context.Root,context);
+        var fullRoot=workspace.Resolve(root);
+        var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+        bool Inside(string file,string folder)=>file.StartsWith(folder+Path.DirectorySeparatorChar,comparison);
+        if(spec.ParentVerifiedWave is not null || !context.ToolRoots.Any(tool=>
+        {
+            var folder=workspace.Resolve(tool);
+            return fullRoot.Equals(folder,comparison) || Inside(fullRoot,folder);
+        }) || !Inside(Path.GetFullPath(spec.Executable),fullRoot))
+            throw new InvalidOperationException("A closed GPU tool inventory must bind its registered executable and declared tool root");
+        var entries=(spec.Inputs??[]).Where(file=>Inside(Path.GetFullPath(file.Path,context.Root),fullRoot)).ToArray();
+        _=ClosedToolInventory.Verify(workspace,root,entries,cancellation);
+        return entries.ToHashSet();
     }
 
     static string InputHash(HostExecutionContext context,string path,NativeFileCustody.WaveReferenceGuard custody)

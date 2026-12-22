@@ -11,8 +11,7 @@ namespace Bubo.Performance.Infrastructure;
 public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionContext host, AuditedResources resources) : IPerformanceGnm
 {
     const string Bundle = "resources/model-to-performance/providers/gnm/";
-    const int MaximumFiles = 32_768;
-    const long Gib = 1024L * 1024 * 1024;
+    const int MaximumFiles = ClosedToolInventory.MaximumFiles;
     static readonly StringComparer Paths = StringComparer.OrdinalIgnoreCase;
 
     public async Task<GnmWorkerResult> Generate(GnmNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)
@@ -64,13 +63,12 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
         var inputs = installation.Concat(input.References).Select(file => new GpuInputIdentity(file.Path, file.Sha256))
             .Concat(bundle.Values).Append(new GpuInputIdentity(request, requestIdentity.Sha256)).ToArray();
         var spec = new GpuProcessSpec(executable, args, attempt, workspace.ResolveWrite(input.Attempt + "/worker.log"),
-            host.TimeoutSeconds, host.MaxLogBytes, host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));
-        await runner.RunGpu(spec, cancellation, async token =>
+            host.TimeoutSeconds, host.MaxLogBytes, host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds))
         {
-            _ = VerifyInstallation(install, input.Operation, token);
-            token.ThrowIfCancellationRequested();
-            await reserve(token);
-        });
+            ClosedToolRoot = toolRoot,
+            AuthorityExpiresAt = input.AuthorityExpiresAt
+        };
+        await runner.RunGpu(spec, cancellation, reserve);
         _ = VerifyInstallation(install, input.Operation, cancellation);
         foreach (var (name, expected) in bundle)
             if (resources.Hash(Bundle + name) != expected.Sha256)
@@ -99,28 +97,14 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
         if (install.Files is null || install.Files.Length is < 12 or > MaximumFiles)
             throw new InvalidOperationException("GNM requires a bounded complete Python, weights and notices inventory.");
         var files = new Dictionary<string, FileIdentity>(Paths);
-        var dirs = new HashSet<string>(Paths) { root };
-        long bytes = 0;
         foreach (var file in install.Files)
         {
             cancellation.ThrowIfCancellationRequested();
             if (file is null || !Mixer.IsDigest(file.Sha256) || Canonical(file.Path) == root || !Within(file.Path, root)
                 || !files.TryAdd(file.Path, file))
                 throw new InvalidOperationException("GNM installation contains a duplicate or out-of-root file.");
-            for (var parent = Parent(file.Path); !Paths.Equals(parent, root) && dirs.Add(parent); parent = Parent(parent)) { }
-            var info = new FileInfo(workspace.Resolve(file.Path));
-            if (!info.Exists || info.Length > 8 * Gib || (bytes += info.Length) > 32 * Gib
-                || workspace.HashProjectFile(file.Path) != file.Sha256)
-                throw new InvalidOperationException("GNM installed closure differs from its exact inventory or size bound.");
         }
-        foreach (var folder in dirs)
-        foreach (var item in Directory.EnumerateFileSystemEntries(workspace.Resolve(folder)).Take(MaximumFiles + 1))
-        {
-            cancellation.ThrowIfCancellationRequested();
-            var path = workspace.Relative(item);
-            if (!files.ContainsKey(path) && !dirs.Contains(path))
-                throw new InvalidOperationException("GNM installed closure contains an unexpected entry.");
-        }
+        var dirs = ClosedToolInventory.Verify(workspace, root, install.Files.Select(file => new GpuInputIdentity(file.Path, file.Sha256)).ToArray(), cancellation);
         void RequireFile(FileIdentity exact, string suffix)
         {
             if (exact is null || !exact.Path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
