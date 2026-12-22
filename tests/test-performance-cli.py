@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,8 +22,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", type=Path, default=ROOT / "artifacts/bubo/bubo.dll")
     parser.add_argument("--blender", type=Path, help="Run the protected synthetic fixture on an exact Blender 4.5 LTS executable.")
+    parser.add_argument("--contact-handoff-only", action="store_true", help="Run the real Blender contact timing qualification fixture alone.")
     parser.add_argument("--validate-schema", action="store_true", help="Validate residual recipes with installed jsonschema.")
     options = parser.parse_args()
+    if options.contact_handoff_only and not options.blender:
+        parser.error("--contact-handoff-only requires --blender.")
     validator = None
     if options.validate_schema:
         from jsonschema import Draft202012Validator
@@ -105,7 +110,7 @@ def main():
             "permissions": {"promotion": False, "provisioning": False},
         }
 
-        def invoke(operation, *, expected=None, extra=(), raw=None, private_media=(), **kwargs):
+        def invoke(operation, *, expected=None, extra=(), raw=None, private_media=(), return_dispatch=False, **kwargs):
             identity = save("inputs/request.json", dict(schemaVersion="bubo-performance-request/v1",
                                                         operation=operation, requestId="fixture-" + operation, **kwargs))
             if raw is not None:
@@ -113,17 +118,25 @@ def main():
                 identity = ref(identity["path"])
             admit(identity)
             host = save("context.json", dict(context, references=list(references.values())))
+            dispatch = None
             if private_media:
                 prepare_secondary = runpy.run_path(str(ROOT / "tests/test-performance-native-integration.py"))["prepare_secondary_dispatch"]
-                prepare_secondary(project, operation, identity["path"], host["path"], private_media)
+                dispatch = prepare_secondary(project, operation, identity["path"], host["path"], private_media)
             result = run("model-to-performance", operation, "--api-version", "2", "--root", str(project),
                          "--host-context", host["path"], "--request", identity["path"], *extra, expected=expected)
             if not expected:
                 assert result["operation"] == operation and result["workflow"] == "model-to-performance"
                 assert result["hostContextSha256"] == host["sha256"] and result["requestSha256"] == identity["sha256"]
                 assert result["requestId"] == "fixture-" + operation
+                if return_dispatch:
+                    assert dispatch is not None, "A qualification handoff must bind the protected dispatch."
+                    return result["data"], dispatch
                 return result["data"]
 
+        if options.contact_handoff_only:
+            qualified_contact_handoff(project, context, references, "contact-inputs", version + "-contact",
+                                      options.blender.resolve(), ref, admit, save, invoke)
+            return
         assert invoke("setup")["provisioning"] is False
         assert capability["performance"]["providerRegistration"]["mode"] == "verify-existing-local"
         invoke("provision", expected="operation-inapplicable fields")
@@ -435,8 +448,37 @@ def wide_morph_preflight(project, prefix, output, blender, execute, refs, admit,
     print("PASS: a real rig with unbound morphs is inspected and its packed export rejected before Blender bake.")
 
 
-def native_fixture(blender, project, context, references, admit, save, ref, invoke):
+def fixture_blender(blender, project, script, *args):
+    subprocess.run([str(blender), "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
+                    "--python-exit-code", "1", "--python", str(ROOT / "resources/model-to-performance" / script),
+                    "--", *map(str, args)], cwd=project, check=True, capture_output=True, timeout=120)
+
+
+def fixture_blender_tool(blender):
     assert blender.is_file(), "An exact local Blender 4.5 LTS executable is required."
+    return {"path": str(blender), "sha256": hashlib.sha256(blender.read_bytes()).hexdigest(), "kind": "blender"}
+
+
+def fixture_rig_review(prepared):
+    # Synthetic receipt exercises validation. Its context cannot promote an asset.
+    subject = prepared["review"]["subject"]
+    return {"kind": "rig", "human": False, "decision": "approved", "reviewer": "fixture-independent",
+            "fingerprint": prepared["inspection"]["sha256"], "reason": "Synthetic envelope validation fixture.",
+            "modelReview": {"schemaVersion": "hephaera-model-review/v1", "subject": subject, "summary": "Fixture.",
+                            "reviewer": {"id": "fixture-independent", "mode": "higher-effort", "model": "fixture", "effort": "high"},
+                            "workers": [{"id": "fixture-author", "model": "fixture", "effort": "medium"}],
+                            "verdict": "pass", "findings": []}}
+
+
+def fixture_private_wav(project, prefix, ref):
+    file = prefix + "/synthetic-provider.wav"
+    payload = b"\0\0" * 2
+    (project / file).write_bytes(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(payload), b"WAVE", b"fmt ", 16,
+                                            1, 1, 24000, 48000, 2, 16, b"data", len(payload)) + payload)
+    return ref(file)
+
+
+def native_fixture(blender, project, context, references, admit, save, ref, invoke):
     prefix = "native-inputs"
     state = ".hephaera/.cache/tasks/fixture/model-to-performance/smith/line"
     source_path = prefix + "/smith.blend"
@@ -445,15 +487,11 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     context["roots"]["staging"] = "native-staging"
     context["roots"]["inputs"] = ["inputs", prefix]
     context["budgets"]["timeoutSeconds"] = 120
-    context["tools"] = [{"path": str(blender), "sha256": hashlib.sha256(blender.read_bytes()).hexdigest(), "kind": "blender"}]
+    context["tools"] = [fixture_blender_tool(blender)]
     _ = admit(ref("inputs/style.json"), "policy")
     (project / prefix).mkdir()
 
-    def execute(script, *args):
-        subprocess.run([str(blender), "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
-                        "--python-exit-code", "1", "--python", str(ROOT / "resources/model-to-performance" / script),
-                        "--", *map(str, args)], cwd=project, check=True, capture_output=True, timeout=120)
-
+    execute = partial(fixture_blender, blender, project)
     execute("fixtures/rigs/create_actor.py", "--output", project / source_path)
     source = admit(ref(source_path))
     calibration = save(prefix + "/calibration-job.json", {"schemaVersion": "bubo-performance-blender-job/v1",
@@ -528,14 +566,7 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     references.pop(authorized["path"])
     invoke("status", manifest=manifest, expected="matching registered host reference")
     admit(authorized, "rights")
-    subject = prepared["review"]["subject"]
-    # Synthetic receipt exercises validation; this context has no production promotion permission.
-    review = {"kind": "rig", "human": False, "decision": "approved", "reviewer": "fixture-independent",
-              "fingerprint": prepared["inspection"]["sha256"], "reason": "Synthetic envelope validation fixture.",
-              "modelReview": {"schemaVersion": "hephaera-model-review/v1", "subject": subject, "summary": "Fixture.",
-                              "reviewer": {"id": "fixture-independent", "mode": "higher-effort", "model": "fixture", "effort": "high"},
-                              "workers": [{"id": "fixture-author", "model": "fixture", "effort": "medium"}],
-                              "verdict": "pass", "findings": []}}
+    review = fixture_rig_review(prepared)
     accepted = admit(save(prefix + "/review.json", review), "review")
     human = admit(save(prefix + "/human.json", {**review, "human": True}), "review")
     invoke("bake", **args, rigReview=human, expected="independent model rig decision")
@@ -549,11 +580,7 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle", expected="exact original bake receipt")
     assert baked == invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle", bakeReceipt=saved_bake)
     assert baked == invoke("export", **exact_bake) == invoke("verify-package", **exact_bake) == invoke("validate", **exact_bake)
-    private = project / prefix / "synthetic-provider.wav"
-    payload = b"\0\0" * 2
-    private.write_bytes(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(payload), b"WAVE", b"fmt ", 16,
-                                    1, 1, 24000, 48000, 2, 16, b"data", len(payload)) + payload)
-    private_ref = admit(ref(private.relative_to(project).as_posix()))
+    private_ref = admit(fixture_private_wav(project, prefix, ref))
     try:
         invoke("verify-package", **exact_bake, private_media=(private_ref,))
     except ValueError as error:
@@ -652,20 +679,25 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     wide_output = state + "-wide"
     context["roots"]["state"] = wide_output
     wide_morph_preflight(project, prefix, wide_output, blender, execute, ref, admit, save, invoke, review)
+    qualified_contact_handoff(project, context, references, prefix + "/contact-handoff", state + "-contact", blender,
+                              ref, admit, save, invoke, private_ref)
 
 
-def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_bake, admit, save, ref, invoke):
+def contact_point(binary, name, weights):
     json_length = struct.unpack_from("<I", binary, 12)[0]
     document = json.loads(binary[20:20 + json_length])
-    node_index, node = next((i, node) for i, node in enumerate(document["nodes"]) if node.get("name") == "UpperTeeth")
+    node_index, node = next((i, node) for i, node in enumerate(document["nodes"]) if node.get("name") == name)
     primitive = document["meshes"][node["mesh"]]["primitives"][0]
     indices = document["accessors"][primitive["indices"]]
     view = document["bufferViews"][indices["bufferView"]]
     scalar = {5121: "B", 5123: "H", 5125: "I"}[indices["componentType"]]
     start = 28 + json_length + view.get("byteOffset", 0) + indices.get("byteOffset", 0)
     triangle = list(struct.unpack_from("<" + scalar * 3, binary, start))
-    point = {"mesh": {"node": node_index, "name": node["name"]}, "triangle": 0, "vertices": triangle,
-             "weights": [.2, .4, .40000001]}
+    return {"mesh": {"node": node_index, "name": name}, "triangle": 0, "vertices": triangle, "weights": weights}
+
+
+def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_bake, admit, save, ref, invoke):
+    point = contact_point(binary, "UpperTeeth", [.2, .4, .40000001])
     glb_identity = ref(glb.relative_to(project).as_posix())
     probes = admit(save(prefix + "/timing-probes.json", {
         "schemaVersion": "bubo-performance-contact-probes/v1", "glb": glb_identity,
@@ -726,6 +758,110 @@ def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_b
            expected="same contact transition and physical probe pair")
     assert sorted(timing_root.iterdir()) == accepted
     print("PASS: reversed endpoint names and different thresholds cannot count one calibrated lip pair twenty times.")
+
+
+def qualified_contact_handoff(project, context, references, prefix, state, blender, ref, admit, save, invoke, private_wav=None):
+    """Score independently marked closures on real deformed geometry without using the private provider WAV."""
+    references.clear()
+    context["roots"]["state"] = state
+    context["roots"]["staging"] = "contact-handoff-staging"
+    context["roots"]["inputs"] = ["inputs", prefix.split("/", 1)[0]]
+    context["budgets"]["timeoutSeconds"] = 120
+    context["tools"] = [fixture_blender_tool(blender)]
+    admit(ref("inputs/style.json"), "policy")
+    execute = partial(fixture_blender, blender, project)
+    source_path = prefix + "/contact.blend"
+    execute("fixtures/rigs/create_contact_actor.py", "--output", project / source_path)
+    source = admit(ref(source_path))
+    inspection_dir = prefix + "/inspection"
+    inspection_job = save(prefix + "/inspection-job.json", {"schemaVersion": "bubo-performance-blender-job/v1", "operation": "inspect",
+                          "root": str(project), "input": source, "outputDir": inspection_dir})
+    execute("blender/performance.py", "--job", project / inspection_job["path"])
+    inspection = json.loads((project / inspection_dir / "inspection.json").read_bytes())
+    rig = admit(save(prefix + "/rig.json", {"schemaVersion": "bubo-face-rig/v1", "rigFingerprint": inspection["rigFingerprint"],
+        "channels": [{"id": "lip.seal", "region": "articulation", "neutral": 0, "minimum": 0, "maximum": 1,
+                      "target": {"kind": "shapeKeyWeight", "object": "LowerLip", "name": "Seal"}}]}))
+    clock = {"rate": 24000, "length": "50400"}
+    # Author the motion from its periodic cue. The independent windows are fixed in the fixture file below.
+    samples = [(0, 0)]
+    for tick in range(2400, 48001, 2400):
+        samples.extend(((tick - 200, 0), (tick, 1), (tick + 400, 1), (tick + 600, 0)))
+    samples.append((int(clock["length"]), 0))
+    track = admit(save(prefix + "/track.json", {"schemaVersion": "bubo-face-track/v1", "kind": "authored", "clock": clock,
+        "channels": [{"id": "lip.seal", "neutral": 0, "keys": [{"tick": str(at), "value": value} for at, value in samples]}]}))
+    recipe = admit(save(prefix + "/recipe.json", {"schemaVersion": "bubo-performance-recipe/v1", "mode": "directed",
+        "rig": rig, "clock": clock, "frameRate": {"numerator": 120, "denominator": 1}, "sources": [{"track": track}]}))
+    grant = admit(save(prefix + "/rights.json", {"schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture",
+        "purpose": "model-to-performance", "scope": "rig-authoring", "source": source, "authorized": True,
+        "expiresAt": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}), "rights")
+    manifest = admit(invoke("init", recipe=recipe, output=state)["manifest"])
+    authoring = {"manifest": manifest, "source": source, "blender": str(blender), "authorization": grant}
+    prepared = invoke("prepare-rig", **authoring)
+    accepted = admit(save(prefix + "/review.json", fixture_rig_review(prepared)), "review")
+    invoke("compose", manifest=manifest)
+    baked = invoke("bake", **authoring, rigReview=accepted)
+    exact_bake = {"manifest": manifest, "bakeReceipt": admit(baked["bakeReceipt"])}
+    private_wav = private_wav or fixture_private_wav(project, prefix, ref)
+    assert invoke("verify-package", **exact_bake, private_media=(private_wav,)) == baked
+    package_path = project / baked["package"]["path"]
+    package = json.loads(package_path.read_bytes())
+    assert package["clock"] == clock and "audio" not in package
+    glb = package_path.with_name(package["glb"]["path"])
+    binary = glb.read_bytes()
+    weights = [1 / 3, 1 / 3, 1 / 3]
+    expected = json.loads((ROOT / "tests/fixtures/performance-contact-timing-markers.json").read_bytes())
+    assert len(expected) == len({event["id"] for event in expected}) == 20
+    windows = [{"id": event["id"], "startTick": str(int(event["earliestTick"]) - 200),
+                "endTick": str(int(event["latestTick"]) + 200), "stepTicks": "200", "probes": ["seal"]} for event in expected]
+    probes = admit(save(prefix + "/probes.json", {"schemaVersion": "bubo-performance-contact-probes/v1", "clock": clock,
+        "clip": package["clip"], "glb": ref(glb.relative_to(project).as_posix()), "units": "meters", "windows": windows,
+        "probes": [{"id": "seal", "kind": "lip-contact", "first": contact_point(binary, "UpperLip", weights),
+                    "second": contact_point(binary, "LowerLip", weights), "maximumGap": .001}]}))
+    measured = invoke("contact-qa", **exact_bake, contactProbes=probes)
+    # Both the open and closed measurements must exist for every crossing bracket.
+    assert measured["stage"] == "contact-measured" and measured["passed"] is False, measured
+    report = admit(measured["evidence"])
+    observations = json.loads((project / report["path"]).read_bytes())["metrics"]["observations"]
+    for window in windows:
+        samples = [row["passed"] for row in observations if row["window"] == window["id"]]
+        assert samples == [False, False, True, True], (window["id"], samples)
+    annotations = admit(save(prefix + "/annotations.json", {"schemaVersion": "bubo-performance-contact-timing-annotations/v1",
+        "package": baked["package"], "probes": probes, "clip": package["clip"], "clock": clock,
+        "events": [{**event, "window": event["id"], "probe": "seal", "transition": "close"} for event in expected]}))
+    args = {**exact_bake, "contactTiming": {"report": report, "probes": probes, "annotations": annotations}}
+    timing_root = project / state / "contact-timing"
+    assert not timing_root.exists()
+    original_open = Path.open
+
+    def check_open(file, *args, **kwargs):
+        assert file != project / private_wav["path"], "The secondary qualification harness opened the private WAV."
+        return original_open(file, *args, **kwargs)
+
+    with patch.object(Path, "open", check_open):
+        admit(private_wav)
+        try:
+            invoke("contact-timing", **args, private_media=(private_wav,))
+        except ValueError as error:
+            assert str(error) == "A secondary qualification dispatch cannot include private provider media."
+            assert not timing_root.exists(), "The overlapping declaration cannot start a native timing attempt."
+        else:
+            raise AssertionError("A protected provider WAV reached the native contact timing verifier.")
+        references.pop(private_wav["path"])
+        result, dispatch = invoke("contact-timing", **args, private_media=(private_wav,), return_dispatch=True)
+        check_contact = runpy.run_path(str(ROOT / "tests/test-performance-native-integration.py"))["check_contact"]
+        score = check_contact(project, result, dispatch, baked["package"], package, expected)
+    assert score["matchedEvents"] == [event["id"] for event in expected]
+    assert score["receipt"] == ref(result["evidence"]["path"])
+    receipt = project / score["receipt"]["path"]
+    assert receipt.is_relative_to(timing_root) and receipt.name == "completed.json"
+    crossings = json.loads(receipt.read_bytes())["metrics"]["events"]
+    for event, marker in zip(crossings, expected, strict=True):
+        assert event["id"] == marker["id"] and event["outcome"] == "within" and event["crossings"] == 1
+        assert event["bracket"] == {"beforeTick": marker["earliestTick"], "afterTick": marker["latestTick"]}
+    assert ref(baked["package"]["path"]) == baked["package"] and ref(report["path"]) == report
+    print(f"PASS: independent qualification refused the overlapping WAV and checked {len(expected)} actual Blender lip closures "
+          f"(median upper {score['medianUpperMs']:.3f} ms, p95 upper {score['p95UpperMs']:.3f} ms).")
+    print(f"Synthetic timing receipt SHA-256 {score['receipt']['sha256']}")
 
 
 def native_rig_copy(blender, project, context, admit, save, ref, invoke, execute, original, prefix):
