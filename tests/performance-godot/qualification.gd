@@ -1,0 +1,352 @@
+extends SceneTree
+
+const FaceDriver = preload("res://performance_face_driver.gd")
+const RATE := 24000
+const TRIM := 1200
+const LENGTH := 48000
+const IDLE := &"ForgeIdle"
+const JAW_REST := Quaternion(0.899394690990448, 0, 0, 0.43713751435279846)
+const FACE_PATH := NodePath("SmithRig/Skeleton3D/SmithFace")
+const SKELETON_PATH := NodePath("SmithRig/Skeleton3D")
+const TARGETS := [&"BlinkLeft", &"BlinkRight"]
+
+var _curves: PackedByteArray
+var _fixture: Dictionary
+var _scene: PackedScene
+var _tone: AudioStreamWAV
+var _latency := 0.0
+
+
+func _initialize() -> void:
+	call_deferred("_qualify")
+
+
+func _qualify() -> void:
+	_fixture = JSON.parse_string(FileAccess.get_file_as_string("res://fixture-inputs.json"))
+	_curves = FileAccess.get_file_as_bytes("res://curves.json")
+	var glb_source := "res://performance.glb" if FileAccess.file_exists("res://performance.glb") else "res://fixture-glb.bin"
+	assert(FileAccess.get_sha256(glb_source) == _fixture.glb_sha256)
+	assert(FileAccess.get_sha256("res://package.json") == _fixture.package_sha256)
+	assert(FileAccess.get_sha256("res://bindings.json") == _fixture.bindings_sha256)
+	assert(FileAccess.get_sha256("res://diagnostic-wav.bin") == _fixture.audio_sha256)
+	_scene = load("res://performance.glb") as PackedScene
+	assert(_scene != null, "The actual Godot GLB import did not load.")
+	_tone = AudioStreamWAV.load_from_buffer(FileAccess.get_file_as_bytes("res://diagnostic-wav.bin"))
+	assert(_tone != null and _tone.mix_rate == RATE and not _tone.stereo
+		and roundi(_tone.get_length() * RATE) == 50500, "The approved 24 kHz diagnostic WAV did not decode as mono.")
+	_latency = AudioServer.get_output_latency()
+	if "--require-hardware-audio" in OS.get_cmdline_user_args():
+		assert(AudioServer.get_driver_name() != "Dummy", "The actual workstation audio device is required.")
+
+	_prepare_camera()
+	var first := _actor(-0.72)
+	var other := _actor(0.72)
+	assert(first.face != other.face and first.skeleton != other.skeleton, "The imported actor nodes must be independent.")
+	var surfaces := _inspect_surfaces(first.face)
+	_pose(first, 0)
+	_pose(other, 0)
+	var hand_start := _equipment(first)
+	var peak := _apply(first, 24000)
+	var other_active := _apply(other, 12480)
+	var hand_during_face := _equipment(first)
+	assert(_same_equipment(hand_start, hand_during_face), "Isolated facial motion changed the body or equipment.")
+	await _capture("two-actors.png")
+
+	var body: AnimationPlayer = first.body
+	body.play(IDLE)
+	body.advance(0.0)
+	await process_frame
+	var body_start := _equipment(first)
+	body.seek(body.get_animation(IDLE).length * 0.5, true)
+	await process_frame
+	var body_mid := _equipment(first)
+	assert(not body_start.hand.is_equal_approx(body_mid.hand)
+		and not body_start.hammer.is_equal_approx(body_mid.hammer), "ForgeIdle must actually move the hand and attached hammer.")
+	assert(body_start.attachment.is_equal_approx(body_mid.attachment), "The body clipped the hammer out of its attachment.")
+	var jaw_from_body := _joint(first)
+	assert(absf(jaw_from_body.dot(_expected_jaw(24000))) < 0.99999, "The shared body jaw track must exercise pose ownership.")
+	_apply(first, 24000)
+	assert(_same_equipment(body_mid, _equipment(first)), "Reapplying the face after body evaluation changed body ownership.")
+	_pose(other, 12480)
+
+	var player: AudioStreamPlayer = first.audio
+	player.play(float(TRIM) / RATE)
+	var initial: Array[Dictionary] = await _observe_audio(first, 0, 5)
+	var before_pause := _raw_audio_sample(player)
+	player.stream_paused = true
+	await create_timer(0.12).timeout
+	var at_pause := _raw_audio_sample(player)
+	assert(player.stream_paused and player.has_stream_playback() and before_pause >= TRIM
+		and at_pause >= before_pause and at_pause - before_pause <= 2400, "Pausing lost the decoded source position.")
+	var held_sample := at_pause - TRIM
+	var paused := _apply(first, held_sample)
+	await _capture("paused.png")
+	await create_timer(0.12).timeout
+	assert(_raw_audio_sample(player) == at_pause and player.stream_paused, "Paused audio advanced.")
+	assert(paused == _pose(first, held_sample), "A held pose changed while its audio was paused.")
+	await _capture("held.png")
+	var rendered_hold := {}
+	if "--capture" in OS.get_cmdline_user_args():
+		rendered_hold = _compare_held_frames()
+
+	# A paused seek holds the requested pose and queues a fresh exact WAV offset for resume.
+	player.stop()
+	var paused_seek := 8000
+	var seek_pose := _apply(first, paused_seek)
+	assert(not player.has_stream_playback(), "Paused seek started audio prematurely.")
+	await process_frame
+	_pose(first, paused_seek)
+	player.stream_paused = false
+	player.play(float(TRIM + paused_seek) / RATE)
+	var resumed: Array[Dictionary] = await _observe_audio(first, paused_seek, 3)
+	assert(resumed[0].raw - TRIM < paused_seek + 2400 and resumed[0].elapsed_ms < 200,
+		"Resume missed the requested decoded offset.")
+
+	var seek := 24000
+	player.seek(float(TRIM + seek) / RATE)
+	var sought: Array[Dictionary] = await _observe_audio(first, seek, 3)
+	assert(sought[0].raw - TRIM < seek + 2400 and sought[0].elapsed_ms < 200,
+		"The active seek missed the requested decoded offset.")
+	var before_interrupt: Dictionary = sought.back()
+	assert(before_interrupt.pose.weights[0] > 0.70 and absf(before_interrupt.pose.jaw_x) > 0.25,
+		"Interruption must start with actually animated lids and jaw.")
+	player.stop()
+	first.driver.reset_face()
+	var neutral := _pose(first, 0)
+	assert(not player.has_stream_playback() and _raw_audio_sample(player) == 0, "Interruption left the old stream playing.")
+	assert(other_active == _pose(other, 12480), "Interrupting the first actor changed the other actor.")
+
+	# Remove a live generation and bind a fresh instance of the same imported scene.
+	player.play(float(TRIM) / RATE)
+	await _observe_audio(first, 0, 2)
+	var prior: Node3D = first.actor
+	root.remove_child(prior)
+	var removed: Error = first.driver.apply_at_sample(24000)
+	assert(removed == ERR_INVALID_PARAMETER, "A removed actor retained an active driver binding.")
+	assert(not player.has_stream_playback(), "Removing the actor retained its playback stream.")
+	_pose(first, 0)
+	prior.free()
+	assert(not is_instance_valid(prior), "The first actor was not retired.")
+	var replacement := _actor(-0.72)
+	_pose(replacement, 0)
+	var recreated := _apply(replacement, 24000)
+	assert(peak == recreated and other_active == _pose(other, 12480),
+		"Reinstantiation changed the verified pose or the other actor.")
+	var report := {
+		"engine": Engine.get_version_info(), "display": DisplayServer.get_name(),
+		"video_adapter": RenderingServer.get_video_adapter_name(), "audio_driver": AudioServer.get_driver_name(),
+		"audio_device": AudioServer.output_device, "output_latency_seconds": _latency,
+		"package_sha256": _fixture.package_sha256, "curves_sha256": _fixture.curves_sha256,
+		"audio_sha256": _fixture.audio_sha256, "rate": RATE, "trim_sample": TRIM, "playable_samples": LENGTH,
+		"surfaces": surfaces, "first_peak": peak, "other_active": other_active,
+		"hammer_parent": "HandR", "hand_before": _v(body_start.hand.origin),
+		"hand_after_body": _v(body_mid.hand.origin), "hammer_before": _v(body_start.hammer.origin),
+		"hammer_after_face": _v(hand_during_face.hammer.origin), "hammer_after_body": _v(body_mid.hammer.origin),
+		"raw_body_jaw": _q(jaw_from_body), "initial": initial, "pause": {
+			"raw_before": before_pause, "raw_held": at_pause, "sample": held_sample, "pose": paused, "rendered": rendered_hold,
+		}, "paused_seek": {"sample": paused_seek, "pose": seek_pose}, "resumed": resumed, "playing_seek": sought,
+		"interrupt": {"before": before_interrupt, "after": neutral}, "reinstantiated": recreated,
+	}
+	print("BUBO_GODOT_PERFORMANCE " + JSON.stringify(report))
+	quit()
+
+
+func _actor(offset: float) -> Dictionary:
+	var actor := _scene.instantiate() as Node3D
+	root.add_child(actor)
+	actor.position.x = offset
+	var face := actor.get_node(FACE_PATH) as MeshInstance3D
+	var skel := actor.get_node(SKELETON_PATH) as Skeleton3D
+	var attachment := skel.get_node("HandR") as BoneAttachment3D
+	var hammer := attachment.get_node("Hammer") as MeshInstance3D
+	var body := actor.get_node("AnimationPlayer") as AnimationPlayer
+	var hand := skel.find_bone(&"HandR")
+	var jaw := skel.find_bone(&"Jaw")
+	var body_root := skel.find_bone(&"Root")
+	assert(hand >= 0 and jaw >= 0 and body_root >= 0
+		and attachment.bone_name == &"HandR" and hammer.get_parent() == attachment)
+	assert(absf(skel.get_bone_pose_rotation(jaw).dot(JAW_REST)) > 0.99999)
+	assert(body.has_animation(IDLE) and body.has_animation(&"PerformanceFace"))
+	body.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+	var driver := FaceDriver.new()
+	actor.add_child(driver)
+	var routes: Array[Dictionary] = []
+	for index in TARGETS.size():
+		for primitive in 2:
+			routes.append({"id": ["blink.left", "blink.right"][index], "node": 10, "source_node_name": "SmithFace",
+				"source_target_name": String(TARGETS[index]), "primitive": primitive, "source_target_index": index,
+				"mesh": face, "imported_mesh": face.mesh, "morph_name": TARGETS[index]})
+	routes.append({"id": "jaw.open", "node": 2, "source_node_name": "Jaw", "source_target_name": "Jaw",
+		"skeleton": skel, "bone_name": &"Jaw", "imported_bone_rest": skel.get_bone_pose_rotation(jaw),
+		"axial_basis": Quaternion.IDENTITY})
+	var damaged := _curves.duplicate()
+	damaged[0] = damaged[0] ^ 1
+	var bad := driver.bind_curves(damaged, _fixture.curves_sha256, _fixture.package_sha256,
+		_fixture.rig_fingerprint, "PerformanceFace", actor, routes)
+	assert(bad == ERR_INVALID_DATA)
+	var bound := driver.bind_curves(_curves, _fixture.curves_sha256, _fixture.package_sha256,
+		_fixture.rig_fingerprint, "PerformanceFace", actor, routes)
+	assert(bound == OK, "The real driver rejected the exact merged Godot routes.")
+	driver.reset_face()
+	var audio := AudioStreamPlayer.new()
+	audio.stream = _tone
+	audio.volume_db = -32
+	actor.add_child(audio)
+	actor.tree_exiting.connect(audio.stop)
+	return {"actor": actor, "face": face, "skeleton": skel, "hammer": hammer, "body": body,
+		"driver": driver, "jaw": jaw, "hand": hand, "body_root": body_root, "audio": audio}
+
+
+func _inspect_surfaces(face: MeshInstance3D) -> Array:
+	assert(face.mesh.get_surface_count() == 2, "The glTF two-primitive face must import as two Godot surfaces.")
+	assert(face.find_blend_shape_by_name(TARGETS[0]) == 0 and face.find_blend_shape_by_name(TARGETS[1]) == 1)
+	var result: Array = []
+	for surface in 2:
+		var base: PackedVector3Array = face.mesh.surface_get_arrays(surface)[Mesh.ARRAY_VERTEX]
+		var shapes: Array = face.mesh.surface_get_blend_shape_arrays(surface)
+		assert(not base.is_empty() and shapes.size() == face.get_blend_shape_count())
+		var measured: Array[float] = []
+		for target in TARGETS.size():
+			var vertices: PackedVector3Array = shapes[target][Mesh.ARRAY_VERTEX]
+			assert(vertices.size() == base.size())
+			var largest := 0.0
+			for i in base.size():
+				largest = maxf(largest, vertices[i].distance_to(base[i]))
+			measured.append(largest)
+		assert(absf(measured[0] - (0.0 if surface == 0 else 0.065)) < 0.0001
+			and absf(measured[1] - 0.04) < 0.0001, "Godot dropped or swapped asymmetric surface deformation.")
+		result.append({"surface": surface, "vertices": base.size(), "max_blink_displacement": measured})
+	return result
+
+
+func _apply(actor: Dictionary, tick: int) -> Dictionary:
+	var applied: Error = actor.driver.apply_at_sample(tick)
+	assert(applied == OK)
+	actor.skeleton.force_update_all_bone_transforms()
+	return _pose(actor, tick)
+
+
+func _pose(actor: Dictionary, tick: int) -> Dictionary:
+	var amount := 1.0 - absf(tick - 24000) / 24000.0
+	var actual := _joint(actor)
+	var relative := (JAW_REST.inverse() * actual).normalized()
+	if relative.w < 0:
+		relative = -relative
+	var signed := 2.0 * atan2(relative.x, relative.w)
+	var weights: Array[float] = [actor.face.get_blend_shape_value(0), actor.face.get_blend_shape_value(1)]
+	assert(absf(weights[0] - (0.075 + 0.75 * amount)) < 0.0002
+		and absf(weights[1] - 0.16 * amount) < 0.0002, "Applied left and right morph weights disagree with the authored tick.")
+	assert(absf(actual.dot(_expected_jaw(tick))) > 0.99999 and absf(signed - 0.3 * amount) < 0.0002,
+		"The actual jaw rotation disagrees with the signed calibrated local X motion.")
+	return {"weights": weights, "jaw": _q(actual), "jaw_x": signed}
+
+
+func _observe_audio(actor: Dictionary, from_sample: int, count: int) -> Array[Dictionary]:
+	var rows: Array[Dictionary] = []
+	var previous := from_sample
+	var previous_raw := TRIM + from_sample - 1
+	var started := Time.get_ticks_msec()
+	var deadline := started + 1900
+	while rows.size() < count and Time.get_ticks_msec() < deadline:
+		await process_frame
+		var player: AudioStreamPlayer = actor.audio
+		if not player.playing or player.stream_paused:
+			continue
+		var raw := _raw_audio_sample(player)
+		var mix := AudioServer.get_time_since_last_mix()
+		var tick := clampi(raw + roundi((mix - _latency) * RATE) - TRIM, 0, LENGTH)
+		if raw <= previous_raw or tick <= previous:
+			continue
+		rows.append({"raw": raw, "mix_seconds": mix, "tick": tick, "elapsed_ms": Time.get_ticks_msec() - started,
+			"pose": _apply(actor, tick)})
+		previous = tick
+		previous_raw = raw
+	assert(rows.size() == count, "The actual AudioStreamPlayer did not supply distinct advancing face samples.")
+	return rows
+
+
+func _raw_audio_sample(player: AudioStreamPlayer) -> int:
+	return roundi(player.get_playback_position() * RATE)
+
+
+func _expected_jaw(tick: int) -> Quaternion:
+	var amount := 1.0 - absf(tick - 24000) / 24000.0
+	return (JAW_REST * Quaternion(Vector3.RIGHT, 0.3 * amount)).normalized()
+
+
+func _joint(actor: Dictionary) -> Quaternion:
+	return actor.skeleton.get_bone_pose_rotation(actor.jaw)
+
+
+func _equipment(actor: Dictionary) -> Dictionary:
+	return {"root": actor.skeleton.get_bone_global_pose(actor.body_root), "body": actor.actor.global_transform,
+		"hand": actor.skeleton.get_bone_global_pose(actor.hand), "hammer": actor.hammer.global_transform,
+		"attachment": actor.hammer.transform}
+
+
+func _same_equipment(before: Dictionary, after: Dictionary) -> bool:
+	return before.root.is_equal_approx(after.root) and before.body.is_equal_approx(after.body) \
+		and before.hand.is_equal_approx(after.hand) and before.hammer.is_equal_approx(after.hammer) \
+		and before.attachment.is_equal_approx(after.attachment)
+
+
+func _v(value: Vector3) -> Array[float]:
+	return [value.x, value.y, value.z]
+
+
+func _q(value: Quaternion) -> Array[float]:
+	return [value.x, value.y, value.z, value.w]
+
+
+func _prepare_camera() -> void:
+	var camera := Camera3D.new()
+	root.add_child(camera)
+	camera.fov = 45
+	camera.position = Vector3(0, 1.15, 3.0)
+	camera.look_at(Vector3(0, 1.12, 0))
+	camera.current = true
+	var light := DirectionalLight3D.new()
+	root.add_child(light)
+	light.rotation_degrees = Vector3(-25, 20, 0)
+	var environment := WorldEnvironment.new()
+	environment.environment = Environment.new()
+	environment.environment.background_mode = Environment.BG_COLOR
+	environment.environment.background_color = Color("#172536")
+	environment.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	environment.environment.ambient_light_color = Color.WHITE
+	root.add_child(environment)
+
+
+func _capture(name: String) -> void:
+	if "--capture" not in OS.get_cmdline_user_args():
+		return
+	await RenderingServer.frame_post_draw
+	var image := root.get_texture().get_image()
+	assert(image != null and not image.is_empty(), "The actual rendered frame was unavailable.")
+	var saved := image.save_png(_capture_path(name))
+	assert(saved == OK, "The actual rendered frame could not be saved.")
+
+
+func _capture_path(name: String) -> String:
+	var args := OS.get_cmdline_user_args()
+	return args[args.find("--capture") + 1].path_join(name)
+
+
+func _compare_held_frames() -> Dictionary:
+	var paused := Image.load_from_file(_capture_path("paused.png"))
+	var held := Image.load_from_file(_capture_path("held.png"))
+	assert(paused.get_size() == held.get_size())
+	paused.convert(Image.FORMAT_RGBA8)
+	held.convert(Image.FORMAT_RGBA8)
+	var a := paused.get_data()
+	var b := held.get_data()
+	var changed := 0
+	var summed := 0
+	for index in a.size():
+		var difference := absi(a[index] - b[index])
+		changed += int(difference > 2)
+		summed += difference
+	var fraction := float(changed) / a.size()
+	var mean := float(summed) / a.size()
+	assert(fraction < 0.0005 and mean < 0.02, "The rendered held pause changed beyond the GPU readback tolerance.")
+	return {"significant_component_fraction": fraction, "mean_component_error": mean}
