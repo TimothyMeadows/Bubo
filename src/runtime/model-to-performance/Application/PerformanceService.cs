@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Bubo.Host;
 using Bubo.Performance.Domain;
@@ -50,7 +51,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     {
         ["schemaVersions"] = new JsonObject
         {
-            ["request"] = "bubo-performance-request/v1", ["recipe"] = "bubo-performance-recipe/v1",
+            ["request"] = "bubo-performance-request/v1", ["recipe"] = Mixer.RecipeV1,
+            ["recipeExpressionResidual"] = Mixer.RecipeV2, ["expressionResidual"] = Mixer.ResidualSchema,
             ["manifest"] = ManifestSchema, ["rig"] = "bubo-face-rig/v1", ["track"] = "bubo-face-track/v1",
             ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
             ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
@@ -266,7 +268,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
 
     Inputs ReadInputs(FileIdentity reference)
     {
-        var recipe = Registered<Recipe>(reference, "input", 262_144);
+        var recipe = Registered<Recipe>(reference, "input", 262_144, PerformanceRequests.ValidateRecipeShape);
         Mixer.ValidateRecipe(recipe);
         var rig = Registered<Rig>(recipe.Rig, "input", 1_048_576);
         var sources = new List<LoadedSource>(recipe.Sources.Length);
@@ -332,12 +334,13 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             throw new InvalidOperationException("Performance source authorization expired.");
     }
 
-    T Registered<T>(FileIdentity reference, string kind, int maximum = PerformanceJson.MaximumBytes)
+    T Registered<T>(FileIdentity reference, string kind, int maximum = PerformanceJson.MaximumBytes,
+        Action<JsonElement>? validateShape = null)
     {
         PerformanceJson.ValidateIdentity(reference);
         if (context.HashReference(reference.Path, kind) != reference.Sha256)
             throw new InvalidOperationException("Performance reference digest changed: " + reference.Path);
-        return PerformanceJson.Load<T>(workspace, reference, maximum).Value;
+        return PerformanceJson.Load<T>(workspace, reference, maximum, validateShape).Value;
     }
 
     void CheckFresh(Inputs inputs, CancellationToken cancellation)

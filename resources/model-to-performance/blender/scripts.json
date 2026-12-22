@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "files": {
-    "resources/model-to-performance/blender/performance.py": "daad792f84df7c06e9ebdfac795b3ea2466548b03af5f2076cada90eb14d205a",
+    "resources/model-to-performance/blender/performance.py": "31397dbf1e7a31601d9e49b2288f4252ac5ec63438322b8aeca503054ae33e83",
     "resources/model-to-performance/blender/rig_preparation.py": "f8f26a51365c41006db131b9afb32986dd5f0ceaeeea76c14b7a15eb79dd06bc",
     "resources/model-to-performance/blender/contact_qa.py": "ad516172f1714d70197d1285f7ed90c1899ce481d400de6123f4ba0720caf4fc",
     "resources/model-to-performance/blender/performance_glb.py": "11ba4e7e85d6929eb685c3054453e59f796f8b122274b4b727cb3912fd73e06b",
-    "resources/model-to-animation/blender/morph.py": "7957cb500eaf331e740a3f965a15a921196f1661a5275099d038bde719560b6e"
+    "resources/model-to-animation/blender/morph.py": "96ed09602bbe4187b7851cd74e4d66a9cea9c3c60f4714bc8f3821bd36a47573"
   }
 }

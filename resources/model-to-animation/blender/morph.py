@@ -1,5 +1,6 @@
 """Typed Blender targets shared by downstream motion workflows."""
 
+from array import array
 import math
 
 
@@ -28,6 +29,25 @@ def key_scalar(owner, key, frame, weight):
         raise ValueError("Animated shape weight exceeds the rig limits")
     if not owner.keyframe_insert(data_path=key.path_from_id("value"), frame=frame):
         raise ValueError("Blender failed to key the declared shape binding")
+
+
+def write_scalar_curve(action, slot, key, frames, weights):
+    if not frames or len(frames) != len(weights) or any(a >= b for a, b in zip(frames, frames[1:])):
+        raise ValueError("Shape curves need a distinct ordered frame for every weight")
+    if any(not math.isfinite(weight) or not key.slider_min <= weight <= key.slider_max for weight in weights):
+        raise ValueError("Animated shape weight exceeds the rig limits")
+    layer = action.layers[0] if action.layers else action.layers.new(name=action.name)
+    strip = layer.strips[0] if layer.strips else layer.strips.new(type="KEYFRAME")
+    bag = strip.channelbag(slot, ensure=True)
+    curve = bag.fcurves.new(data_path=key.path_from_id("value"), index=0)
+    points = curve.keyframe_points
+    points.add(len(frames))
+    points.foreach_set("co", array("f", (coordinate for pair in zip(frames, weights, strict=True) for coordinate in pair)))
+    # The input is already sorted. Blender's general update deduplicates keys
+    # within its editing tolerance, which can erase a protected short closure.
+    for point in points:
+        point.interpolation = "LINEAR"
+    points.handles_recalc()
 
 
 def linearize(action):

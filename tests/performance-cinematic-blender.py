@@ -34,8 +34,8 @@ def make_markers(source, bindings_path, output):
 
 
 def check_cinematic(glb, bindings_path, report_path):
-    model, _ = read_glb(glb)
-    imported = import_actor(glb, model)
+    model, binary = read_glb(glb)
+    imported = import_actor(glb, model, binary)
     bindings, report = [json.loads(file.read_bytes()) for file in (bindings_path, report_path)]
     expected_names = {bindings["clip"], bindings["bodyClip"], "PerformanceCinematic"}
     assert expected_names <= {action.name for action in bpy.data.actions}

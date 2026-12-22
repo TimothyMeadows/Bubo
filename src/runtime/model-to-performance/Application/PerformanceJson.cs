@@ -23,10 +23,11 @@ internal static class PerformanceJson
 
     internal static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
-    internal static Packet<T> Load<T>(Workspace workspace, FileIdentity reference, int maximum = MaximumBytes)
+    internal static Packet<T> Load<T>(Workspace workspace, FileIdentity reference, int maximum = MaximumBytes,
+        Action<JsonElement>? validateShape = null)
     {
         ValidateIdentity(reference);
-        var result = Load<T>(workspace, reference.Path, maximum);
+        var result = Load<T>(workspace, reference.Path, maximum, validateShape);
         if (result.Identity != reference)
             throw new InvalidOperationException("Performance reference digest changed: " + reference.Path);
         return result;
