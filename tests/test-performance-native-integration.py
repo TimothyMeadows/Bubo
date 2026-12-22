@@ -158,13 +158,18 @@ def descriptor_stamp(stream):
 
 
 @contextmanager
-def held_file(path, maximum, *, minimum=1):
+def held_file(path, maximum, *, minimum=1, guard_identity=None):
     before = path.lstat()
     require(stat.S_ISREG(before.st_mode) and not getattr(before, "st_file_attributes", 0) & 0x400
             and before.st_nlink == 1 and minimum <= before.st_size <= maximum, "Expected a bounded single-link physical file.")
     expected = path_stamp(path, before)
+    if guard_identity:
+        guard_identity(expected)
     with path.open("rb", buffering=0) as stream:
-        require(descriptor_stamp(stream) == expected, "File changed during qualification admission.")
+        opened = descriptor_stamp(stream)
+        if guard_identity:
+            guard_identity(opened)
+        require(opened == expected, "File changed during qualification admission.")
         yield stream
         require(descriptor_stamp(stream) == path_stamp(path) == expected,
                 "File changed during qualification verification.")
@@ -184,9 +189,12 @@ def json_object(raw):
     return value
 
 
-def document(root, reference, limit=MAX_JSON, *, observe=None):
+def document(root, reference, limit=MAX_JSON, *, observe=None, guard=None):
     name = file_ref(reference)["path"] if isinstance(reference, dict) else reference
-    with held_file(project_path(root, name), limit) as stream:
+    path = project_path(root, name)
+    expected = reference["sha256"] if isinstance(reference, dict) else None
+    check_identity = (lambda identity: guard(path, expected, identity)) if guard else None
+    with held_file(path, limit, guard_identity=check_identity) as stream:
         observed = descriptor_stamp(stream) if observe else None
         raw = stream.read(limit + 1)
     require(len(raw) <= limit, "JSON exceeds its qualification byte bound.")
@@ -198,10 +206,12 @@ def document(root, reference, limit=MAX_JSON, *, observe=None):
     return result, identity
 
 
-def hash_file(path, expected, maximum=MAX_ASSET, *, minimum=1, before_body=None):
+def hash_file(path, expected, maximum=MAX_ASSET, *, minimum=1, before_body=None, guard=None, observe=None):
     if before_body:
         before_body()
-    with held_file(path, maximum, minimum=minimum) as stream:
+    check_identity = (lambda identity: guard(path, expected, identity)) if guard else None
+    with held_file(path, maximum, minimum=minimum, guard_identity=check_identity) as stream:
+        observed = descriptor_stamp(stream) if observe else None
         identity = sha256()
         size = 0
         while True:
@@ -216,6 +226,8 @@ def hash_file(path, expected, maximum=MAX_ASSET, *, minimum=1, before_body=None)
     require(identity.hexdigest() == digest(expected), "Artifact digest differs from its pinned identity.")
     if before_body:
         before_body()
+    if observe:
+        observe(observed)
     return size
 
 
@@ -257,9 +269,9 @@ def check_runtime(binary, root, revision, catalogue, build_digest):
     return binary, caps, build_id
 
 
-def prepare_dispatch(root, operation, request_path, context_path):
-    request, reference = document(root, request_path, 65_536)
-    context, context_ref = document(root, context_path, 1_048_576)
+def prepare_dispatch(root, operation, request_path, context_path, *, guard=None, observe=None):
+    request, reference = document(root, request_path, 65_536, guard=guard, observe=observe)
+    context, context_ref = document(root, context_path, 1_048_576, guard=guard, observe=observe)
     require(request["schemaVersion"] == "bubo-performance-request/v1" and request["operation"] == operation
             and request_path != context_path, "The selected operation must match the registered request.")
     require(context["schemaVersion"] == "bubo-host-context/v1" and Path(context["projectRoot"]) == root
@@ -275,18 +287,17 @@ def private_media_guard(root, private_media):
     protected_digests = {file_ref(ref)["sha256"] for ref in private_media}
     protected_files = {path_stamp(project_path(root, ref["path"]))[:2] for ref in private_media}
 
-    def check(path, expected=None):
-        require(expected not in protected_digests and path_stamp(path)[:2] not in protected_files,
+    def check(path, expected=None, identity=None):
+        observed = path_stamp(path) if identity is None else identity
+        require(expected not in protected_digests and observed[:2] not in protected_files,
                 "A secondary qualification dispatch cannot include private provider media.")
 
     return check
 
 
-def prepare_secondary_dispatch(root, operation, request_path, context_path, private_media):
+def prepare_secondary_dispatch(root, operation, request_path, context_path, private_media, *, observe=None):
     check = private_media_guard(root, private_media)
-    for name in (request_path, context_path):
-        check(project_path(root, name))
-    dispatch = prepare_dispatch(root, operation, request_path, context_path)
+    dispatch = prepare_dispatch(root, operation, request_path, context_path, guard=check, observe=observe)
     for ref in dispatch[2]["references"]:
         check(project_path(root, ref["path"]), digest(ref["sha256"]))
     for tool in dispatch[2].get("tools", []):
@@ -815,34 +826,40 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
             "trackEventTicks": events, **worker_evidence}
 
 
-def check_package(root, data, dispatch, track_ref, build_id):
+def check_package(root, data, dispatch, track_ref, build_id, *, observe=None, guard=None):
     request = dispatch[0]
     require(data["stage"] == "baked" and data["valid"] is True and data["manifest"] == request["manifest"]
             and data["bakeReceipt"] == request["bakeReceipt"], "Native package verification did not bind the exact baked candidate.")
-    manifest, _ = document(root, data["manifest"], 65_536)
-    recipe, _ = document(root, manifest["recipe"], 262_144)
+    manifest, _ = document(root, data["manifest"], 65_536, observe=observe, guard=guard)
+    recipe, _ = document(root, manifest["recipe"], 262_144, observe=observe, guard=guard)
     require(manifest["runtimeBuildSha256"] == build_id and track_ref in [source["track"] for source in recipe["sources"]],
             "The verified portable recipe does not consume the exact provider output.")
-    bake, _ = document(root, data["bakeReceipt"], 65_536)
-    verification, _ = document(root, data["verification"], 1_048_576)
-    package, ref = document(root, data["package"], 1_048_576)
+    bake, _ = document(root, data["bakeReceipt"], 65_536, observe=observe, guard=guard)
+    verification, _ = document(root, data["verification"], 1_048_576, observe=observe, guard=guard)
+    package, ref = document(root, data["package"], 1_048_576, observe=observe, guard=guard)
     require(package["schemaVersion"] == "hephaera-performance-package/v1" and bake["package"] == ref
             and bake["manifest"] == data["manifest"] and bake["verification"] == data["verification"]
             and verification["schemaVersion"] == "bubo-performance-blender-verification/v1"
             and verification["freshImport"] is True, "Portable and fresh-process verification receipts differ.")
     folder = project_path(root, ref["path"]).parent
+    inventory_stamp = path_stamp(folder)
     require({item.name for item in folder.iterdir()} == {"performance.glb", "bindings.json", "package.json"},
             "The portable package inventory differs from its sealed artifacts.")
     for key, name, authored in (("glb", "performance.glb", "authoredGlb"), ("bindings", "bindings.json", "authoredBindings")):
         member = package[key]
+        file = project_path(folder, name)
+        observe_member = (lambda identity: observe(file.relative_to(root).as_posix(), identity)) if observe else None
         require(member["path"] == name and member["sha256"] == bake[authored]["sha256"]
                 and verification[key] == bake[authored]
-                and hash_file(project_path(folder, name), member["sha256"]) == member["bytes"],
+                and hash_file(file, member["sha256"], guard=guard, observe=observe_member) == member["bytes"],
                 "A sealed package member differs from the independently loaded artifact.")
+    require(path_stamp(folder) == inventory_stamp, "The portable package inventory changed during verification.")
+    if observe:
+        observe(folder.relative_to(root).as_posix(), inventory_stamp)
     return package, ref
 
 
-def check_visible(root, observation, package, package_ref, track_ref, expected, private_media=()):
+def check_visible(root, observation, package, package_ref, track_ref, expected, private_media=(), *, observe=None):
     require(observation["schemaVersion"] == OBSERVED and observation["track"] == track_ref
             and observation["package"] == package_ref and observation["clip"] == package["clip"]
             and observation["clock"] == package["clock"] and bool(observation["observer"].strip()),
@@ -862,16 +879,16 @@ def check_visible(root, observation, package, package_ref, track_ref, expected, 
     for item in artifacts:
         file_ref(item)
         file = project_path(root, item["path"])
-        check(file, item["sha256"])
-        hash_file(file, item["sha256"])
+        observe_artifact = (lambda identity: observe(item["path"], identity)) if observe else None
+        hash_file(file, item["sha256"], guard=check, observe=observe_artifact)
     return list(events)
 
 
-def check_contact(root, data, dispatch, package_ref, package, expected):
+def check_contact(root, data, dispatch, package_ref, package, expected, *, observe=None, guard=None):
     request = dispatch[0]
     choice = request["contactTiming"]
-    receipt, ref = document(root, data["evidence"], 2_097_152)
-    annotations, _ = document(root, choice["annotations"], 65_536)
+    receipt, ref = document(root, data["evidence"], 2_097_152, observe=observe, guard=guard)
+    annotations, _ = document(root, choice["annotations"], 65_536, observe=observe, guard=guard)
     events = named_events(expected, clock_length(package["clock"]), source=False)
     require(data["stage"] == "contact-timing-scored" and data["package"] == package_ref
             and data["manifest"] == request["manifest"] and data["bakeReceipt"] == request["bakeReceipt"]
@@ -1029,57 +1046,63 @@ def qualify(options, report):
 
     close_evidence()
     accepted = {}
+    stage_files = {}
     captured = inputs[1].get("capture", {}) if options.case == "capture" else {}
     private_media = [selection["wav"]] if speech else [captured[key] for key in ("original", "rgb", "timeline")] if captured else []
+    guard = private_media_guard(root, private_media)
+
+    def observe_stage(stage):
+        files = stage_files.setdefault(stage, {})
+
+        def observe(name, identity):
+            require(files.setdefault(name, identity) == identity,
+                    "A secondary qualification artifact changed during verification: " + name)
+
+        return observe
 
     def publish_optional_results():
-        verified = {}
+        report_native()
         invalid = None
-        for name, verify in accepted.items():
+        for name, result in accepted.items():
             try:
-                verified[name] = verify()
+                for relative, identity in stage_files[name].items():
+                    require(path_stamp(project_path(root, relative)) == identity,
+                            "A secondary qualification artifact changed before publication: " + relative)
             except QUALIFICATION_ERRORS as error:
                 if invalid is None:
                     invalid = error
                 if name == "package":
                     break
-        report_native()
-        report.update(verified)
+            else:
+                report[name] = result
         if invalid is not None:
             raise invalid
 
     try:
-        package_dispatch = prepare_secondary_dispatch(root, "verify-package", options.package_request, options.package_context, private_media)
+        observe_package = observe_stage("package")
+        package_dispatch = prepare_secondary_dispatch(root, "verify-package", options.package_request, options.package_context,
+                                                     private_media, observe=observe_package)
         baked = dispatch_cli(binary, root, "verify-package", package_dispatch)
-        package, package_ref = check_package(root, baked["data"], package_dispatch, artifacts["track"], build_id)
-
-        def package_status():
-            check_package(root, baked["data"], package_dispatch, artifacts["track"], build_id)
-            return {"status": "verified", "reference": package_ref, "bakeReceipt": baked["data"]["bakeReceipt"]}
-
-        accepted["package"] = package_status
+        package, package_ref = check_package(root, baked["data"], package_dispatch, artifacts["track"], build_id,
+                                             observe=observe_package, guard=guard)
+        accepted["package"] = {"status": "verified", "reference": package_ref, "bakeReceipt": baked["data"]["bakeReceipt"]}
         if options.observations:
-            def observation_status():
-                supplied = file_ref({"path": options.observations, "sha256": options.observations_sha256})
-                private_media_guard(root, private_media)(project_path(root, supplied["path"]), supplied["sha256"])
-                observed, observed_ref = document(root, supplied)
-                require(observed_ref not in (expectations_ref, package_ref, artifacts["track"], artifacts["receipt"]),
-                        "Independent visual observations must be supplied as separate evidence.")
-                events = check_visible(root, observed, package, package_ref, artifacts["track"], expectations["visibleEvents"], private_media)
-                return {"status": "supplied-evidence-checked", "reference": observed_ref, "matchedEvents": events}
-
-            observation_status()
-            accepted["visible"] = observation_status
+            observe_visible = observe_stage("visible")
+            supplied = file_ref({"path": options.observations, "sha256": options.observations_sha256})
+            observed, observed_ref = document(root, supplied, guard=guard, observe=observe_visible)
+            require(observed_ref not in (expectations_ref, package_ref, artifacts["track"], artifacts["receipt"]),
+                    "Independent visual observations must be supplied as separate evidence.")
+            events = check_visible(root, observed, package, package_ref, artifacts["track"], expectations["visibleEvents"],
+                                   private_media, observe=observe_visible)
+            accepted["visible"] = {"status": "supplied-evidence-checked", "reference": observed_ref, "matchedEvents": events}
         if options.timing_request:
-            timing_dispatch = prepare_secondary_dispatch(root, "contact-timing", options.timing_request, options.timing_context, private_media)
+            observe_contact = observe_stage("contactTiming")
+            timing_dispatch = prepare_secondary_dispatch(root, "contact-timing", options.timing_request, options.timing_context,
+                                                        private_media, observe=observe_contact)
             timing = dispatch_cli(binary, root, "contact-timing", timing_dispatch)
-
-            def timing_status():
-                contact = check_contact(root, timing["data"], timing_dispatch, package_ref, package, expectations["visibleEvents"])
-                return {"status": "measured", **contact}
-
-            timing_status()
-            accepted["contactTiming"] = timing_status
+            contact = check_contact(root, timing["data"], timing_dispatch, package_ref, package, expectations["visibleEvents"],
+                                    observe=observe_contact, guard=guard)
+            accepted["contactTiming"] = {"status": "measured", **contact}
     except QUALIFICATION_ERRORS:
         publish_optional_results()
         raise
@@ -1137,8 +1160,8 @@ class Fixtures(unittest.TestCase):
                     return result
 
                 @contextmanager
-                def observe_reads(file, limit, *, minimum=1):
-                    with regular_file(file, limit, minimum=minimum) as physical:
+                def observe_reads(file, limit, **options):
+                    with regular_file(file, limit, **options) as physical:
                         if file in private:
                             opened.append(file)
                         if file != target:
@@ -1216,6 +1239,60 @@ class Fixtures(unittest.TestCase):
                 project_path(root, "../outside")
             with self.assertRaisesRegex(ValueError, "Duplicate JSON"):
                 json_object(b'{"status":1,"status":2}')
+
+    def test_secondary_evidence_checks_named_and_held_provider_media_before_reads(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            safe = root / "observation.json"
+            safe.write_bytes(b'{"fixture":true}')
+            reference = {"path": safe.name, "sha256": sha256(safe.read_bytes()).hexdigest()}
+            clip = {"clip": "Face", "clock": {"rate": 24000, "length": "2"}}
+            track = {"path": "track.json", "sha256": "1" * 64}
+            package = {"path": "package.json", "sha256": "2" * 64}
+            observation = {"schemaVersion": OBSERVED, "track": track, "package": package, **clip,
+                           "observer": "Fixture", "events": [{"id": "closure", "tick": "0"}], "artifacts": [reference]}
+            expected = [{"id": "closure", "earliestTick": "0", "latestTick": "1"}]
+            open_file = Path.open
+            for source_name in ("speech.wav", "capture.rgb"):
+                with self.subTest(source=source_name):
+                    media = root / source_name
+                    media.write_bytes(b"Synthetic private media for this fixture")
+                    selection = [{"path": source_name, "sha256": sha256(media.read_bytes()).hexdigest()}]
+                    guard = private_media_guard(root, selection)
+                    self.assertEqual(document(root, reference, guard=guard)[0], {"fixture": True})
+                    self.assertEqual(check_visible(root, observation, clip, package, track, expected, selection), ["closure"])
+                    alias = root / "physical-alias.json"
+                    os.link(media, alias)
+                    opened = []
+
+                    def watch_open(file, *args, **kwargs):
+                        opened.append(file)
+                        return open_file(file, *args, **kwargs)
+
+                    with mock.patch.object(Path, "open", watch_open):
+                        with self.assertRaisesRegex(ValueError, "single-link|private provider media"):
+                            document(root, dict(reference, path=alias.name), guard=guard)
+                    self.assertEqual(opened, [])
+                    alias.unlink()
+                    descriptor_reads = []
+
+                    @contextmanager
+                    def substituted_open(file, *args, **kwargs):
+                        with open_file(media if file == safe else file, *args, **kwargs) as descriptor:
+                            guarded = mock.Mock(wraps=descriptor)
+                            if file == safe:
+                                def read_body(*args, **kwargs):
+                                    descriptor_reads.append(file)
+                                    return descriptor.read(*args, **kwargs)
+                                guarded.read.side_effect = read_body
+                            yield guarded
+
+                    with mock.patch.object(Path, "open", substituted_open):
+                        with self.assertRaisesRegex(ValueError, "private provider media"):
+                            document(root, reference, guard=guard)
+                        with self.assertRaisesRegex(ValueError, "private provider media"):
+                            check_visible(root, observation, clip, package, track, expected, selection)
+                    self.assertEqual(descriptor_reads, [])
 
     def test_speech_preroll_is_valid_but_event_windows_remain_nonnegative(self):
         clock = {"rate": 24000, "length": "24000"}
@@ -1669,14 +1746,14 @@ class Fixtures(unittest.TestCase):
                         handed_off = []
                         closed_on = []
 
-                        def handoff(_root, _data, _dispatch, exact_track, _build):
+                        def handoff(_root, _data, _dispatch, exact_track, _build, **read_options):
                             self.assertEqual(exact_track, track)
                             if handed_off:
-                                return package_reader(_root, _data, _dispatch, exact_track, _build)
+                                return package_reader(_root, _data, _dispatch, exact_track, _build, **read_options)
                             if changed == package_glb:
                                 victim.write_bytes(former + b" ")
                             handed_off.append(exact_track)
-                            accepted_package = package_reader(_root, _data, _dispatch, exact_track, _build)
+                            accepted_package = package_reader(_root, _data, _dispatch, exact_track, _build, **read_options)
                             if victim and changed != package_glb:
                                 victim.write_bytes(former + b" ")
                             return accepted_package
@@ -1712,28 +1789,49 @@ class Fixtures(unittest.TestCase):
                 render = put("observed-frame.bin", b"Synthetic frame evidence")
                 observation = {"schemaVersion": OBSERVED, "package": package, "track": track, "clip": "PerformanceFace",
                     "clock": selection["clock"], "observer": "Synthetic observation", "events": [{"id": "closure", "tick": "0"}]}
-                for change in ("unrelated timing failure", "changed GLB", "changed visual artifact", "private artifact", "private observation document", "fresh claim"):
+                for change in ("unrelated timing failure", "changed GLB", "changed visual artifact", "private artifact",
+                               "private observation document", "fresh claim", "closing GLB", "closing visual artifact",
+                               "closing extra member", "closing visual after timing failure"):
                     with self.subTest(later_stage=change):
                         observed = (selection["wav"] if change == "private observation document" else
                             put("observed.json", dict(observation, artifacts=[selection["wav"] if change == "private artifact" else render])))
-                        timing_argv = package_argv + ["--timing-request", timing_req["path"], "--timing-context", timing_ctx["path"],
-                            "--observations", observed["path"], "--observations-sha256", observed["sha256"]]
+                        closing_change = change.startswith("closing ")
+                        check_timing = not closing_change or change == "closing visual after timing failure"
+                        timing_argv = package_argv + ["--observations", observed["path"], "--observations-sha256", observed["sha256"]]
+                        if check_timing:
+                            timing_argv += ["--timing-request", timing_req["path"], "--timing-context", timing_ctx["path"]]
                         if change == "fresh claim":
                             retained_flag = timing_argv.index("--retained-report")
                             timing_argv = timing_argv[:retained_flag] + timing_argv[retained_flag + 4:]
-                        changed = {"changed GLB": package_glb, "changed visual artifact": render, "fresh claim": claim}.get(change)
-                        changed_path = root / changed["path"] if changed else None
-                        original = changed_path.read_bytes() if changed_path else None
+                        changed = {"changed GLB": package_glb, "changed visual artifact": render, "fresh claim": claim,
+                                   "closing GLB": package_glb, "closing visual artifact": render,
+                                   "closing visual after timing failure": render}.get(change)
+                        changed_path = (root / changed["path"] if changed else
+                                        root / "baked/portable/added.bin" if change == "closing extra member" else None)
+                        original = changed_path.read_bytes() if changed_path and changed_path.exists() else None
                         launched = []
                         late_reads = []
+                        closing_mutations = []
+                        observed_stamp = path_stamp
+                        provider_evidence = root / envelope["data"]["evidence"]["path"]
+
+                        def mutate_during_close(file, *args, **kwargs):
+                            result = observed_stamp(file, *args, **kwargs)
+                            terminal_operation = "contact-timing" if check_timing else "verify-package"
+                            if closing_change and terminal_operation in launched and file == provider_evidence and not closing_mutations:
+                                changed_path.write_bytes((original or b"") + b"Changed during closing provider scan.")
+                                closing_mutations.append(changed_path)
+                            return result
 
                         def fixture_dispatch(_binary, _root, operation, _prepared):
                             launched.append(operation)
                             if operation == "speech":
                                 return envelope
                             if operation == "verify-package":
+                                if change == "fresh claim":
+                                    changed_path.write_bytes(original + b" ")
                                 return {"data": verified_data}
-                            if changed_path:
+                            if changed_path and not closing_change and change != "fresh claim":
                                 changed_path.write_bytes(original + b" ")
                             raise ValueError("Synthetic timing evidence rejected")
 
@@ -1746,20 +1844,25 @@ class Fixtures(unittest.TestCase):
                         try:
                             with mock.patch.object(sys, "argv", timing_argv), redirect_stdout(output), \
                                     mock.patch.object(Path, "open", watch_secondary_media), \
+                                    mock.patch.object(sys.modules[__name__], "path_stamp", side_effect=mutate_during_close), \
                                     mock.patch.object(sys.modules[__name__], "dispatch_cli", side_effect=fixture_dispatch):
                                 self.assertEqual(main(), 1)
                             final = json.loads(output.getvalue())
                             self.assertEqual(late_reads, [])
                             native_ok = change != "fresh claim"
                             self.assertEqual(final["native"]["status"], "retained-evidence-checked" if native_ok else "failed")
-                            self.assertEqual(final["package"]["status"], "verified" if native_ok and change != "changed GLB" else "not-run")
+                            package_ok = native_ok and change not in ("changed GLB", "closing GLB", "closing extra member")
+                            self.assertEqual(final["package"]["status"], "verified" if package_ok else "not-run")
                             self.assertEqual(final["visible"]["status"], "supplied-evidence-checked" if change == "unrelated timing failure" else "not-run")
                             self.assertIn("verify-package", launched)
-                            self.assertEqual("contact-timing" in launched, not change.startswith("private"))
+                            self.assertEqual("contact-timing" in launched, check_timing and not change.startswith("private"))
                             self.assertEqual("speech" in launched, change == "fresh claim")
+                            self.assertEqual(closing_mutations, [changed_path] if closing_change else [])
                         finally:
-                            if changed_path:
+                            if changed_path and original is not None:
                                 changed_path.write_bytes(original)
+                            elif changed_path:
+                                changed_path.unlink(missing_ok=True)
 
             empty = root / tool / "unlisted-empty-directory"
             empty.mkdir()
