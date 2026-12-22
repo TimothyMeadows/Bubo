@@ -12,13 +12,17 @@ public static class PcmWave
     public const long MaximumBytes = 80L * 1024 * 1024;
 
     public static DecodedWave DecodeAuthenticated(Stream wave, string sha256, long start, long end, long? memoryBudget,
-        CancellationToken cancellation, Action? revalidate = null)
+        CancellationToken cancellation, Action? revalidate = null) =>
+        DecodeAuthenticated(wave, sha256, start, end, memoryBudget, cancellation, revalidate, MaximumBytes);
+
+    public static DecodedWave DecodeAuthenticated(Stream wave, string sha256, long start, long end, long? memoryBudget,
+        CancellationToken cancellation, Action? revalidate, long maximumBytes)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!wave.CanSeek || wave.Position != 0)
             throw new InvalidOperationException("The exact WAV snapshot needs a seekable source at its beginning.");
         var length = wave.Length;
-        if (length is < 44 or > MaximumBytes
+        if (length < 44 || length > Math.Min(maximumBytes, MaximumBytes)
             || start < 0 || end <= start || end - start > 96_000L * MaximumSeconds)
             throw new InvalidOperationException("The exact WAV size or playable interval is outside its bounds.");
         if (memoryBudget is long budget && length + sizeof(float) * (end - start) > budget)
