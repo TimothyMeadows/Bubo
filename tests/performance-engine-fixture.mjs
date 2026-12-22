@@ -1,10 +1,10 @@
-export function fixtureGlb({unlit = false, initialWink = 0.1, initialBodyX = 0} = {}) {
+export function fixtureGlb({unlit = false, initialWink = 0.1, initialBodyX = 0, finalWink = 0.1, finalBodyX = 0} = {}) {
   const arrays = [
     [0, 0, 0, 1, 0, 0, 0, 1, 0],
     [0, 0, 0, 0, 0, 0, 0, -0.4, 0],
     [0, 0.5, 1],
-    [initialWink, 0.3, 0.9, 0.8, 0.1, 0.3],
-    [initialBodyX, 0, 0, 0.2, 0, 0, 0, 0, 0]
+    [initialWink, 0.3, 0.9, 0.8, finalWink, 0.3],
+    [initialBodyX, 0, 0, 0.2, 0, 0, finalBodyX, 0, 0]
   ];
   let offset = 0;
   const bufferViews = arrays.map(values => {

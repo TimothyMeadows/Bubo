@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import {GLTFLoader} from '/three/examples/jsm/loaders/GLTFLoader.js';
 import {openThreePerformanceReview} from '/performance/threejs-performance-review.mjs';
-import {initialBodyX, initialWink, makeReviewFixture, rate} from './performance-review-preview-fixture.mjs';
+import {finalBodyX, finalWink, initialBodyX, initialWink, makeReviewFixture, rate} from './performance-review-preview-fixture.mjs';
 
 function require(condition, message) {
   if (!condition) throw new Error(message);
@@ -12,6 +12,11 @@ function camera(x, y, z) {
   result.position.set(x, y, z);
   result.lookAt(0.4, 0.4, 0);
   return result;
+}
+
+function pose(actor) {
+  return [...actor.getObjectByName('Face').children.map(mesh => mesh.morphTargetInfluences[0]),
+    actor.getObjectByName('Body').position.x];
 }
 
 try {
@@ -27,10 +32,12 @@ try {
   renderer.setClearColor(0x182336, 1);
   document.getElementById('review-image').append(renderer.domElement);
   let selectedCamera;
+  const terminalRenders = [];
   const preview = await openThreePerformanceReview({THREE, GLTFLoader, ...fixture, audioContext, cameras,
-    render({camera: activeCamera}) {
+    render({actor, camera: activeCamera, frame}) {
       selectedCamera = activeCamera;
       renderer.render(scene, activeCamera);
+      if (frame.state === 'ended') terminalRenders.push({pose: pose(actor), drawCalls: renderer.info.render.calls});
     }, releaseActor({scene: actor}) {
       actor.traverse(object => {
         object.geometry?.dispose();
@@ -71,16 +78,13 @@ try {
       preview.selectPass('picture-and-audio');
       await preview.pause();
       const paused = preview.inspect().tick;
-      const pose = () => [
-        ...preview.actor.getObjectByName('Face').children.map(mesh => mesh.morphTargetInfluences[0]),
-        preview.actor.getObjectByName('Body').position.x
-      ];
-      const frozen = pose();
+      const frozen = pose(preview.actor);
       const pauseStarted = audioContext.currentTime;
       await new Promise(resolve => setTimeout(resolve, 125));
       const pausedClockAdvance = audioContext.currentTime - pauseStarted;
       require(pausedClockAdvance > 0 && preview.present().tick === paused
-        && pose().every((value, index) => value === frozen[index]), 'Pause did not hold the cursor, face and body while output time advanced.');
+        && pose(preview.actor).every((value, index) => value === frozen[index]),
+      'Pause did not hold the cursor, face and body while output time advanced.');
       await preview.setSpeed(1);
       const resumedAt = (await preview.play()).tick;
       require(resumedAt === paused, 'Resume changed the paused cursor.');
@@ -100,14 +104,20 @@ try {
       const normalEnd = next.tick;
       require(firstResumed > paused && firstResumed < normalEnd && next.state === 'ended' && normalEnd === 24000
         && next.audio.start + normalEnd === 24120, 'Uninterrupted resume did not advance through the exact remaining interval.');
-      const endFrameDrawCalls = renderer.info.render.calls;
-      require(endFrameDrawCalls > 0, 'The terminal playback frame did not render the actor.');
+      await new Promise(requestAnimationFrame);
+      renderer.info.reset();
+      require(preview.present().state === 'ended', 'A subsequent presentation restarted the completed take.');
+      const expectedFinal = [finalWink, finalWink, finalBodyX];
+      require(terminalRenders.length === 2 && terminalRenders.every(frame => frame.drawCalls > 0
+        && frame.pose.length === expectedFinal.length
+        && frame.pose.every((value, index) => Math.abs(value - expectedFinal[index]) < 1e-6)),
+      'The terminal draw and following presentation must both show the authored facial and body pose.');
       await preview.seek(12000);
       preview.selectView('gameplay');
       const drawCalls = renderer.info.render.calls;
       require(selectedCamera === cameras.gameplay && drawCalls > 0, 'Injected gameplay camera did not render the actor.');
       window.previewFixture = {firstPose, firstBodyX, played, paused, pausedClockAdvance, resumedAt, firstResumed,
-        normalEnd, sourceEnd: next.audio.start + normalEnd, endFrameDrawCalls, drawCalls, threeRevision: THREE.REVISION,
+        normalEnd, sourceEnd: next.audio.start + normalEnd, terminalRenders, drawCalls, threeRevision: THREE.REVISION,
         sampleRate: audioContext.sampleRate, packageSha256: fixture.runtime.packageSha256,
         audioSha256: fixture.localAudio.approval.sha256, engineBuildSha256: fixture.runtime.buildSha256};
     } catch (error) {

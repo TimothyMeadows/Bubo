@@ -5,6 +5,8 @@ export const length = 24000;
 export const decodedFrames = 24360;
 export const initialWink = 0.65;
 export const initialBodyX = 0.35;
+export const finalWink = 0.43;
+export const finalBodyX = 0.12;
 export const approvedAudio = {assetId: 'local-review-line', playableStart: '120', playableEnd: '24120'};
 const clock = {rate, length: String(length)};
 const fingerprint = 'a'.repeat(64);
@@ -53,7 +55,8 @@ export function fixtureWave(frames, {silent = false, sampleRate = rate, float = 
 }
 
 export async function makeReviewFixture({voiced = true, silent = false, float = false} = {}) {
-  const files = {'performance.glb': new Uint8Array(fixtureGlb({unlit: true, initialWink, initialBodyX})), 'bindings.json': encoded(bindings)};
+  const glb = fixtureGlb({unlit: true, initialWink, initialBodyX, finalWink, finalBodyX});
+  const files = {'performance.glb': new Uint8Array(glb), 'bindings.json': encoded(bindings)};
   const identity = async name => ({path: name, bytes: files[name].length, sha256: await digest(files[name])});
   files['package.json'] = encoded({schemaVersion: 'hephaera-performance-package/v1', clip: bindings.clip, clock,
     rigFingerprint: fingerprint, channels, glb: await identity('performance.glb'), bindings: await identity('bindings.json'),

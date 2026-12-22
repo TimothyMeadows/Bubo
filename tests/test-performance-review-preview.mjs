@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {existsSync} from 'node:fs';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {approvedAudio, decodedFrames, fixtureWave, initialBodyX, initialWink, makeReviewFixture, rate} from './performance-review-preview-fixture.mjs';
+import {approvedAudio, decodedFrames, finalBodyX, finalWink, fixtureWave, initialBodyX, initialWink, makeReviewFixture, rate} from './performance-review-preview-fixture.mjs';
 import {bindClockedPerformance, bindClockedPerformanceReview} from '../resources/model-to-performance/engines/performance-clock.mjs';
 import {openThreePerformanceReview} from '../resources/model-to-performance/engines/threejs-performance-review.mjs';
 
@@ -35,8 +36,11 @@ await assert.rejects(silent.scrub(0), /unavailable during playing/);
 await silent.dispose();
 console.log('PASS: reviewer scrubbing presents a paused pose without starting a clock and preserves existing ready seeks.');
 
-const dependencies = process.argv[2];
-if (!dependencies) {
+const dependencies = process.argv[2] ?? path.resolve(import.meta.dirname, '../node_modules');
+if (!existsSync(path.resolve(dependencies, 'three/build/three.module.js'))) {
+  if (process.argv[2] || process.env.BUBO_REQUIRE_PERFORMANCE_REVIEW === '1') {
+    throw new Error('The required review fixture needs the selected locked Three.js modules.');
+  }
   console.log('NOT RUN: exact Three.js review actor fixture requires the host-locked node_modules directory.');
   process.exit(0);
 }
@@ -148,6 +152,11 @@ audioContext.currentTime = resumed.when + resumed.duration + 1e-8;
 const finished = preview.present();
 assert.equal(finished.state, 'ended');
 assert.equal(finished.audio.start + finished.tick, 24120);
+const expectedFinal = [finalWink, finalWink, finalBodyX];
+pose().forEach((value, index) => near(value, expectedFinal[index]));
+await new Promise(setImmediate);
+assert.equal(preview.present().state, 'ended');
+pose().forEach((value, index) => near(value, expectedFinal[index]));
 console.log('PASS: facial and body pose freeze during pause. Normal playback resumes at 0.630 s for 0.375 s and ends at source sample 24120.');
 const disposed = preview.dispose();
 assert.strictEqual(preview.dispose(), disposed);

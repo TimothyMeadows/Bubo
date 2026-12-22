@@ -150,7 +150,7 @@
     "resources/model-to-performance/engines/performance-package.mjs": "1a16a48031efa2cb3735db82a46d8eabf65cbc54b57434187e7bb3819675f084",
     "resources/model-to-performance/engines/performance_cinematic.py": "67e0900103f74331c259bdba8f122124c81a134284f129265e40576138379227",
     "resources/model-to-performance/engines/phaserjs-performance.mjs": "2c82503737b86aef09f182ad76de1d9836fae965462b67236518aabe3b342db8",
-    "resources/model-to-performance/engines/README.md": "8e0a81b947dff0e844e6a1cfdfcf6a6584340d5772e8ffdaa93cda18188c6777",
+    "resources/model-to-performance/engines/README.md": "c95c7bbc7b97d41400ec2bb2c2d63208d9dd3ec4fe965064a5c1c90524c49bc2",
     "resources/model-to-performance/engines/threejs-performance.mjs": "f1e732ebdcd16adaad7d504bee3a8d20f3865ab1bc0055aa7fdf17f2ffba92c4",
     "resources/model-to-performance/engines/threejs-performance-review.mjs": "7c2bbf472f1eeea78c8188c772d18130d8583af80e47f668a14509340f894a84",
     "resources/model-to-performance/engines/unity/PerformanceFaceDriver.cs": "3072fe6070b69e0eecc5be16a52302e93e74b727254e361e35a427d161817f9e",
