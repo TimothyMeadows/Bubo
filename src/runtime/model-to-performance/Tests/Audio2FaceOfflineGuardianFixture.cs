@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Bubo.Performance.Infrastructure;
@@ -10,6 +11,9 @@ internal static class Audio2FaceOfflineGuardianFixture
     const string Image = "audio2face-offline-guardian-fixture";
     const string ToolRoot = "tools/fixture";
     const string State = "state";
+    const string TaskId = "offline-pcm-guardian";
+    const int Rate = 16_000;
+    const int SampleCount = 65_536;
     const string Observation = "fixture-observation.json";
     const string DigestVariable = "BUBO_AUDIO2FACE_PCM_SHA256";
 
@@ -56,7 +60,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-offline-guardian-");
         try
         {
-            foreach (var mode in new[] { "exact", "disagreement", "legacy" })
+            foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav" })
                 await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
         }
         finally { root.Delete(recursive: true); }
@@ -91,47 +95,129 @@ internal static class Audio2FaceOfflineGuardianFixture
         var inventory = Directory.EnumerateFiles(tool.FullName).Order(StringComparer.Ordinal)
             .Select(file => Identity(ToolRoot + "/" + Path.GetFileName(file))).ToArray();
         var installation = new SpeechInstallation("bubo-audio2face-installation/v1", "1ca0f02535ed774f5dbcd724a31cd486368dc783",
-            OperatingSystem.IsWindows() ? "win-x64" : "linux-x64", "regression", "cpu-fixture", ToolRoot, worker, model, inventory, 16_000);
+            OperatingSystem.IsWindows() ? "win-x64" : "linux-x64", "regression", "cpu-fixture", ToolRoot, worker, model, inventory, Rate);
         var installationRef = Json("inputs/installation.json", installation);
         var policy = Json("inputs/media.json", new { fixture = true });
-        var terms = Json("inputs/terms.json", new { fixture = "terms" });
-        var authorization = Json("inputs/authorization.json", new { fixture = "authority" });
-        var source = Json("inputs/source.json", new { fixture = "already verified source" });
+        var expiry = DateTimeOffset.UtcNow.AddMinutes(5);
+        var terms = Json("inputs/terms.json", new SpeechTerms("bubo-audio2face-terms/v1", TaskId,
+            "local-audio2face-inference", installationRef, installation.ModelId, expiry, true, 1));
+        var sourcePath = Path.Combine(root, "inputs", "source.wav");
+        WriteWave(sourcePath);
+        var source = Identity("inputs/source.wav");
+        var unrelatedPath = Path.Combine(root, "inputs", "unselected.wav");
+        File.Copy(sourcePath, unrelatedPath);
+        var unrelated = Identity("inputs/unselected.wav");
+        var authorization = Json("inputs/authorization.json", new InputAuthorization(
+            "bubo-performance-input-authorization/v1", TaskId, "model-to-performance", "speech-analysis", source, expiry, true));
         var mapping = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "jaw", "jaw", 0)]);
         var map = Json("inputs/map.json", mapping);
+        var clock = new Clock(Rate, new Tick(2));
+        var request = Json("inputs/request.json", new
+        {
+            schemaVersion = "bubo-performance-request/v1", requestId = "guardian-wav", operation = "speech",
+            speech = new SpeechRequest(source, authorization, installationRef, terms, map, clock, new Tick(0), new Tick(2))
+        });
         object Reference(FileIdentity file, string kind) => new { file.Path, file.Sha256, kind };
         var context = Json("context.json", new
         {
-            schemaVersion = "bubo-host-context/v1", projectRoot = root, task = "offline-pcm-guardian",
+            schemaVersion = "bubo-host-context/v1", projectRoot = root, task = TaskId,
             roots = new { state = State, staging = "staging", mediaState = "media", tools = new[] { ToolRoot },
                 inputs = new[] { "inputs" }, outputs = Array.Empty<string>() },
             policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy,
                 engine = new { effectiveEngine = "THREEJS", selectionSource = "default",
                     definitionSha256 = policy.Sha256, registrySha256 = policy.Sha256 }, libraries = Array.Empty<string>() },
             references = new[] { Reference(policy, "policy"), Reference(installationRef, "input"), Reference(terms, "rights"),
-                Reference(authorization, "rights"), Reference(source, "input"), Reference(map, "input") },
+                Reference(authorization, "rights"), Reference(source, "input"), Reference(unrelated, "input"), Reference(map, "input"),
+                Reference(request, "input") },
             tools = new[] { new { path = Path.Combine(root, worker.Path), worker.Sha256, kind = "audio2face" } },
             budgets = new { timeoutSeconds = 30, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
         });
-        var host = HostExecutionContext.Load(root, context.Path);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var verifyingUnderGuardian = false;
+        var guardedOpens = 0;
+        var guardedReads = 0;
+        var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes, file =>
+        {
+            if (!file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)) return File.OpenRead(file);
+            if (file != sourcePath) throw new InvalidOperationException("An unselected WAV must never be opened.");
+            var physical = NativePerformanceDirectoryMover.OpenSingleLinkInput(file);
+            if (!verifyingUnderGuardian) return physical;
+            guardedOpens++;
+            return new ObservedWave(physical, () =>
+            {
+                guardedReads++;
+                if (mode == "cancel-wav") safety.Cancel();
+            });
+        }, reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+        var host = HostExecutionContext.Load(root, context.Path, verification, safety.Token);
         var workspace = new Workspace(root, host);
+        var speech = new Audio2FaceSpeech(workspace, host);
+        Audio2FaceSpeech.PreparedSpeech Prepare(string attempt)
+        {
+            var directory = workspace.ResolveWrite(attempt);
+            Audio2FaceSpeech.CreateAttemptDirectory(directory);
+            var relative = attempt + "/audio.pcm";
+            var pcm = Audio2FaceSpeech.WriteOwnedPcm(workspace.ResolveWrite(relative), relative, Rate, [.5f, -.25f]);
+            return new(new HostNativeProcess(host, new NativeProcess()), inventory, directory, pcm, 2, null);
+        }
+
+        // Even a successful worker must never trigger a read of this registered
+        // but unselected third-party input during any guardian freshness check.
+        using (var file = File.OpenWrite(unrelatedPath)) file.SetLength(PcmWave.MaximumBytes + 1);
+        if (mode is "oversized-wav" or "cancel-wav")
+        {
+            string? attemptDirectory = null;
+            var reservationFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var fixture = new SourceGuardFixture(async (input, reserve, token) =>
+            {
+                var prepared = Prepare(input.Attempt);
+                attemptDirectory = prepared.Directory;
+                // Application already authenticated the initial WAV. Replace its
+                // size before the child process performs its first context load.
+                if (mode == "oversized-wav")
+                    using (var file = File.OpenWrite(sourcePath)) file.SetLength(PcmWave.MaximumBytes + 1);
+                await speech.LaunchOwned(input, prepared, input.Attempt + "/result.bin", incremental: false, async leasedToken =>
+                {
+                    verifyingUnderGuardian = true;
+                    try { await reserve(leasedToken); }
+                    finally { reservationFinished.SetResult(); }
+                }, token);
+                throw new InvalidOperationException("A rejected WAV must never reach the worker.");
+            });
+            var service = new PerformanceService(workspace, host, new string('a', 64), null!, fixture);
+            var rejected = false;
+            try { await service.Execute("speech", request.Path, safety.Token); }
+            catch (InvalidOperationException error) when (mode == "oversized-wav"
+                && error.Message.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)) { rejected = true; }
+            catch (OperationCanceledException) when (mode == "cancel-wav" && safety.IsCancellationRequested) { rejected = true; }
+            await reservationFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var (closed, job) = ReadGuardian(root);
+            check(rejected && guardedOpens == 1 && guardedReads == (mode == "cancel-wav" ? 1 : 0)
+                && closed.Id == job.Id && closed.Status == "failed" && closed.NativeRetired
+                && job.Process.ParentVerifiedWave == new GpuInputIdentity(source.Path, source.Sha256)
+                && job.Process.Inputs!.All(file => file.Path != source.Path && file.Path != unrelated.Path),
+                "The real guardian delegates the exact WAV to one bounded leased physical check: " + mode);
+            check(attemptDirectory is not null && !File.Exists(Path.Combine(attemptDirectory, Observation))
+                && !File.Exists(Path.Combine(attemptDirectory, "worker.log"))
+                && !Directory.Exists(workspace.Resolve("media/model-to-performance/audio2face/" + source.Sha256)),
+                "A leased WAV rejection launches no worker and writes no attempt allowance or claim: " + mode);
+            return;
+        }
+
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
-            new Clock(16_000, new Tick(2)), new Tick(0), new Tick(2), 1);
-        var directory = workspace.ResolveWrite(attempt);
-        Audio2FaceSpeech.CreateAttemptDirectory(directory);
-        var pcmPath = workspace.ResolveWrite(attempt + "/audio.pcm");
-        var pcm = Audio2FaceSpeech.WriteOwnedPcm(pcmPath, attempt + "/audio.pcm", 16_000, [.5f, -.25f]);
-        var prepared = new Audio2FaceSpeech.PreparedSpeech(new HostNativeProcess(host, new NativeProcess()), inventory, directory, pcm, 2, null);
-        var speech = new Audio2FaceSpeech(workspace, host);
+            clock, new Tick(0), new Tick(2), 1);
+        var positive = Prepare(attempt);
+        var directory = positive.Directory;
+        var pcm = positive.Pcm;
+        var pcmPath = workspace.Resolve(pcm.Path);
         var reservations = 0;
-        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         var successful = true;
         try
         {
-            await speech.LaunchOwned(input, prepared, result, incremental: false, token =>
+            await speech.LaunchOwned(input, positive, result, incremental: false, token =>
             {
-                token.ThrowIfCancellationRequested();
+                host.VerifyBoundedReference(source.Path, "input", source.Sha256, PcmWave.MaximumBytes, token, minimumBytes: 44);
                 if (Workspace.Hash(pcmPath) != pcm.Sha256) throw new InvalidOperationException("The fixture PCM changed before reservation.");
                 reservations++;
                 return Task.CompletedTask;
@@ -139,15 +225,14 @@ internal static class Audio2FaceOfflineGuardianFixture
         }
         catch (InvalidOperationException) when (mode == "disagreement") { successful = false; }
 
-        var guardian = Directory.GetDirectories(Path.Combine(root, State, "gpu-guardian")).Single();
-        var outcome = JsonSerializer.Deserialize<GpuGuardianOutcome>(File.ReadAllBytes(Path.Combine(guardian, "result.json")), Workspace.Json)!;
-        var execution = JsonSerializer.Deserialize<GpuGuardianJob>(File.ReadAllBytes(Path.Combine(guardian, "job.json")), Workspace.Json)!;
+        var (outcome, execution) = ReadGuardian(root);
         var observed = JsonSerializer.Deserialize<Observed>(File.ReadAllBytes(Path.Combine(directory, Observation)), Workspace.Json)!;
         var resultPath = workspace.ResolveWrite(result);
         string[] expected = [workspace.Resolve(model.Path), pcmPath, resultPath];
         check(reservations == 1 && observed.Arguments.SequenceEqual(expected) && execution.Process.Arguments.SequenceEqual(expected)
             && execution.Process.Environment?[DigestVariable] == pcm.Sha256 && observed.AdmittedSha256 == pcm.Sha256
-            && observed.InitialSha256 == pcm.Sha256 && execution.Process.Inputs!.Any(item => item.Path == pcm.Path && item.Sha256 == pcm.Sha256),
+            && observed.InitialSha256 == pcm.Sha256 && execution.Process.Inputs!.Any(item => item.Path == pcm.Path && item.Sha256 == pcm.Sha256)
+            && execution.Process.ParentVerifiedWave == new GpuInputIdentity(source.Path, source.Sha256),
             "The real offline guardian delivers three positional paths and the exact prepared PCM digest to the CPU worker: " + mode);
         check(outcome.NativeRetired && successful == (mode != "disagreement")
             && outcome.Status == (successful ? "succeeded" : "failed") && File.Exists(resultPath) == successful
@@ -156,6 +241,66 @@ internal static class Audio2FaceOfflineGuardianFixture
         if (mode == "disagreement")
             check(File.ReadAllText(Path.Combine(directory, "worker.log")).Contains("PCM differs from the admitted packet digest", StringComparison.Ordinal),
                 "A PCM disagreement after actual guardian verification is refused by the worker");
+    }
+
+    static (GpuGuardianOutcome Outcome, GpuGuardianJob Job) ReadGuardian(string root)
+    {
+        var guardian = Directory.GetDirectories(Path.Combine(root, State, "gpu-guardian")).Single();
+        var outcome = JsonSerializer.Deserialize<GpuGuardianOutcome>(File.ReadAllBytes(Path.Combine(guardian, "result.json")), Workspace.Json)!;
+        var job = JsonSerializer.Deserialize<GpuGuardianJob>(File.ReadAllBytes(Path.Combine(guardian, "job.json")), Workspace.Json)!;
+        return (outcome, job);
+    }
+
+    static void WriteWave(string path)
+    {
+        using var file = new BinaryWriter(File.Create(path), Encoding.ASCII);
+        file.Write("RIFF"u8);
+        file.Write(36 + SampleCount * 2);
+        file.Write("WAVEfmt "u8);
+        file.Write(16);
+        file.Write((short)1);
+        file.Write((short)1);
+        file.Write(Rate);
+        file.Write(Rate * 2);
+        file.Write((short)2);
+        file.Write((short)16);
+        file.Write("data"u8);
+        file.Write(SampleCount * 2);
+        file.Write((short)16_384);
+        file.Write((short)-8_192);
+        file.BaseStream.SetLength(44 + SampleCount * 2);
+    }
+
+    sealed class SourceGuardFixture(Func<SpeechNativeInput, Func<CancellationToken, Task>, CancellationToken,
+        Task<Audio2FaceProjection>> launch) : IPerformanceSpeech
+    {
+        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate,
+            Func<CancellationToken, Task> reserve, CancellationToken cancellation) => launch(input, reserve, cancellation);
+    }
+
+    sealed class ObservedWave(Stream physical, Action read) : Stream
+    {
+        public override bool CanRead => physical.CanRead;
+        public override bool CanSeek => physical.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => physical.Length;
+        public override long Position { get => physical.Position; set => physical.Position = value; }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => physical.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> buffer)
+        {
+            var count = physical.Read(buffer);
+            read();
+            return count;
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) physical.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     sealed record Observed(string[] Arguments, string? AdmittedSha256, string InitialSha256, string ConsumedSha256);

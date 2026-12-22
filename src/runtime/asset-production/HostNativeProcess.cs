@@ -55,6 +55,7 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
     public Task RunGpu(GpuProcessSpec request,CancellationToken cancellation=default,Func<CancellationToken,Task>? beforeStart=null)
     {
         var selected=request with {MaximumPrivateBytes=request.MaximumPrivateBytes??context.MaxPrivateBytes};
+        GpuGuardian.RequireParentWaveAuthority(context,selected,beforeStart);
         Admit(selected.Executable,selected.WorkingDirectory,selected.Log,selected.TimeoutSeconds,selected.MaximumLogBytes,selected.MaximumPrivateBytes);
         if(selected.MaximumPrivateBytes is not null && !inner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("Selected GPU memory ceiling is unavailable; no unbounded launch");

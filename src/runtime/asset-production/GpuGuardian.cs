@@ -18,11 +18,13 @@ public sealed record GpuGuardianOutcome(string SchemaVersion,string Id,string St
 public static class GpuGuardian
 {
     const string Protocol="bubo-gpu-guardian/v1";
+    const string DeferWave="defer-private-wave-inputs";
     static readonly JsonSerializerOptions Json=new() {PropertyNamingPolicy=JsonNamingPolicy.CamelCase,UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow,MaxDepth=32};
 
     public static async Task Run(HostExecutionContext context,GpuProcessSpec spec,CancellationToken cancellation,Func<CancellationToken,Task>? beforeStart=null)
     {
         cancellation.ThrowIfCancellationRequested();
+        RequireParentWaveAuthority(context,spec,beforeStart);
         var apphost=Apphost();
         var workspace=new Workspace(context.Root,context);
         var id=Guid.NewGuid().ToString("N");var state=context.StateRoot+"/gpu-guardian/"+id;
@@ -37,6 +39,11 @@ public static class GpuGuardian
         var info=new ProcessStartInfo(linux?"/usr/bin/setsid":apphost) {WorkingDirectory=context.Root,UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true};
         if(linux) info.ArgumentList.Add(apphost);
         foreach(var arg in new[]{"gpu-guardian","run","--api-version","2","--root",context.Root,"--host-context",context.ContextPath,"--job",jobPath,"--job-sha256",jobSha}) info.ArgumentList.Add(arg);
+        if(spec.ParentVerifiedWave is not null)
+        {
+            info.ArgumentList.Add("--"+DeferWave);
+            info.ArgumentList.Add("1");
+        }
         using var process=Process.Start(info) ?? throw new InvalidOperationException("GPU guardian did not start");
         using var sending=new SemaphoreSlim(1,1);
         using var stopped=new CancellationTokenSource();
@@ -71,7 +78,7 @@ public static class GpuGuardian
             // The guardian has just checked the complete queued identity set under
             // its lease. Avoid repeating a multi-minute inventory in the bounded
             // start handshake; it rechecks the inputs after the callback as well.
-            context.ValidateFresh();Validate(context,job,validateInputs:false);
+            Validate(context,job,validateInputs:false,cancellation:deadline.Token);
             if(beforeStart is not null)
             {
                 using var callbackCancellation=CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
@@ -123,8 +130,14 @@ public static class GpuGuardian
             var options=new Dictionary<string,string>(StringComparer.Ordinal);
             for(var i=0;i<args.Length;i+=2)
                 if(i+1>=args.Length || !args[i].StartsWith("--",StringComparison.Ordinal) || !options.TryAdd(args[i][2..],args[i+1])) throw new InvalidOperationException("Invalid guardian options");
-            if(options.Count!=5 || options.GetValueOrDefault("api-version")!="2") throw new InvalidOperationException("Explicit guardian APIv2 and exact job arguments required");
-            var context=HostExecutionContext.Load(options["root"],options["host-context"]);
+            var deferWave=options.Remove(DeferWave,out var waveMode);
+            if(options.Count!=5 || options.GetValueOrDefault("api-version")!="2" || deferWave && waveMode!="1")
+                throw new InvalidOperationException("Explicit guardian APIv2 and exact job arguments required");
+            // The guardian never opens a speech WAV. Reproduce the parent's
+            // private WAV deferral before the initial host-context validation.
+            var verification=deferWave?new HostExecutionContext.ReferenceVerification(1,File.OpenRead,
+                IsPrivateWave):null;
+            var context=HostExecutionContext.Load(options["root"],options["host-context"],verification,cancel.Token);
             workspace=new Workspace(context.Root,context);
             var path=workspace.Resolve(options["job"]);
             byte[] snapshot;
@@ -141,16 +154,17 @@ public static class GpuGuardian
             state=context.StateRoot+"/gpu-guardian/"+job.Id;
             if(workspace.Relative(path)!=state+"/job.json")throw new InvalidOperationException("Guardian job must use its canonical task state");
             Parent(job);
-            Validate(context,job,validateInputs:false);
+            if(deferWave!=(job.Process.ParentVerifiedWave is not null))throw new InvalidOperationException("Guardian private WAV policy does not match the protected job");
+            Validate(context,job,validateInputs:false,cancellation:cancel.Token);
             var start=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var control=Control(job,start,cancel);
             lease=await GpuLease.Acquire(job.Process.MaximumWaitSeconds,cancel.Token);
-            context.ValidateFresh();Parent(job);Validate(context,job,cancellation:cancel.Token);
+            Parent(job);Validate(context,job,cancellation:cancel.Token);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Queued guardian job changed");
             compatibility=job.Process.CompatibilityLock is { } legacy?workspace.Lock(legacy):null;
             await Emit(new(Protocol,job.Id,"leased",true,null));
             await start.Task.WaitAsync(TimeSpan.FromSeconds(Math.Min(30,context.TimeoutSeconds)),cancel.Token);
-            context.ValidateFresh();Parent(job);Validate(context,job,cancellation:cancel.Token);
+            Parent(job);Validate(context,job,cancellation:cancel.Token);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Guardian job changed before launch");
             var runner=new NativeProcess();
             var native=new HostNativeProcess(context,runner);
@@ -230,9 +244,34 @@ public static class GpuGuardian
         JsonSerializer.Serialize(output,value,Json);output.Flush(true);
     }
 
+    internal static void RequireParentWaveAuthority(HostExecutionContext context,GpuProcessSpec spec,Func<CancellationToken,Task>? beforeStart)
+    {
+        if(spec.ParentVerifiedWave is null)return;
+        if(beforeStart is null)throw new InvalidOperationException("Parent-owned WAV verification requires a reservation callback");
+        ValidateWaveIdentity(context,spec);
+    }
+
+    static bool IsWavePath(string path)=>path.EndsWith(".wav",StringComparison.OrdinalIgnoreCase);
+    static bool IsPrivateWave(Bubo.Host.HostFileReference reference)=>reference.Kind=="input" && IsWavePath(reference.Path);
+
+    static void ValidateWaveIdentity(HostExecutionContext context,GpuProcessSpec spec)
+    {
+        if(spec.ParentVerifiedWave is not { } wave)return;
+        var declared=spec.Inputs??[];
+        if(declared.Count>65536)throw new InvalidOperationException("GPU input identity set exceeds its bound");
+        var pathComparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
+        var privateWaves=context.References.Where(IsPrivateWave)
+            .Select(reference=>Path.GetFullPath(reference.Path,context.Root)).ToHashSet(pathComparer);
+        if(!IsWavePath(wave.Path) || declared.Any(file=>privateWaves.Contains(Path.GetFullPath(file.Path,context.Root))))
+            throw new InvalidOperationException("Private WAV files cannot be ordinary guardian inputs");
+        context.RequireDeferredReference(wave.Path,"input",wave.Sha256);
+    }
+
     static void Validate(HostExecutionContext context,GpuGuardianJob job,bool validateInputs=true,CancellationToken cancellation=default)
     {
-        context.ValidateFresh();
+        cancellation.ThrowIfCancellationRequested();
+        ValidateWaveIdentity(context,job.Process);
+        context.ValidateFresh(cancellation);
         if(context.InspectionOnly)throw new InvalidOperationException("Read-only inspection cannot claim GPU production ownership");
         var spec=job.Process;
         context.EnsureToolAllowed(spec.Executable);

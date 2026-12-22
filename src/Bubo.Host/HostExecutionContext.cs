@@ -255,6 +255,15 @@ public sealed class HostExecutionContext
 
     public void RequireReference(string path, string? kind = null) => _ = HashReference(path, kind);
 
+    /// <summary>Check the registered identity and deferral policy without opening its bytes.</summary>
+    public void RequireDeferredReference(string path, string kind, string expected)
+    {
+        var relative = ProjectRelative(Root, path);
+        if (!references.TryGetValue(relative, out var reference) || reference.Kind != kind
+            || reference.Sha256 != expected || verification is null || !verification.DeferUntilAuthorized(reference))
+            throw Invalid("A matching deferred host reference is required");
+    }
+
     /// <summary>Verify an exact registered reference and return the admitted byte identity.</summary>
     public string HashReference(string path, string? kind = null) => HashReference(path, kind, default);
 

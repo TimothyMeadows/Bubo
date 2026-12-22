@@ -196,7 +196,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         Func<CancellationToken, Task> reserve, CancellationToken cancellation, string? linuxCryptoIdentity = null)
     {
         var install = input.Installation;
-        var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Wav, input.Authorization, input.Map,
+        var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Authorization, input.Map,
             prepared.Pcm })
             .Select(reference => new GpuInputIdentity(reference.Path, reference.Sha256)).ToArray();
         var worker = workspace.Resolve(install.Worker.Path);
@@ -221,7 +221,10 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             : [model, pcm, result];
         var spec = new GpuProcessSpec(worker, arguments, prepared.Directory,
             workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
-            host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));
+            host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds))
+        {
+            ParentVerifiedWave = new(input.Wav.Path, input.Wav.Sha256)
+        };
         return prepared.Runner.RunGpu(spec, cancellation, reserve);
     }
 
