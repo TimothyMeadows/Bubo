@@ -52,14 +52,33 @@ function verifyWaveClock(bytes, sampleRate, frames) {
   const invalid = 'The local dialogue must be one bounded RIFF/WAVE PCM or float stream.';
   require(bytes.length >= 44 && view.getUint32(0) === 0x52494646 // RIFF
     && view.getUint32(4, true) === bytes.length - 8 && view.getUint32(8) === 0x57415645, invalid); // WAVE
-  let alignment = 0, channels = 0, dataLength = 0, chunks = 0, factFrames;
-  for (let offset = 12; offset < bytes.length;) {
-    require(bytes.length - offset >= 8 && ++chunks <= 64, invalid);
+
+  let chunks = 0;
+  function readChunk(offset, boundary) {
+    require(boundary - offset >= 8 && ++chunks <= 64, invalid);
     const tag = view.getUint32(offset);
     const length = view.getUint32(offset + 4, true);
     const start = offset + 8;
-    offset = start + length + (length & 1);
-    require(offset <= bytes.length, invalid);
+    const next = start + length + (length & 1);
+    require(next <= boundary, invalid);
+    return {tag, length, start, next};
+  }
+
+  const list = 0x4c495354; // LIST
+  function verifyList(start, length) {
+    require(length >= 4 && view.getUint32(start) !== 0x7761766c, invalid); // wavl, an alternate audio data list
+    const boundary = start + length;
+    for (let offset = start + 4; offset < boundary;) {
+      const child = readChunk(offset, boundary);
+      if (child.tag === list) verifyList(child.start, child.length);
+      offset = child.next;
+    }
+  }
+
+  let alignment = 0, channels = 0, dataLength = 0, factFrames;
+  for (let offset = 12; offset < bytes.length;) {
+    const {tag, length, start, next} = readChunk(offset, bytes.length);
+    offset = next;
     if (tag === 0x666d7420) { // fmt
       require(!alignment && (length === 16 || (length === 18 && view.getUint16(start + 16, true) === 0)), invalid);
       const format = view.getUint16(start, true);
@@ -77,9 +96,7 @@ function verifyWaveClock(bytes, sampleRate, frames) {
     } else if (tag === 0x66616374) { // fact
       require(factFrames === undefined && length >= 4, invalid);
       factFrames = view.getUint32(start, true);
-    } else if (tag === 0x4c495354) { // LIST
-      require(length >= 4 && view.getUint32(start) !== 0x7761766c, invalid); // wavl, an alternate audio data list
-    }
+    } else if (tag === list) verifyList(start, length);
   }
   require(dataLength > 0, invalid);
   require(dataLength / alignment === frames, 'Local WAV native frame count differs from its approval.');

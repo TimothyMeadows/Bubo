@@ -170,21 +170,39 @@ function revisedWave(bytes, edit) {
   edit(new DataView(changed.buffer));
   return changed;
 }
+function waveChunk(tag, payload) {
+  const bytes = new Uint8Array(8 + payload.length + (payload.length & 1));
+  bytes.set(new TextEncoder().encode(tag));
+  new DataView(bytes.buffer).setUint32(4, payload.length, true);
+  bytes.set(payload, 8);
+  return bytes;
+}
 function appendWaveChunk(bytes, tag, payload) {
-  const changed = new Uint8Array(bytes.length + 8 + payload.length + (payload.length & 1));
+  const chunk = waveChunk(tag, payload);
+  const changed = new Uint8Array(bytes.length + chunk.length);
   changed.set(bytes);
-  changed.set(new TextEncoder().encode(tag), bytes.length);
-  changed.set(payload, bytes.length + 8);
-  const view = new DataView(changed.buffer);
-  view.setUint32(4, changed.length - 8, true);
-  view.setUint32(bytes.length + 4, payload.length, true);
+  changed.set(chunk, bytes.length);
+  new DataView(changed.buffer).setUint32(4, changed.length - 8, true);
   return changed;
+}
+function waveInfo(...children) {
+  const bytes = new Uint8Array(4 + children.reduce((size, child) => size + child.length, 0));
+  bytes.set(new TextEncoder().encode('INFO'));
+  let offset = 4;
+  for (const child of children) {
+    bytes.set(child, offset);
+    offset += child.length;
+  }
+  return bytes;
 }
 const au = new Uint8Array(24 + decodedFrames * 2);
 const auHeader = new DataView(au.buffer);
 [0x2e736e64, 24, decodedFrames * 2, 3, rate, 1].forEach((value, index) => auHeader.setUint32(index * 4, value));
 const pcmWave = localAudio.bytes;
 const voicedFloat = fixtureWave(decodedFrames, {float: true});
+const infoName = waveChunk('INAM', new Uint8Array([65, 66, 0]));
+const shortInfo = waveChunk('INAM', new Uint8Array(4)).subarray(0, 8);
+const nestedAudio = waveChunk('LIST', new TextEncoder().encode('wavl'));
 for (const [bytes, error] of [
   [fixtureWave(decodedFrames * 2, {sampleRate: rate * 2}), /native sample rate/],
   [fixtureWave(decodedFrames + 1), /native frame count/],
@@ -195,6 +213,11 @@ for (const [bytes, error] of [
   [appendWaveChunk(pcmWave, 'LIST', new Uint8Array(0)), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'LIST', new Uint8Array(2)), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'LIST', new TextEncoder().encode('wavl')), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', waveInfo(shortInfo)), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', waveInfo(infoName.subarray(0, 7))), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', waveInfo(infoName.subarray(0, -1))), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', waveInfo(nestedAudio)), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', waveInfo(...Array(64).fill(infoName))), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'fmt ', pcmWave.subarray(20, 36)), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'data', pcmWave.subarray(44)), /RIFF\/WAVE/],
   [revisedWave(pcmWave, view => view.setUint16(32, 1, true)), /RIFF\/WAVE/],
@@ -205,9 +228,10 @@ for (const [bytes, error] of [
     localAudio: exactLocalBytes(bytes)}), error);
   assert.equal(invalidWave.calls.decodes, 0, 'An invalid approved source cannot reach the browser decoder.');
 }
-const floatDecode = controlledAudioContext(voicedFloat);
+const floatWithInfo = appendWaveChunk(voicedFloat, 'LIST', waveInfo(infoName));
+const floatDecode = controlledAudioContext(floatWithInfo);
 const floatPreview = await openThreePerformanceReview({...options, audioContext: floatDecode.audioContext,
-  localAudio: exactLocalBytes(voicedFloat)});
+  localAudio: exactLocalBytes(floatWithInfo)});
 assert.equal(floatDecode.calls.decodes, 1);
 await floatPreview.dispose();
 const wrongChannels = controlledAudioContext();
