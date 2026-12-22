@@ -9,9 +9,9 @@ public sealed record Audio2FaceProjection(Track Track, int FrameCount, FrameRate
 
 public static class Audio2FaceTrack
 {
-    const int WeightLimit = 512;
-    const int FrameLimit = 24_004;
-    const int ValueLimit = 1_000_000;
+    internal const int WeightLimit = 512;
+    internal const int FrameLimit = 24_004;
+    internal const int ValueLimit = 1_000_000;
     const int RegressionFramesPerSecond = 60;
     const int PrerollSeconds = 30;
     const int MaximumPrerollCallbacks = PrerollSeconds * RegressionFramesPerSecond + 1;
@@ -50,17 +50,76 @@ public static class Audio2FaceTrack
         var samples = reader.ReadInt32();
         var width = reader.ReadInt32();
         var count = reader.ReadInt32();
+        var format = ValidateFormat(master, expectedRate, sentSamples, rate, numerator, denominator, samples, width);
+        ValidateCallbackCount(width, count);
+
+        var (layout, unmapped) = ReadBindings(reader, width, bindings);
+        var mapped = new (Audio2FaceBinding Binding, List<TrackKey> Keys)?[width];
+        for (var channel = 0; channel < width; channel++)
+            if (layout[channel] is { } binding)
+                mapped[channel] = (binding, new List<TrackKey>(Math.Min(count, Mixer.MaximumKeys / bindings.Count)));
+        if (output.Length - output.Position != (16 + 4L * width) * count)
+            throw new InvalidOperationException("Audio2Face callback payload is truncated or has extra bytes.");
+
+        var timing = new CallbackTiming(master, format);
+        var measuredMotion = false;
+        var emittedKeys = 0;
+        for (var frame = 0; frame < count; frame++)
+        {
+            if ((frame & 127) == 0) cancellation.ThrowIfCancellationRequested();
+            var position = timing.Accept(reader.ReadInt64(), reader.ReadInt64());
+            for (var channel = 0; channel < width; channel++)
+            {
+                var value = ReadWeight(reader);
+                if (mapped[channel] is not { } target || position > master.Length.Value) continue;
+                if (++emittedKeys > Mixer.MaximumKeys)
+                    throw new InvalidOperationException("Audio2Face generated more than the supported composition source key budget.");
+                var bound = ProjectWeight(target.Binding, value);
+                if (position >= 0 && HasMotion(target.Binding, bound)) measuredMotion = true;
+                target.Keys.Add(new(new Tick(position), bound));
+            }
+        }
+        timing.ValidateCoverage(measuredMotion);
+        if (mapped.FirstOrDefault(channel => channel is not null) is { } retained
+            && retained.Keys[^1].Tick.Value < timing.CoveredMasterEnd)
+        {
+            timing.ValidateTerminalBudget(emittedKeys, bindings.Count);
+            foreach (var target in mapped.OfType<(Audio2FaceBinding Binding, List<TrackKey> Keys)>())
+                target.Keys.Add(new TrackKey(new Tick(timing.CoveredMasterEnd), target.Keys[^1].Value));
+        }
+        var channels = mapped.OfType<(Audio2FaceBinding Binding, List<TrackKey> Keys)>()
+            .Select(target => new TrackChannel(target.Binding.Channel, target.Binding.Neutral, [.. target.Keys]))
+            .OrderBy(channel => channel.Id, StringComparer.Ordinal).ToArray();
+        return new Audio2FaceProjection(new Track("bubo-face-track/v1", "speech", master, channels),
+            count, format.FrameRate, rate, timing.First, timing.Next, unmapped);
+    }
+
+    internal readonly record struct CallbackFormat(int Rate, FrameRate FrameRate, int SampleCount, int Width, long Interval);
+
+    internal static CallbackFormat ValidateFormat(Clock master, int expectedRate, int sentSamples,
+        int rate, int numerator, int denominator, int samples, int width)
+    {
         if (rate is < 8000 or > 96000 || rate != expectedRate || samples != sentSamples || samples < 1
             || samples > rate * PcmWave.MaximumSeconds || numerator is < 1 or > 240000 || denominator is < 1 or > 1001
-            || numerator != RegressionFramesPerSecond * denominator || width is < 1 or > WeightLimit || count is < 1 or > FrameLimit
-            || (long)width * count > ValueLimit)
+            || numerator != RegressionFramesPerSecond * denominator || width is < 1 or > WeightLimit)
             throw new InvalidOperationException("Audio2Face worker timing or named dimensions differ from the admitted request.");
-        var interval = ((long)rate * denominator + numerator - 1) / numerator;
-        if (samples != ((long)master.Length.Value * rate + master.Rate - 1) / master.Rate)
+        if (samples != (master.Length.Value * rate + master.Rate - 1) / master.Rate)
             throw new InvalidOperationException("Provider input duration does not match the original playable sample interval.");
+        return new(rate, new FrameRate(numerator, denominator), samples, width,
+            ((long)rate * denominator + numerator - 1) / numerator);
+    }
 
+    internal static void ValidateCallbackCount(int width, int count)
+    {
+        if (count is < 1 or > FrameLimit || (long)width * count > ValueLimit)
+            throw new InvalidOperationException("Audio2Face callback count exceeds its admitted frame or value budget.");
+    }
+
+    internal static (Audio2FaceBinding?[] Layout, string[] Unmapped) ReadBindings(BinaryReader reader, int width,
+        Dictionary<(string, string), Audio2FaceBinding> bindings, int maximumNameBytes = byte.MaxValue)
+    {
         var registry = new HashSet<(string, string)>();
-        var mapped = new (Audio2FaceBinding Binding, List<TrackKey> Keys)?[width];
+        var layout = new Audio2FaceBinding?[width];
         var unmapped = new List<string>();
         for (var channel = 0; channel < width; channel++)
         {
@@ -71,81 +130,91 @@ public static class Audio2FaceTrack
                 _ => throw new InvalidOperationException("Unknown Audio2Face solver group.")
             };
             var size = reader.ReadByte();
+            if (size > maximumNameBytes)
+                throw new InvalidOperationException("Audio2Face solver name exceeds its byte bound.");
             var bytes = reader.ReadBytes(size);
-            var name = Utf8.GetString(bytes);
+            string name;
+            try { name = Utf8.GetString(bytes); }
+            catch (DecoderFallbackException error)
+            {
+                throw new InvalidOperationException("Audio2Face solver names must use valid UTF-8.", error);
+            }
             if (size != bytes.Length || !NameValid(name) || !registry.Add((group, name)))
                 throw new InvalidOperationException("Audio2Face solver names are truncated or ambiguous.");
-            if (bindings.TryGetValue((group, name), out var binding))
-                mapped[channel] = (binding, new List<TrackKey>(Math.Min(count, Mixer.MaximumKeys / bindings.Count)));
+            if (bindings.TryGetValue((group, name), out var binding)) layout[channel] = binding;
             else unmapped.Add(group + "/" + name);
         }
         if (bindings.Keys.Any(key => !registry.Contains(key)))
             throw new InvalidOperationException("An expected named Audio2Face pose is absent.");
-        if (output.Length - output.Position != (16 + 4L * width) * count)
-            throw new InvalidOperationException("Audio2Face callback payload is truncated or has extra bytes.");
+        return (layout, unmapped.ToArray());
+    }
 
-        long first = 0, previous = long.MinValue, previousNext = long.MinValue, previousMaster = long.MinValue;
-        long coveredMasterEnd = 0;
-        var measuredMotion = false;
-        var emittedKeys = 0;
-        long prerollFrames = 0, playableFrames = 0;
-        var maximumPlayableFrames = MaximumPlayableFrames(master);
-        for (var frame = 0; frame < count; frame++)
+    internal struct CallbackTiming(Clock master, CallbackFormat format)
+    {
+        long previous = long.MinValue;
+        long prerollFrames, playableFrames;
+        readonly long maximumPlayableFrames = MaximumPlayableFrames(master);
+
+        internal long First { get; private set; }
+        internal long Next { get; private set; } = long.MinValue;
+        internal long MasterPosition { get; private set; } = long.MinValue;
+        internal long CoveredMasterEnd { get; private set; }
+
+        internal long Accept(long start, long next)
         {
-            if ((frame & 127) == 0) cancellation.ThrowIfCancellationRequested();
-            var start = reader.ReadInt64();
-            var next = reader.ReadInt64();
-            if (start < -(long)PrerollSeconds * rate || next > samples + interval * 2 || start >= next
-                || next - start > interval + 1 || start <= previous || frame > 0 && start != previousNext)
+            if (start < -(long)PrerollSeconds * format.Rate || next > format.SampleCount + format.Interval * 2 || start >= next
+                || next - start > format.Interval + 1 || start <= previous || previous != long.MinValue && start != Next)
                 throw new InvalidOperationException("Audio2Face callback timing contains a duplicate, gap or invalid signed interval.");
-            if (frame == 0) first = start;
-            previous = start;
-            previousNext = next;
-            var position = Timeline.Convert(start, rate, master.Rate);
-            if (position <= previousMaster)
+            var position = Timeline.Convert(start, format.Rate, master.Rate);
+            if (position <= MasterPosition)
                 throw new InvalidOperationException("Audio2Face callbacks collapse on the destination clock.");
-            previousMaster = position;
             if (position < 0 && ++prerollFrames > MaximumPrerollCallbacks
                 || position >= 0 && position <= master.Length.Value && ++playableFrames > maximumPlayableFrames)
                 throw new InvalidOperationException("Audio2Face callback count exceeds its admitted preroll or playable frame budget.");
+            if (previous == long.MinValue) First = start;
+            previous = start;
+            Next = next;
+            MasterPosition = position;
             if (position <= master.Length.Value)
-                coveredMasterEnd = Math.Min(master.Length.Value, Timeline.Convert(next, rate, master.Rate));
-            for (var channel = 0; channel < width; channel++)
-            {
-                var value = reader.ReadSingle();
-                if (!float.IsFinite(value) || Math.Abs(value) > 16)
-                    throw new InvalidOperationException("Audio2Face worker emitted invalid weights.");
-                if (mapped[channel] is not { } target || position > master.Length.Value) continue;
-                if (++emittedKeys > Mixer.MaximumKeys)
-                    throw new InvalidOperationException("Audio2Face generated more than the supported composition source key budget.");
-                var bound = Math.Clamp(target.Binding.Neutral + value * target.Binding.Gain, -1, 1);
-                if (position >= 0 && Math.Abs(bound - target.Binding.Neutral) > .0001) measuredMotion = true;
-                target.Keys.Add(new(new Tick(position), bound));
-            }
+                CoveredMasterEnd = Math.Min(master.Length.Value, Timeline.Convert(next, format.Rate, master.Rate));
+            return position;
         }
-        if (first > interval || previousNext < samples - interval || !measuredMotion)
-            throw new InvalidOperationException("Audio2Face did not cover the approved line with measurable articulation.");
-        if (mapped.FirstOrDefault(channel => channel is not null) is { } retained
-            && retained.Keys[^1].Tick.Value < coveredMasterEnd)
+
+        internal readonly void ValidateCoverage(bool measuredMotion)
         {
-            if (++playableFrames > maximumPlayableFrames || emittedKeys + bindings.Count > Mixer.MaximumKeys)
-                throw new InvalidOperationException("Audio2Face terminal coverage exceeds its admitted track key budget.");
-            foreach (var target in mapped.OfType<(Audio2FaceBinding Binding, List<TrackKey> Keys)>())
-                target.Keys.Add(new TrackKey(new Tick(coveredMasterEnd), target.Keys[^1].Value));
+            if (First > format.Interval || Next < format.SampleCount - format.Interval || !measuredMotion)
+                throw new InvalidOperationException("Audio2Face did not cover the approved line with measurable articulation.");
         }
-        var channels = mapped.OfType<(Audio2FaceBinding Binding, List<TrackKey> Keys)>()
-            .Select(target => new TrackChannel(target.Binding.Channel, target.Binding.Neutral, [.. target.Keys]))
-            .OrderBy(channel => channel.Id, StringComparer.Ordinal).ToArray();
-        return new Audio2FaceProjection(new Track("bubo-face-track/v1", "speech", master, channels),
-            count, new FrameRate(numerator, denominator), rate, first, previousNext, [.. unmapped]);
+
+        internal readonly void ValidateTerminalBudget(int emittedKeys, int channels)
+        {
+            if (playableFrames + 1 > maximumPlayableFrames || emittedKeys + channels > Mixer.MaximumKeys)
+                throw new InvalidOperationException("Audio2Face terminal coverage exceeds its admitted track key budget.");
+        }
     }
 
-    public static void ValidateMap(Audio2FaceMap map, Clock clock)
+    internal static float ReadWeight(BinaryReader reader)
+    {
+        var value = reader.ReadSingle();
+        if (!float.IsFinite(value) || Math.Abs(value) > 16)
+            throw new InvalidOperationException("Audio2Face worker emitted invalid weights.");
+        return value;
+    }
+
+    internal static double ProjectWeight(Audio2FaceBinding binding, float value) =>
+        Math.Clamp(binding.Neutral + value * binding.Gain, -1, 1);
+
+    internal static bool HasMotion(Audio2FaceBinding binding, double bound) => Math.Abs(bound - binding.Neutral) > .0001;
+
+    public static void ValidateMap(Audio2FaceMap map, Clock clock) => _ = IndexForClock(map, clock);
+
+    internal static Dictionary<(string, string), Audio2FaceBinding> IndexForClock(Audio2FaceMap map, Clock clock)
     {
         var bindings = Index(map);
         Timeline.ValidateClock(clock);
         if ((MaximumPlayableFrames(clock) + MaximumPrerollCallbacks) * bindings.Count > Mixer.MaximumKeys)
             throw new InvalidOperationException("The Audio2Face mapping and playable duration exceed the composition source key budget.");
+        return bindings;
     }
 
     // Include a partial interval and a possible key at the exact playable endpoint.
