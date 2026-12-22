@@ -89,15 +89,23 @@ internal static class SpeechMetadataCapFixtures
         Audio2FaceOfflineGuardianFixture.CreateHardLink(Path.Combine(standalone.Root, "inputs/take.wav"), selected);
         AssertAliasBoundary(() => admitted.ValidateFresh(), standalone.Root, "repeated");
 
+        var toolLinked = Create(Path.Combine(parent, "tool-wav-alias"), "speech", addAlias: true, crossLinked: true, toolAlias: true);
+        check(RejectAlias(() => _ = Load(toolLinked)) && waveOpens == 0 && !Directory.Exists(Path.Combine(toolLinked.Root, "state")),
+            "initial tool verification refuses a registered executable aliasing a private WAV");
+        if (cli is not null) await CliBound(cli, toolLinked, "speech", "initial registered tool alias", check, expected);
+
         void AssertAliasBoundary(Action attempt, string root, string stage)
         {
             aliasOpens = aliasReads = 0;
-            var rejected = false;
-            try { attempt(); }
-            catch (IOException error) when (error.Message == expected) { rejected = true; }
-            check(rejected && aliasOpens == 1 && aliasReads == 0 && waveOpens == 0
+            check(RejectAlias(attempt) && aliasOpens == 1 && aliasReads == 0 && waveOpens == 0
                 && !Directory.Exists(Path.Combine(root, "state")),
                 "a registered cross-extension WAV hard link is refused before any protected bytes are read: " + stage);
+        }
+        static bool RejectAlias(Action attempt)
+        {
+            try { attempt(); }
+            catch (IOException error) when (error.Message == expected) { return true; }
+            return false;
         }
     }
 
@@ -140,10 +148,12 @@ internal static class SpeechMetadataCapFixtures
         }
     }
 
-    static Fixture Create(string root, string operation, string? oversized = null, bool addAlias = false, bool crossLinked = false)
+    static Fixture Create(string root, string operation, string? oversized = null, bool addAlias = false,
+        bool crossLinked = false, bool toolAlias = false)
     {
         Directory.CreateDirectory(Path.Combine(root, "inputs"));
         var references = new List<object>();
+        var tools = new List<object>();
         var metadata = new Dictionary<string, (FileIdentity, int)>();
         FileIdentity SaveBytes(string name, string kind, byte[] bytes)
         {
@@ -165,11 +175,14 @@ internal static class SpeechMetadataCapFixtures
         var wav = SaveBytes("take.wav", "input", [7, 4, 2]);
         if (addAlias)
         {
-            const string alias = "inputs/registered-sample.bin";
+            var alias = toolAlias ? "tools/fixture-worker.bin" : "inputs/registered-sample.bin";
+            var aliasPath = Path.GetFullPath(alias, root);
+            Directory.CreateDirectory(Path.GetDirectoryName(aliasPath)!);
             var source = crossLinked ? Path.GetFullPath(wav.Path, root) : Path.Combine(root, "inputs", "independent.bin");
             if (!crossLinked) File.Copy(Path.GetFullPath(wav.Path, root), source);
-            Audio2FaceOfflineGuardianFixture.CreateHardLink(source, Path.GetFullPath(alias, root));
-            references.Add(new { Path = alias, wav.Sha256, kind = "input" });
+            Audio2FaceOfflineGuardianFixture.CreateHardLink(source, aliasPath);
+            if (toolAlias) tools.Add(new { Path = aliasPath, wav.Sha256, kind = "audio2face" });
+            else references.Add(new { Path = alias, wav.Sha256, kind = "input" });
         }
         var policy = Save("media", "policy", new { fixture = true });
         var payload = new FileIdentity("tools/inert", new string('a', 64));
@@ -205,7 +218,7 @@ internal static class SpeechMetadataCapFixtures
                 tools = new[] { "tools" }, outputs = Array.Empty<string>() },
             policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy, libraries = Array.Empty<string>(),
                 engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = policy.Sha256, registrySha256 = policy.Sha256 } },
-            references, tools = Array.Empty<string>(), budgets = new { timeoutSeconds = 20, maxLogBytes = 65_536 },
+            references, tools, budgets = new { timeoutSeconds = 20, maxLogBytes = 65_536 },
             permissions = new { promotion = false, provisioning = false }
         }));
         return new(root, dispatch, metadata);
