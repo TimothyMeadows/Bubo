@@ -120,8 +120,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     }
 
     internal static DecodedWave DecodeOwnedWave(Stream wave, string sha256, long start, long end, long? memoryBudget,
-        CancellationToken cancellation, Action? revalidate = null) =>
-        PcmWave.DecodeAuthenticated(wave, sha256, start, end, memoryBudget, cancellation, revalidate);
+        CancellationToken cancellation, Action? revalidate = null, long maximumWave = PcmWave.MaximumBytes) =>
+        PcmWave.DecodeAuthenticated(wave, sha256, start, end, memoryBudget, cancellation, revalidate, maximumWave);
 
     internal static DecodedWave ReadAuthorizedWave(Func<Stream> open, string sha256, long start, long end,
         long? memoryBudget, CancellationToken cancellation, Action revalidate, long maximumWave = PcmWave.MaximumBytes)
@@ -132,7 +132,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         revalidate();
         if (wave.Length > maximumWave)
             throw new InvalidOperationException("The private WAV exceeds its registered byte limit.");
-        return DecodeOwnedWave(wave, sha256, start, end, memoryBudget, cancellation, revalidate);
+        return DecodeOwnedWave(wave, sha256, start, end, memoryBudget, cancellation, revalidate, maximumWave);
     }
 
     static bool ReadExactSnapshot(Stream input, byte[] bytes, CancellationToken cancellation)

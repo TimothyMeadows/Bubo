@@ -261,6 +261,17 @@ static class Audio2FacePacketCaptureFixtures
         authorized = true;
         var allowed = Audio2FaceSpeech.ReadAuthorizedWave(Open, digest, 0, 1, null, default, Revalidate);
         check(opens == 1 && allowed.Samples.SequenceEqual([.5f]), "current offline authorization opens the exact physical WAV and decodes its authenticated bytes");
+        var growingPath = Path.Combine(root, "growth-after-preflight.wav");
+        File.WriteAllBytes(growingPath, original);
+        using (var growing = new GrowingWaveDescriptor(growingPath))
+        {
+            var capped = false;
+            try { _ = Audio2FaceSpeech.ReadAuthorizedWave(() => growing, digest, 0, 1, null, default, Revalidate, original.Length); }
+            catch (InvalidOperationException error) when (error.Message.Contains("exact WAV size", StringComparison.Ordinal))
+            { capped = true; }
+            check(capped && growing.LengthChecks == 2 && growing.ReadAttempts == 0 && new FileInfo(growingPath).Length == original.Length + 1,
+                "native WAV preparation applies its admitted ceiling to the snapshot after actual file growth");
+        }
         using (var wave = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         {
             var completedReadChecks = 0;

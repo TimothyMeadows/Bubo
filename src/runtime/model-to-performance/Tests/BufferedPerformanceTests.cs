@@ -46,7 +46,8 @@ internal static class BufferedPerformanceTests
 
         (Workspace Workspace, FileIdentity Request, FileIdentity? Launch) Prepare(BufferedPerformanceOpen selection,
             bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null, int timeoutSeconds = 30,
-            Func<string, Stream>? openWave = null, FileIdentity? otherInput = null, Func<string, Stream>? openMetadata = null)
+            Func<string, Stream>? openWave = null, FileIdentity? otherInput = null, Func<string, Stream>? openMetadata = null,
+            long maximumWaveBytes = PcmWave.MaximumBytes)
         {
             var requestRef = Save("inputs/open.json", selection);
             var refs = new List<object>
@@ -80,7 +81,7 @@ internal static class BufferedPerformanceTests
                 references = refs, tools = Array.Empty<string>(), budgets,
                 permissions = new { promotion = false, provisioning = false }
             });
-            var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
+            var verification = new HostExecutionContext.ReferenceVerification(maximumWaveBytes,
                 file => file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
                     ? openWave?.Invoke(file) ?? OpenFixtureWave(file) : openMetadata?.Invoke(file) ?? File.OpenRead(file),
                 reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
@@ -152,6 +153,22 @@ internal static class BufferedPerformanceTests
             check(waveOpens == 1, "prepared playback uses the protected physical opener before snapshot decoding");
         }
         finally { File.WriteAllBytes(fixture.Resolve(wav.Path), WriteWave(exactPcm, channels: 1)); }
+
+        var waveBytes = WriteWave(exactPcm, channels: 1);
+        GrowingWaveDescriptor? growth = null;
+        var cappedPlayback = Prepare(request, openWave: file => growth = new GrowingWaveDescriptor(file),
+            maximumWaveBytes: waveBytes.Length);
+        try
+        {
+            var capped = false;
+            try { using var unused = BufferedPerformanceTransport.Open(cappedPlayback.Workspace, cappedPlayback.Request, clock); }
+            catch (InvalidOperationException error) when (error.Message.Contains("exact WAV size", StringComparison.Ordinal))
+            { capped = true; }
+            check(capped && growth is { LengthChecks: 2, ReadAttempts: 0 }
+                && new FileInfo(fixture.Resolve(wav.Path)).Length == waveBytes.Length + 1,
+                "prepared playback applies its registered WAV ceiling again to the snapshot after actual file growth");
+        }
+        finally { File.WriteAllBytes(fixture.Resolve(wav.Path), waveBytes); }
 
         var admissionBytes = File.ReadAllBytes(fixture.Resolve(approval.Path));
         var protectedReads = 0;

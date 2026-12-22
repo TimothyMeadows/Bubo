@@ -116,11 +116,12 @@ public sealed class BufferedPerformanceTransport : IDisposable
         VerifyAdmission();
         using var stream = context.OpenRegisteredReference(request.Wav.Path, "input", request.Wav.Sha256, cancellation);
         VerifyAdmission();
-        if (stream.Length < 44 || stream.Length > maximumWave)
+        var initialWaveBytes = stream.Length;
+        if (initialWaveBytes < 44 || initialWaveBytes > maximumWave)
             throw new InvalidOperationException("The private buffered WAV exceeds its byte bounds.");
         long? decodeBudget = context.MaxPrivateBytes is null ? null : memory.Remaining + length * sizeof(float);
         var loaded = DecodeWave(stream, request.PlayableStart.Value, request.PlayableEnd.Value,
-            admission.ExpiresAt, time, cancellation, request.Wav.Sha256, VerifyAdmission, decodeBudget);
+            admission.ExpiresAt, time, cancellation, request.Wav.Sha256, VerifyAdmission, decodeBudget, maximumWave);
         try
         {
             if (loaded.Rate != take.Clock.Rate || loaded.Channels != 1 || loaded.Samples.LongLength != length)
@@ -146,7 +147,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
 
     internal static DecodedWave DecodeWave(Stream stream, long start, long end, DateTimeOffset expiresAt,
         TimeProvider time, CancellationToken cancellation, string? sha256 = null, Action? revalidate = null,
-        long? memoryBudget = null)
+        long? memoryBudget = null, long maximumWave = PcmWave.MaximumBytes)
     {
         cancellation.ThrowIfCancellationRequested();
         var remaining = expiresAt - time.GetUtcNow();
@@ -156,7 +157,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
         using var expiry = new CancellationTokenSource(remaining <= timerLimit ? remaining : Timeout.InfiniteTimeSpan, time);
         using var decoding = CancellationTokenSource.CreateLinkedTokenSource(cancellation, expiry.Token);
         return sha256 is null ? PcmWave.Decode(stream, start, end, decoding.Token)
-            : PcmWave.DecodeAuthenticated(stream, sha256, start, end, memoryBudget, decoding.Token, revalidate);
+            : PcmWave.DecodeAuthenticated(stream, sha256, start, end, memoryBudget, decoding.Token, revalidate, maximumWave);
     }
 
     /// <summary>Queue an exact slice of the admitted source; retries after backpressure keep the same sequence.</summary>
