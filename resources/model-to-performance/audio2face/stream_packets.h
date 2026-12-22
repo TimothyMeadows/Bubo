@@ -197,7 +197,7 @@ public:
             require(frame.current >= -30 * static_cast<std::int64_t>(rate_)
                 && frame.next <= samples_ + 2 * interval_ && frame.current < frame.next
                 && frame.next - frame.current <= interval_ + 1
-                && (hasPrevious ? frame.current == previousNext : frame.current <= interval_)
+                && (hasPrevious ? frame.current == previousNext : frame.current <= 0)
                 && (acceptedSamples == samples_ || frame.current <= static_cast<std::int64_t>(acceptedSamples))
                 && frame.weights.size() == width_, "Invalid streaming callback timing or width");
             for (const auto weight : frame.weights)

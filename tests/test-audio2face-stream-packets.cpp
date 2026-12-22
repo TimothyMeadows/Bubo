@@ -121,6 +121,34 @@ void test_offline_packet(const std::filesystem::path& root) {
     expect_bytes(foreignPending, "another writer's pending offline packet");
 }
 
+void test_zero_coverage(const std::filesystem::path& root) {
+    constexpr std::uint32_t rate = 96000, interval = rate / 60, samples = 2 * interval;
+    const std::array names {NamedWeight{0, "mouth"}, NamedWeight{1, "tongue"}};
+    for (const std::int64_t start : {1, static_cast<int>(interval)}) {
+        const auto stage = root / ("late-start-" + std::to_string(start));
+        StreamPackets packets(stage, rate, 60, 1, samples, names);
+        const std::array frames {Frame{start, interval + start, {.5f, -.25f}},
+            Frame{interval + start, samples + start, {.5f, -.25f}}};
+        reject([&] { packets.emit(samples, frames); }, "Invalid streaming callback timing or width");
+        reject([&] { packets.complete(samples, frames.size()); }, "Incomplete streaming callback results");
+        require(!std::filesystem::exists(stage / "frames-00000000.bin") && !std::filesystem::exists(stage / "complete.bin"),
+            "A stream starting after provider sample zero must remain incomplete");
+    }
+
+    for (const std::int64_t start : {-1, 0}) {
+        const auto stage = root / ("zero-coverage-" + std::to_string(start));
+        StreamPackets packets(stage, rate, 60, 1, samples, names);
+        const std::array frames {Frame{start, interval, {.5f, -.25f}},
+            Frame{interval, samples, {.5f, -.25f}}};
+        packets.emit(samples, frames);
+        expect_packet(stage / "frames-00000000.bin", expected_batch(0, samples, frames));
+        packets.complete(samples, frames.size());
+        std::string complete = "BUBOAFC1";
+        for (const auto word : {1u, 2u, samples}) append_le(complete, word);
+        expect_packet(stage / "complete.bin", complete);
+    }
+}
+
 void test_packets(const std::filesystem::path& root) {
     constexpr std::uint32_t rate = 8000;
     constexpr std::uint32_t samples = 34447;
@@ -200,6 +228,7 @@ int main(int argc, char** argv) {
         require(std::filesystem::create_directory(root), "Test output must be fresh");
         test_publish_collisions(root);
         test_offline_packet(root);
+        test_zero_coverage(root);
         test_packets(root);
         std::cout << "Audio2Face offline and streaming packet tests passed without an SDK or models.\n";
         return 0;
