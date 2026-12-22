@@ -108,6 +108,9 @@ public sealed class Audio2FaceStreamDecoder
             if (candidate.First > format.Interval || (start > accepted && accepted != InputSampleCount))
                 throw new InvalidOperationException("Audio2Face stream frame is outside the accepted PCM or starts late.");
 
+            // Rounded master ticks can place preroll at zero or padding at the
+            // terminal key. Only callbacks inside the provider PCM measure motion.
+            var startsInPlayableAudio = start >= 0 && start < InputSampleCount;
             var values = position <= master.Length.Value ? new float[Channels.Count] : null;
             for (var channel = 0; channel < layout.Length; channel++)
             {
@@ -116,7 +119,7 @@ public sealed class Audio2FaceStreamDecoder
                 if (++nextEmittedKeys > Mixer.MaximumKeys)
                     throw new InvalidOperationException("Audio2Face stream exceeded its admitted mapped key budget.");
                 var bound = Audio2FaceTrack.ProjectWeight(binding, value);
-                if (position >= 0 && Audio2FaceTrack.HasMotion(binding, bound)) nextMeasuredMotion = true;
+                if (startsInPlayableAudio && Audio2FaceTrack.HasMotion(binding, bound)) nextMeasuredMotion = true;
                 values[targetIndices[channel]] = (float)bound;
             }
             if (values is not null) frames.Add(new(new Tick(position), values));

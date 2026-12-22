@@ -97,16 +97,16 @@ internal sealed class InferredPerformanceTransport : ILocalPerformanceTransport
         // conversion can move a gap by one sample, so round the bounds outwards.
         const int regressionFramesPerSecond = 60;
         var nominalProviderMinimum = providerRate / regressionFramesPerSecond;
-        var minimumMasterSpacing = (long)nominalProviderMinimum * clock.Rate / providerRate;
-        if (limits.MinimumFaceInterval > minimumMasterSpacing)
-            throw new InvalidOperationException("The minimum facial interval exceeds the Audio2Face cadence on the admitted master clock.");
+        var minimumNominalMasterSpacing = (long)nominalProviderMinimum * clock.Rate / providerRate;
+        if (limits.MinimumFaceInterval < 1 || limits.MinimumFaceInterval > minimumNominalMasterSpacing)
+            throw new InvalidOperationException("The minimum facial interval is incompatible with the Audio2Face cadence on the admitted master clock.");
         var maximumProviderGap = (providerRate + regressionFramesPerSecond - 1) / regressionFramesPerSecond + 1;
         var maximumMasterGap = ((long)maximumProviderGap * clock.Rate + providerRate - 1) / providerRate;
 
-        // A synthetic origin can precede a measured callback at tick one. Allow
-        // a slot for that boundary in addition to every pose needed for look-ahead.
+        // Reserve slots for the derived origin and the first pose to reach
+        // look-ahead, plus every earlier pose at the enforced minimum interval.
         var threshold = Math.Min(limits.LookAhead, clock.Length.Value);
-        var startupFrames = 2 + (threshold - 1 + minimumMasterSpacing - 1) / minimumMasterSpacing;
+        var startupFrames = 2 + (threshold - 1 + limits.MinimumFaceInterval - 1) / limits.MinimumFaceInterval;
         if (limits.FacialCapacity < startupFrames)
             throw new InvalidOperationException("The facial ring cannot retain the derived origin and measured startup frames.");
         // Before audio drains, the ring must admit the full input block containing the

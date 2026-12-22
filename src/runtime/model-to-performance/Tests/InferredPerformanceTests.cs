@@ -74,6 +74,27 @@ internal static class InferredPerformanceTests
         InferredPerformanceTransport.ValidateProviderCadence(clock, nominalSpacing, 48_000);
         reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, nominalSpacing, 7_999),
             "an out-of-profile provider sample rate is rejected before opening a live worker");
+
+        var rounded = nominalSpacing with { MinimumFaceInterval = 399, LookAhead = 401 };
+        var roundedBatch = Audio2FaceStreamTests.RoundedStartupBatch();
+        check(roundedBatch.Frames.Select(frame => frame.Tick.Value).SequenceEqual(new long[] { 1, 400, 800, 1200, 1600, 2000 }),
+            "the packet decoder admits the 399-sample opening interval on the 24 kHz master clock");
+        PerformanceLiveSession.ValidateProfile(ticket.Session, ticket.Generation, rounded, [.1f]);
+        reject(() => InferredPerformanceTransport.ValidateProviderCadence(clock, rounded, 24_000),
+            "three slots cannot fit the derived origin, both measured frames before look-ahead and the first ready frame");
+        rounded = rounded with { FacialCapacity = 4 };
+        InferredPerformanceTransport.ValidateProviderCadence(clock, rounded, 24_000);
+        var roundedSource = new FakeSource();
+        foreach (var frame in roundedBatch.Frames)
+            roundedSource.Add(new(roundedBatch.AcceptedAtMaster, new BufferedFaceFrame(frame.Tick, frame.Values.ToArray())));
+        using var roundedLive = Open(ticket, new TestClock(), roundedSource, samples.ToArray(), rounded);
+        check(Enumerable.Range(0, 12).All(index =>
+            roundedLive.PushAudio(ticket, index, At(index * 64), 64).Status == LiveInputResult.Accepted),
+            "the exact startup packet sequence retains authorized PCM before playback");
+        check(roundedLive.ReadForPlayback(ticket, audio) == 0
+            && roundedLive.PushAudio(ticket, 12, At(768), 64).Status == LiveInputResult.Accepted
+            && roundedLive.ReadForPlayback(ticket, audio) == 64 && audio.All(value => Near(value, .4f)),
+            "the fourth facial slot allows startup as soon as the tick 800 packet is backed by approved PCM");
     }
 
     static void AheadOfTheClient(Action<bool, string> check, Action<Action, string> reject)

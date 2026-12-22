@@ -99,16 +99,72 @@ static class Audio2FaceStreamTests
         check(paddedBatch.CallbackCount == 9 && paddedBatch.Frames.Count == 8 && paddedBatch.Frames[^1].Tick == clock.Length
             && paddedEnd.FinalCallbackEnd == 2133 && paddedEnd.TerminalFrame is null,
             "bounded full-input padding is counted without exposing beyond-end frames or duplicating the exact terminal frame");
+        MotionBoundaries(check, reject, map);
     }
 
-    static MemoryStream OpenPacket(int input, int frameNumerator = 60, string jawName = "JawOpen", string lastName = "Unmapped") =>
-        WritePacket(writer => WriteOpen(writer, "BUBOAFS1"u8, input, frameNumerator, null, jawName, lastName));
+    static void MotionBoundaries(Action<bool, string> check, Action<Action, string> reject, Audio2FaceMap map)
+    {
+        const int providerRate = 48_000;
+        const int inputSamples = 4_800;
+        var clock = new Clock(16_000, new Tick(1_600));
+
+        Audio2FaceStreamDecoder Read(Frame[] callbacks, out Audio2FaceStreamBatch batch)
+        {
+            using var open = OpenPacket(inputSamples, providerRate: providerRate);
+            var decoder = Audio2FaceStreamDecoder.Open(open, clock, providerRate, inputSamples, map);
+            using var packet = Batch(0, inputSamples, callbacks);
+            batch = decoder.ReadBatch(packet);
+            return decoder;
+        }
+
+        var preroll = Enumerable.Range(0, 6).Select(index => new Frame(index * 800 - 1, (index + 1) * 800 - 1, 0, 0)).ToArray();
+        preroll[0] = preroll[0] with { Jaw = .5f };
+        using var prerollEnd = Complete(1, preroll.Length + 1, inputSamples);
+        var onlyPreroll = Read([.. preroll, new(4799, 4800, 0, 0)], out var prerollBatch);
+        check(prerollBatch.Frames[0].Tick == new Tick(0) && prerollBatch.Frames[0].Values.Span[0] > .1f,
+            "cross-rate preroll can retain a nonneutral presentation key rounded to zero");
+        reject(() => onlyPreroll.Complete(prerollEnd), "preroll rounded to zero cannot qualify as measured articulation");
+
+        foreach (var start in new[] { 4799, 4800, 4801 })
+        {
+            var callbacks = Enumerable.Range(0, 5).Select(index => new Frame(index * 800, (index + 1) * 800, 0, 0)).ToArray();
+            using var completion = Complete(1, callbacks.Length + 2, inputSamples);
+            var decoder = Read([.. callbacks, new(4000, start, 0, 0), new(start, 5600, 0, .5f)], out var batch);
+            check(batch.Frames[^1].Tick == clock.Length && batch.Frames[^1].Values.Span[0] > .1f,
+                $"provider sample {start} reaches the same rounded terminal presentation tick");
+            if (start < inputSamples)
+                check(decoder.Complete(completion).CoveredMasterEnd == clock.Length,
+                    "in-interval articulation remains measured even when its presentation key rounds to the terminal tick");
+            else
+                reject(() => decoder.Complete(completion),
+                    $"provider sample {start} lies outside the playable PCM and cannot qualify as measured articulation");
+        }
+    }
+
+    internal static Audio2FaceStreamBatch RoundedStartupBatch()
+    {
+        const int rate = 24_000;
+        const int samples = 2_400;
+        using var open = OpenPacket(samples, providerRate: rate);
+        var map = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "JawOpen", "jaw-open", .1)]);
+        var decoder = Audio2FaceStreamDecoder.Open(open, new Clock(rate, new Tick(samples)), rate, samples, map);
+        using var packet = Batch(0, samples,
+        [
+            new(1, 400, 0, .2f), new(400, 800, 0, .5f), new(800, 1200, 0, .8f),
+            new(1200, 1600, 0, .7f), new(1600, 2000, 0, .5f), new(2000, 2400, 0, .3f)
+        ]);
+        return decoder.ReadBatch(packet);
+    }
+
+    static MemoryStream OpenPacket(int input, int frameNumerator = 60, string jawName = "JawOpen", string lastName = "Unmapped",
+        int providerRate = 16_000) =>
+        WritePacket(writer => WriteOpen(writer, "BUBOAFS1"u8, input, frameNumerator, null, jawName, lastName, providerRate));
 
     static void WriteOpen(BinaryWriter writer, ReadOnlySpan<byte> magic, int input, int frameNumerator, int? count,
-        string jawName = "JawOpen", string lastName = "Unmapped")
+        string jawName = "JawOpen", string lastName = "Unmapped", int providerRate = 16_000)
     {
         writer.Write(magic);
-        writer.Write(16_000);
+        writer.Write(providerRate);
         writer.Write(frameNumerator);
         writer.Write(1);
         writer.Write(input);
