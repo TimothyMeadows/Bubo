@@ -321,7 +321,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
         _ = AdmitInstallation(installation, cancellation, requireMatchingPlatform: false);
 
-    FileIdentity[] VerifyConditioning(SpeechNativeInput input, CancellationToken cancellation, Action revalidate, bool verifyBytes = true)
+    internal FileIdentity[] VerifyConditioning(SpeechNativeInput input, CancellationToken cancellation, Action revalidate, bool verifyBytes = true)
     {
         var install = input.Conditioning!.Installation;
         var root = workspace.Relative(install.ToolRoot);
