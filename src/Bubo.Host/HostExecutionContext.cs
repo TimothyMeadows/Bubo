@@ -246,6 +246,29 @@ public sealed class HostExecutionContext
         return VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference");
     }
 
+    /// <summary>Verify one previously admitted small metadata file without rescanning other inputs.</summary>
+    public void VerifyBoundedReference(string path, string kind, string expected, int maximumBytes,
+        CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumBytes, MaximumContextBytes);
+        var relative = ProjectRelative(Root, path);
+        if (!references.TryGetValue(relative, out var reference) || reference.Kind != kind || reference.Sha256 != expected)
+            throw Invalid("A matching registered host reference is required");
+        var full = Full(Root, reference.Path);
+        CheckComponents(full, false);
+        using var stream = File.OpenRead(full);
+        var length = stream.Length;
+        if (length < 1 || length > maximumBytes) throw Invalid("Host metadata exceeds its verified byte bound");
+        var bytes = new byte[(int)length];
+        stream.ReadExactly(bytes);
+        cancellation.ThrowIfCancellationRequested();
+        if (stream.ReadByte() != -1 || Digest(bytes) != expected)
+            throw Invalid("Host reference hash changed; refresh affected evidence explicitly");
+        cancellation.ThrowIfCancellationRequested();
+    }
+
     public void EnsureReadAllowed(string path) => _ = ResolveReadPath(path);
 
     /// <summary>Admit a read and return the same checked canonical full path.</summary>

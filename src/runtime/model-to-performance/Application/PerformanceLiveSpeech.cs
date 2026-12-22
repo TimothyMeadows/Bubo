@@ -192,7 +192,7 @@ public sealed partial class PerformanceService
             if (expiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Incremental Audio2Face authorization expired during playback.");
             admitted.VerifyPlaybackAuthority();
-            _ = Registered<Audio2FaceLiveAdmission>(open.Admission, "rights", 65_536);
+            context.VerifyBoundedReference(open.Admission.Path, "rights", open.Admission.Sha256, 65_536, cancellation);
             if (expiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
         }

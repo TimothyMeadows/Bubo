@@ -63,8 +63,8 @@ public sealed partial class PerformanceService
         {
             CheckRights();
             context.VerifyContextIdentity();
-            _ = Registered<InputAuthorization>(selection.Authorization, "rights", 65_536);
-            _ = Registered<SpeechTerms>(selection.Terms, "rights", 65_536);
+            context.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, cancellation);
+            context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, cancellation);
             CheckRights();
         }
         CheckRights();

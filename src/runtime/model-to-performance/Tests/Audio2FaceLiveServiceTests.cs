@@ -26,7 +26,7 @@ internal static class Audio2FaceLiveServiceTests
         var root = Directory.CreateDirectory(Path.Combine(".bubo", "live-service", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission" })
+            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -110,7 +110,7 @@ internal static class Audio2FaceLiveServiceTests
 
             check(Status(await client.Require("push-audio", sequence: 1, position: Block, frames: Block)) == "accepted",
                 "the current actor queues its next exact block");
-            if (scenario is "terms" or "admission")
+            if (scenario is "terms" or "admission" or "oversize")
             {
                 await RevokeAuthority(scenario, client, serving, fixture, worker, token, check);
                 return;
@@ -169,14 +169,26 @@ internal static class Audio2FaceLiveServiceTests
         // The next callback packet is already validated and queued before authority is removed.
         worker.PublishPackets();
         await worker.ReadFullWatermark.WaitAsync(token);
-        var revoked = scenario == "terms" ? fixture.Speech.Terms : fixture.Admission;
         var workspace = fixture.Workspace;
+        var revoked = scenario == "terms" ? fixture.Speech.Terms : fixture.Admission;
+        var file = workspace.Resolve(revoked.Path);
+        var oversized = file + ".oversized";
+        if (scenario == "oversize")
+        {
+            using var replacement = File.Create(oversized);
+            replacement.SetLength(1L << 21);
+        }
         check(workspace.HashProjectFile(revoked.Path) == revoked.Sha256,
             "the live fixture removes an exact current decision after its first private PCM reply");
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            try { File.Delete(workspace.Resolve(revoked.Path)); break; }
+            try
+            {
+                if (scenario == "oversize") File.Move(oversized, file, overwrite: true);
+                else File.Delete(file);
+                break;
+            }
             catch (IOException error) when (OperatingSystem.IsWindows() && (error.HResult & 0xffff) == 32)
             {
                 await Task.Delay(10, token);
@@ -184,13 +196,13 @@ internal static class Audio2FaceLiveServiceTests
         }
 
         // A command checks terms, and an idle session must notice withdrawn admission on its own.
-        var withheld = scenario == "terms" ? await client.NoAudioReply() : await client.Ended();
+        var withheld = scenario == "admission" ? await client.Ended() : await client.NoAudioReply();
         await worker.Stopping.WaitAsync(token);
         check(withheld && !serving.IsCompleted && !worker.Retired,
             "removing the live " + scenario + " closes the pipe before another PCM reply and cancels the active owner");
         worker.AllowRetirement();
-        try { await Reject(serving, "Host reference is missing", token); }
-        catch (FileNotFoundException error) when (error.FileName == workspace.Resolve(revoked.Path)) { }
+        try { await Reject(serving, scenario == "oversize" ? "byte bound" : "Host reference is missing", token); }
+        catch (FileNotFoundException error) when (scenario != "oversize" && error.FileName == file) { }
         var outcome = ReadOutcome(workspace);
         check(outcome.GetProperty("terminal").GetString() == "failed"
             && Progress(outcome) == new BufferedPerformanceProgress(new Tick(2 * Block), new Tick(Block), new Tick(401))
