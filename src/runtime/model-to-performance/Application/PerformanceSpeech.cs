@@ -5,12 +5,34 @@ namespace Bubo.Performance.Application;
 public sealed partial class PerformanceService
 {
     const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
+    sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
+        Action Revalidate, Func<CancellationToken, Task> Reserve);
 
     async Task<object> GenerateSpeech(PerformanceRequest request, CancellationToken cancellation)
     {
+        var selection = request.Speech!;
+        var admitted = AdmitSpeech(selection, request.RequestId, cancellation);
+        var input = admitted.Input;
+        var projection = await speech.Generate(input, admitted.Reserve, cancellation);
+        admitted.Revalidate();
+        var track = PerformanceJson.Write(workspace, input.Attempt + "/speech-track.json", projection.Track);
+        var evidence = PerformanceJson.Write(workspace, input.Attempt + "/receipt.json", new
+        {
+            schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
+            model = input.Installation.Model, sdkRevision = input.Installation.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
+            authorization = selection.Authorization, terms = selection.Terms,
+            selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.ProviderRate,
+            projection.FrameCount, projection.FrameRate, firstCallback = new Tick(projection.FirstCallback),
+            finalCallbackEnd = new Tick(projection.FinalCallbackEnd), projection.UnmappedNames, resampler = "centered-hann-sinc-v1",
+            filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
+        });
+        return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
+    }
+
+    AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation)
+    {
         if (context.Pipeline != "LOCAL" || !context.HasExplicitMediaStateRoot)
             throw new InvalidOperationException("Audio2Face speech requires an explicit full-art LOCAL media policy and shared media state.");
-        var selection = request.Speech!;
         Timeline.ValidateClock(selection.Clock);
         if (selection.PlayableStart.Value < 0 || selection.PlayableEnd.Value <= selection.PlayableStart.Value
             || selection.PlayableEnd.Value - selection.PlayableStart.Value != selection.Clock.Length.Value)
@@ -19,19 +41,27 @@ public sealed partial class PerformanceService
         if (!selection.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Audio2Face speech expects the exact authorized WAV take.");
         var grant = ReadAuthorization(selection.Authorization, selection.Wav);
-        if (grant.Scope != "speech-analysis" || context.HashReference(selection.Wav.Path, "input") != selection.Wav.Sha256)
+        if (grant.Scope != "speech-analysis")
             throw new InvalidOperationException("Audio2Face requires current speech-analysis rights for the exact WAV take.");
         var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms);
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
-        void Fresh()
+        void CheckRights()
         {
             cancellation.ThrowIfCancellationRequested();
-            context.ValidateFresh();
             RequireUnexpired(grant);
             if (terms.ExpiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Audio2Face installation authorization expired.");
         }
+        void Fresh()
+        {
+            CheckRights();
+            context.ValidateFresh();
+            CheckRights();
+        }
+        CheckRights();
+        if (context.HashReference(selection.Wav.Path, "input") != selection.Wav.Sha256)
+            throw new InvalidOperationException("Audio2Face requires the exact registered WAV take.");
         Fresh();
         var id = Guid.NewGuid().ToString("N");
         var attempt = context.StateRoot + "/audio2face/attempts/" + id;
@@ -39,7 +69,7 @@ public sealed partial class PerformanceService
         var input = new SpeechNativeInput(attempt, install, selection.Installation, selection.Terms, selection.Wav,
             selection.Authorization, selection.Map, mapping, selection.Clock, selection.PlayableStart, selection.PlayableEnd,
             terms.MaximumAttempts);
-        var projection = await speech.Generate(input, token =>
+        Task Reserve(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             Fresh();
@@ -54,24 +84,12 @@ public sealed partial class PerformanceService
                 throw new InvalidOperationException("The immutable Audio2Face attempt allowance for this source is exhausted.");
             _ = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
             {
-                task = context.TaskId, attempt, request.RequestId, selection.Wav, selection.Installation, selection.Terms,
+                task = context.TaskId, attempt, RequestId = requestId, selection.Wav, selection.Installation, selection.Terms,
                 runtimeBuildSha256 = buildSha256, reservedAt = DateTimeOffset.UtcNow
             });
             return Task.CompletedTask;
-        }, cancellation);
-        Fresh();
-        var track = PerformanceJson.Write(workspace, attempt + "/speech-track.json", projection.Track);
-        var evidence = PerformanceJson.Write(workspace, attempt + "/receipt.json", new
-        {
-            schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
-            model = install.Model, sdkRevision = install.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
-            authorization = selection.Authorization, terms = selection.Terms,
-            selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.ProviderRate,
-            projection.FrameCount, projection.FrameRate, firstCallback = new Tick(projection.FirstCallback),
-            finalCallbackEnd = new Tick(projection.FinalCallbackEnd), projection.UnmappedNames, resampler = "centered-hann-sinc-v1",
-            filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
-        });
-        return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
+        }
+        return new AdmittedSpeech(input, grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt, Fresh, Reserve);
     }
 
     (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef)

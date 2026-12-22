@@ -57,7 +57,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
             ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
             ["captureSelection"] = CaptureSelectionSchema, ["contactTimingAnnotations"] = ContactTimingAnnotationSchema,
-            ["contactTiming"] = ContactTimingSchema, ["rigPreparation"] = RigPreparationSchema
+            ["contactTiming"] = ContactTimingSchema, ["rigPreparation"] = RigPreparationSchema,
+            ["audio2FaceLiveOpen"] = Audio2FaceLiveSchema, ["audio2FaceLiveAdmission"] = Audio2FaceLiveAdmissionSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["directoryMove"] = new JsonObject
@@ -75,6 +76,16 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["operation"] = "stream", ["profile"] = "prepared-mono-pcm", ["transport"] = "local-named-pipe",
             ["endpointPrefix"] = BufferedPerformancePipe.EndpointPrefix, ["providerInference"] = false
+        },
+        ["audio2FaceLive"] = new JsonObject
+        {
+            ["operation"] = "stream", ["profile"] = Audio2FaceRegressionBackend,
+            ["input"] = "authorized-completed-mono-wav", ["transport"] = "local-named-pipe",
+            ["supportedTargets"] = new JsonArray("win-x64", "linux-x64"),
+            ["platformSupported"] = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
+                == System.Runtime.InteropServices.Architecture.X64 && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()),
+            ["requiresStreamingWorkerBuild"] = true, ["installed"] = false, ["verified"] = false,
+            ["smokeTested"] = false, ["qualified"] = false, ["liveSynthesis"] = false
         },
         ["backends"] = new JsonArray(new JsonObject
         {
@@ -131,7 +142,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
             "prepare-capture" => await PrepareCapture(request.Value, request.Identity, cancellation),
             "prepare-rig-copy" => await PrepareRigCopy(request.Value, request.Identity, cancellation),
-            "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
+            "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, request.Value.RequestId, cancellation),
             "move-directory" => MoveDirectory(request.Value.DirectoryMove!, cancellation),
             "init" => Initialize(request.Value, cancellation),
             "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "calibrate" or "bake" or "export" or "verify-package" or "contact-qa" or "contact-timing" =>

@@ -13,9 +13,53 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 {
     static readonly StringComparer Comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     static readonly StringComparison Comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    sealed record PreparedSpeech(HostNativeProcess Runner, FileIdentity[] Closure, string Directory,
+        string PcmPath, int ProviderSampleCount, DecodedWave? PlayableAudio);
 
     public async Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation)
+    {
+        var prepared = Prepare(input, keepPlayableAudio: false, cancellation);
+        var resultPath = input.Attempt + "/result.bin";
+        await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation);
+        using var stream = File.OpenRead(workspace.Resolve(resultPath));
+        return Audio2FaceTrack.Decode(stream, input.Clock, input.Installation.SamplingRate,
+            prepared.ProviderSampleCount, input.Mapping, cancellation);
+    }
+
+    public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+        CancellationToken cancellation)
+    {
+        var prepared = Prepare(input, keepPlayableAudio: true, cancellation, revalidate);
+        var packetDirectory = input.Attempt + "/packets";
+        return new Audio2FaceLiveWorker(prepared.PlayableAudio!, prepared.ProviderSampleCount, packetDirectory,
+            RunOwned(input, prepared, packetDirectory, incremental: true, reserve, cancellation),
+            (kind, sequence, token) => ReadLivePacket(packetDirectory, kind, sequence, token));
+    }
+
+    async Task<byte[]?> ReadLivePacket(string directory, Audio2FacePacketKind kind, int sequence, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var (name, maximum) = kind switch
+        {
+            Audio2FacePacketKind.Open => ("open.bin", Audio2FaceStreamDecoder.MaximumOpenBytes),
+            Audio2FacePacketKind.Frames when sequence is >= 0 and < 100_000 =>
+                (FormattableString.Invariant($"frames-{sequence:D8}.bin"), Audio2FaceStreamDecoder.MaximumBatchBytes),
+            Audio2FacePacketKind.Complete => ("complete.bin", Audio2FaceStreamDecoder.MaximumCompletionBytes),
+            _ => throw new InvalidOperationException("The requested Audio2Face packet is outside the owned result stream.")
+        };
+        var file = workspace.Resolve(directory + "/" + name);
+        if (!File.Exists(file)) return null;
+        await using var stream = NativePerformanceDirectoryMover.OpenPhysicalReadFile(file, requireSingleLink: true);
+        var size = stream.Length;
+        if (size is < 1 || size > maximum) throw new InvalidOperationException("An Audio2Face stream packet exceeds its byte bound.");
+        var packet = new byte[(int)size];
+        await stream.ReadExactlyAsync(packet, cancellation);
+        if (stream.Length != size) throw new IOException("The owned Audio2Face packet changed during capture.");
+        return packet;
+    }
+
+    PreparedSpeech Prepare(SpeechNativeInput input, bool keepPlayableAudio, CancellationToken cancellation, Action? revalidate = null)
     {
         var install = input.Installation;
         var runner = new HostNativeProcess(host, new NativeProcess());
@@ -30,31 +74,53 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         if (Directory.Exists(directory)) throw new InvalidOperationException("The private Audio2Face attempt already exists.");
         var wavePath = workspace.Resolve(input.Wav.Path);
         DecodedWave decoded;
-        using (var wave = new FileStream(wavePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        revalidate?.Invoke();
+        using (var wave = keepPlayableAudio
+            ? NativePerformanceDirectoryMover.OpenPhysicalReadFile(wavePath, requireSingleLink: true)
+            : new FileStream(wavePath, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             if (wave.Length > PcmWave.MaximumBytes || Convert.ToHexStringLower(SHA256.HashData(wave)) != input.Wav.Sha256)
                 throw new InvalidOperationException("The exact WAV identity or size changed.");
+            revalidate?.Invoke();
             wave.Position = 0;
             decoded = PcmWave.Decode(wave, input.PlayableStart.Value, input.PlayableEnd.Value, cancellation);
             wave.Position = 0;
             if (Convert.ToHexStringLower(SHA256.HashData(wave)) != input.Wav.Sha256)
                 throw new InvalidOperationException("The WAV input changed while decoding.");
         }
-        if (decoded.Rate != input.Clock.Rate)
-            throw new InvalidOperationException("Decoded WAV sample rate differs from the approved playable clock.");
-        if (!decoded.Samples.Any(sample => Math.Abs(sample) > 0.00001f))
-            throw new InvalidOperationException("The selected speech take is silent.");
-        var pcm = PcmWave.Resample(decoded, install.SamplingRate, cancellation);
-        Directory.CreateDirectory(directory);
-        var pcmPath = input.Attempt + "/audio.pcm";
-        using (var output = new FileStream(workspace.ResolveWrite(pcmPath), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        try
         {
-            Audio2FaceTrack.WritePcm(output, install.SamplingRate, pcm);
-            output.Flush(flushToDisk: true);
+            if (decoded.Rate != input.Clock.Rate || decoded.Samples.LongLength != input.Clock.Length.Value
+                || keepPlayableAudio && decoded.Channels != 1)
+                throw new InvalidOperationException("The decoded WAV differs from the approved playable clock or live mono layout.");
+            if (!decoded.Samples.Any(sample => Math.Abs(sample) > 0.00001f))
+                throw new InvalidOperationException("The selected speech take is silent.");
+            var pcm = PcmWave.Resample(decoded, install.SamplingRate, cancellation);
+            try
+            {
+                Directory.CreateDirectory(directory);
+                var pcmPath = input.Attempt + "/audio.pcm";
+                using var output = new FileStream(workspace.ResolveWrite(pcmPath), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                Audio2FaceTrack.WritePcm(output, install.SamplingRate, pcm);
+                output.Flush(flushToDisk: true);
+                if (!keepPlayableAudio) Array.Clear(decoded.Samples);
+                return new PreparedSpeech(runner, closure, directory, pcmPath, pcm.Length, keepPlayableAudio ? decoded : null);
+            }
+            finally { Array.Clear(pcm); }
         }
-        var resultPath = input.Attempt + "/result.bin";
-        var inputs = closure.Concat(new[] { input.InstallationRef, input.Terms, input.Wav, input.Authorization, input.Map,
-            new FileIdentity(pcmPath, workspace.HashProjectFile(pcmPath)) })
+        catch
+        {
+            Array.Clear(decoded.Samples);
+            throw;
+        }
+    }
+
+    async Task RunOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+    {
+        var install = input.Installation;
+        var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Wav, input.Authorization, input.Map,
+            new FileIdentity(prepared.PcmPath, workspace.HashProjectFile(prepared.PcmPath)) })
             .Select(reference => new GpuInputIdentity(reference.Path, reference.Sha256)).ToArray();
         var worker = workspace.Resolve(install.Worker.Path);
         var binaryDirectory = Path.GetDirectoryName(worker)!;
@@ -64,12 +130,16 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             ["PATH"] = OperatingSystem.IsWindows() ? binaryDirectory + Path.PathSeparator + Environment.SystemDirectory : "/usr/bin:/bin",
             ["LD_LIBRARY_PATH"] = OperatingSystem.IsLinux() ? binaryDirectory : "",
             ["LD_PRELOAD"] = "", ["LD_AUDIT"] = "",
-            ["TEMP"] = directory, ["TMP"] = directory, ["TMPDIR"] = directory
+            ["TEMP"] = prepared.Directory, ["TMP"] = prepared.Directory, ["TMPDIR"] = prepared.Directory
         };
-        var spec = new GpuProcessSpec(worker, [workspace.Resolve(install.Model.Path), workspace.Resolve(pcmPath), workspace.ResolveWrite(resultPath)],
-            directory, workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
+        var model = workspace.Resolve(install.Model.Path);
+        var pcm = workspace.Resolve(prepared.PcmPath);
+        var result = workspace.ResolveWrite(resultPath);
+        string[] arguments = incremental ? ["--stream", model, pcm, result] : [model, pcm, result];
+        var spec = new GpuProcessSpec(worker, arguments, prepared.Directory,
+            workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
             host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));
-        await runner.RunGpu(spec, cancellation, token =>
+        await prepared.Runner.RunGpu(spec, cancellation, token =>
         {
             // The guardian has already rehashed the declared files under the lease.
             // Check the complete directory inventory again so new dependencies cannot join the launch.
@@ -77,8 +147,6 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             return reserve(token);
         });
         _ = AdmitInstallation(install, cancellation);
-        using var stream = File.OpenRead(workspace.Resolve(resultPath));
-        return Audio2FaceTrack.Decode(stream, input.Clock, install.SamplingRate, pcm.Length, input.Mapping, cancellation);
     }
 
     public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>

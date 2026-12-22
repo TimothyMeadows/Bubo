@@ -15,6 +15,12 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
     FileIdentity Terms, FileIdentity Wav, FileIdentity Authorization, FileIdentity Map, Audio2FaceMap Mapping,
     Clock Clock, Tick PlayableStart, Tick PlayableEnd, int MaximumAttempts);
 
+public enum Audio2FacePacketKind { Open, Frames, Complete }
+
+public sealed record Audio2FaceLiveWorker(DecodedWave PlayableAudio, int ProviderSampleCount,
+    string PacketDirectory, Task Completion,
+    Func<Audio2FacePacketKind, int, CancellationToken, Task<byte[]?>> ReadPacket);
+
 public interface IPerformanceSpeech
 {
     void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
@@ -22,4 +28,7 @@ public interface IPerformanceSpeech
 
     Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation);
+
+    Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+        CancellationToken cancellation) => throw new PlatformNotSupportedException("Incremental Audio2Face is unavailable.");
 }

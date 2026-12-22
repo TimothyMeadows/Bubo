@@ -164,7 +164,8 @@ public sealed partial class NativePerformanceDirectoryMover : IPerformanceDirect
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    internal static FileStream OpenPhysicalReadFile(string source, Action<string>? beforePhysicalOpen = null)
+    internal static FileStream OpenPhysicalReadFile(string source, Action<string>? beforePhysicalOpen = null,
+        bool requireSingleLink = false)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -173,7 +174,8 @@ public sealed partial class NativePerformanceDirectoryMover : IPerformanceDirect
             var handle = OpenWindowsChild(parents.Source, Path.GetFileName(source), WindowsOpen.ReadFile);
             try
             {
-                if (!GetFileInformationByHandle(handle, out var info) || (info.Attributes & 0x410) != 0)
+                if (!GetFileInformationByHandle(handle, out var info) || (info.Attributes & 0x410) != 0
+                    || requireSingleLink && info.Links != 1)
                     throw new IOException("The input must be a physical Windows file without reparse points.");
                 return new FileStream(handle, FileAccess.Read);
             }
@@ -189,7 +191,8 @@ public sealed partial class NativePerformanceDirectoryMover : IPerformanceDirect
         var file = new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);
         try
         {
-            if ((LinuxStat(file, "", 0x1000 /* AT_EMPTY_PATH */).Mode & 0xf000) != 0x8000)
+            var info = LinuxStat(file, "", 0x1000 /* AT_EMPTY_PATH */);
+            if ((info.Mode & 0xf000) != 0x8000 || requireSingleLink && info.LinkCount != 1)
                 throw new IOException("The input must be a physical regular Linux file.");
             return new FileStream(file, FileAccess.Read);
         }
