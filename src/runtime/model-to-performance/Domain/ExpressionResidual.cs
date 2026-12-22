@@ -48,7 +48,7 @@ public static partial class Mixer
                 throw new InvalidOperationException("The declared speech closure signal must support the selected threshold above calibrated neutral.");
             // Avoid turning the float precision of the delivered weight into a
             // large discontinuity in the residual mask near calibrated neutral.
-            if (rule.ClosureThreshold < MinimumClosureThreshold(closure.Neutral))
+            if (!HasMinimumClosureSpan(closure.Neutral, rule.ClosureThreshold))
                 throw new InvalidOperationException("The speech closure threshold must be at least 0.001 above calibrated neutral.");
             if (!sources.TryGetValue(rule.ExpressionSource, out var expression)
                 || !expression.Channels.TryGetValue(rule.Channel, out var expressionTrack))
@@ -62,19 +62,25 @@ public static partial class Mixer
         return result;
     }
 
-    static double MinimumClosureThreshold(double neutral)
+    static bool HasMinimumClosureSpan(double neutral, double threshold)
     {
-        // Preserve the complete round-trip decimal neutral before adding 0.001 and rounding once.
+        // Compare the round-trip decimal values without rounding their difference back to a double.
+        var (baseValue, basePlaces) = RoundTripDecimal(neutral);
+        var (limitValue, limitPlaces) = RoundTripDecimal(threshold);
+        var scale = Math.Max(MinimumClosureDecimalPlaces, Math.Max(basePlaces, limitPlaces));
+        var difference = limitValue * BigInteger.Pow(10, scale - limitPlaces) - baseValue * BigInteger.Pow(10, scale - basePlaces);
+        return difference >= BigInteger.Pow(10, scale - MinimumClosureDecimalPlaces);
+    }
+
+    static (BigInteger Value, int DecimalPlaces) RoundTripDecimal(double value)
+    {
         var culture = CultureInfo.InvariantCulture;
-        var scientific = neutral.ToString("R", culture).Split('E');
+        var scientific = value.ToString("R", culture).Split('E');
         var exponent = scientific.Length == 1 ? 0 : int.Parse(scientific[1], culture);
         var significand = scientific[0].Split('.');
         var fraction = significand.Length == 1 ? string.Empty : significand[1];
         var decimalPlaces = fraction.Length - exponent;
-        var scale = Math.Max(MinimumClosureDecimalPlaces, decimalPlaces);
-        var exact = BigInteger.Parse(significand[0] + fraction, culture);
-        var minimum = exact * BigInteger.Pow(10, scale - decimalPlaces) + BigInteger.Pow(10, scale - MinimumClosureDecimalPlaces);
-        return double.Parse(minimum.ToString(culture) + "e-" + scale.ToString(culture), culture);
+        return (BigInteger.Parse(significand[0] + fraction, culture), decimalPlaces);
     }
 
     static bool UnsignedShape(RigChannel channel, string region) => channel.Region == region
