@@ -35,6 +35,13 @@ void Reject(Action action, string name)
 }
 
 static Tick At(long value) => new(value);
+if (args is ["--audio2face-native-wide", var packetRoot])
+{
+    Audio2FaceStreamTests.RunNativeWide(Path.GetFullPath(packetRoot), Check);
+    Console.WriteLine($"PASS: {assertions} assertions on actual native Audio2Face wide packets.");
+    return 0;
+}
+
 var clock = new Clock(24_000, At(96_000));
 var film = new FrameRate(60, 1);
 Check(Timeline.Samples(clock, film).SequenceEqual(Enumerable.Range(0, 241).Select(frame => frame * 400L)), "four seconds at 60 Hz includes the terminal sample");

@@ -168,11 +168,15 @@ void test_packets(const std::filesystem::path& root) {
         wide.push_back({0, "weight" + std::to_string(index)});
     constexpr auto prefixCount = kMaxValues / kMaxWeights - kMaxBatchFrames;
     constexpr auto oversizedCount = kMaxBatchFrames + 1;
-    constexpr auto wideSamples = static_cast<std::uint32_t>((prefixCount + oversizedCount) * 133);
+    constexpr auto wideRate = 48000u, wideInterval = wideRate / 60;
+    constexpr auto admittedCount = prefixCount + kMaxBatchFrames;
+    constexpr auto wideSamples = static_cast<std::uint32_t>(admittedCount * wideInterval);
     std::vector<Frame> wideFrames;
-    for (std::int64_t start = 0; start < wideSamples; start += 133)
-        wideFrames.push_back({start, start + 133, std::vector<float>(kMaxWeights, .5f)});
-    StreamPackets bounded(root / "bounded", rate, 60, 1, wideSamples, wide);
+    for (std::size_t index = 0; index < prefixCount + oversizedCount; ++index) {
+        const auto start = static_cast<std::int64_t>(index) * wideInterval;
+        wideFrames.push_back({start, start + wideInterval, std::vector<float>(kMaxWeights, .5f)});
+    }
+    StreamPackets bounded(root / "bounded", wideRate, 60, 1, wideSamples, wide);
     const auto remaining = std::span(wideFrames).subspan(prefixCount);
     bounded.emit(wideSamples, std::span(wideFrames).first(prefixCount));
     require(remaining.size() == 257, "The fixture must exceed the session value cap by one frame");
@@ -182,6 +186,10 @@ void test_packets(const std::filesystem::path& root) {
     bounded.emit(wideSamples, remaining.first(kMaxBatchFrames));
     require(std::filesystem::file_size(lastBatch) == 20 + kMaxBatchFrames * (16 + 4 * kMaxWeights),
         "The otherwise identical 256-frame batch must fit the session value cap");
+    bounded.complete(wideSamples, admittedCount);
+    std::string wideComplete = "BUBOAFC1";
+    for (const auto word : {8u, static_cast<std::uint32_t>(admittedCount), wideSamples}) append_le(wideComplete, word);
+    expect_packet(root / "bounded/complete.bin", wideComplete);
 }
 }
 

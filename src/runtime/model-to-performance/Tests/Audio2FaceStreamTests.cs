@@ -1,9 +1,64 @@
+using System.Buffers.Binary;
 using System.Text;
 using Bubo.Performance.Domain;
 
 static class Audio2FaceStreamTests
 {
     readonly record struct Frame(long Start, long Next, float Tongue, float Jaw, float Unmapped = 0);
+
+    // packetRoot is the bounded/ result from the standalone C++ packet fixture.
+    public static void RunNativeWide(string packetRoot, Action<bool, string> check)
+    {
+        const int width = 512, admittedFrames = 1953, rate = 48_000, interval = rate / 60;
+        const int samples = admittedFrames * interval, lastBatch = 7, batchHeaderBytes = 20, frameBytes = 16 + 4 * width;
+        var map = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "weight0", "jaw", 0)]);
+        using var open = File.OpenRead(Path.Combine(packetRoot, "open.bin"));
+        var decoder = Audio2FaceStreamDecoder.Open(open, new Clock(rate, new Tick(samples)), rate, samples, map);
+        check(decoder.FrameRate == new FrameRate(60, 1) && decoder.UnmappedNames.Count == width - 1,
+            "the managed decoder opens the actual wide native solver layout at exact 60 Hz");
+        int[] counts = [256, 256, 256, 256, 256, 256, 161, 256];
+        var callbackCount = 0;
+        var extra = new byte[batchHeaderBytes + frameBytes];
+        for (var sequence = 0; sequence < counts.Length; sequence++)
+        {
+            using var packet = File.OpenRead(Path.Combine(packetRoot, $"frames-{sequence:D8}.bin"));
+            var batch = decoder.ReadBatch(packet);
+            check(batch.Sequence == sequence && batch.CallbackCount == counts[sequence]
+                && batch.AcceptedSourceSamples == samples && batch.AcceptedAtMaster == new Tick(samples)
+                && batch.Frames.Count == counts[sequence]
+                && batch.Frames.Select((frame, index) =>
+                    frame.Tick == new Tick((callbackCount + index) * interval)
+                    && frame.Values.Span.Length == 1 && frame.Values.Span[0] == .5f).All(exact => exact),
+                $"native wide batch {sequence} satisfies managed cadence, timeline and mapped weight");
+            callbackCount += batch.CallbackCount;
+            if (sequence != lastBatch) continue;
+
+            // Extend only the final native callback by one legal padding interval while keeping the packet size legal.
+            packet.Seek(-frameBytes, SeekOrigin.End);
+            packet.ReadExactly(extra.AsSpan(batchHeaderBytes));
+        }
+        "BUBOAFB1"u8.CopyTo(extra);
+        BinaryPrimitives.WriteInt32LittleEndian(extra.AsSpan(8), lastBatch + 1);
+        BinaryPrimitives.WriteInt32LittleEndian(extra.AsSpan(12), samples);
+        BinaryPrimitives.WriteInt32LittleEndian(extra.AsSpan(16), 1);
+        BinaryPrimitives.WriteInt64LittleEndian(extra.AsSpan(batchHeaderBytes), samples);
+        BinaryPrimitives.WriteInt64LittleEndian(extra.AsSpan(batchHeaderBytes + 8), samples + interval);
+        using var overCap = new MemoryStream(extra, writable: false);
+        var rejectedValueBudget = false;
+        try { decoder.ReadBatch(overCap); }
+        catch (InvalidOperationException error) when (
+            error.Message == "Audio2Face callback count exceeds its admitted frame or value budget.")
+        {
+            rejectedValueBudget = true;
+        }
+        check(rejectedValueBudget, "one extra otherwise valid wide native callback exceeds the managed aggregate value budget");
+        using var complete = File.OpenRead(Path.Combine(packetRoot, "complete.bin"));
+        var end = decoder.Complete(complete);
+        check(decoder.IsComplete && callbackCount == admittedFrames && end.CallbackCount == admittedFrames
+            && end.BatchCount == counts.Length && end.FirstCallback == 0 && end.FinalCallbackEnd == samples
+            && end.CoveredMasterEnd == new Tick(samples) && end.TerminalFrame?.Tick == new Tick(samples),
+            "the exact native wide sequence reaches the full playable endpoint after the rejected overflow");
+    }
 
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
