@@ -9,6 +9,10 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 internal static class GnmDispatchFixtures
 {
     const string MediaState = ".hephaera/.cache/local-media/shared-state";
+    const string ClosurePolicy = "inputs/guardian-closure-policy.json";
+    const string ClosureReservation = "reservation-fixture.txt";
+    const string FinalValidationReached = "final-validation-fixture.txt";
+    const string FinalValidationRelease = "release-validation-fixture.txt";
     static readonly string Build = new('b', 64);
     static readonly Clock Clock = new(1_000, new Tick(100));
     static readonly GnmBinding[] Bindings = [new("eyes_closed_l", "blink.left", -0.2)];
@@ -263,6 +267,35 @@ internal static class GnmDispatchFixtures
         var worker = new GnmPerformanceWorker(new Workspace(root, host), host, new AuditedResources(root, Build));
         check(worker.VerifyInstallation(install, "poses", default).Length == files.Length,
             "GNM exact closed installation inventory verifies without executing a fixture tool");
+        var held = Path.Combine(root, files[0].Path);
+        var initialBytes = File.ReadAllBytes(held);
+        foreach (var replaceWithDirectory in new[] { false, true })
+        {
+            var changed = false;
+            var observed = new HashObservingWorkspace(root, host, file =>
+            {
+                if (file != files[^1].Path || changed) return;
+                File.Delete(held);
+                if (replaceWithDirectory) Directory.CreateDirectory(held);
+                changed = true;
+            });
+            var missing = new GnmPerformanceWorker(observed, host, new AuditedResources(root, Build));
+            try
+            {
+                var expected = replaceWithDirectory ? "unexpected entry or entry kind" : "missing an expected entry";
+                InvalidOperationException? failure = null;
+                try { _ = missing.VerifyInstallation(install, "poses", default); }
+                catch (InvalidOperationException error) { failure = error; }
+                check(changed && failure?.Message.Contains(expected, StringComparison.Ordinal) == true,
+                    "GNM compares all previously hashed installation members against the final directory and entry kinds: " + expected);
+            }
+            finally
+            {
+                if (Directory.Exists(held)) Directory.Delete(held);
+                File.WriteAllBytes(held, initialBytes);
+            }
+        }
+        await TestProductionReservationWiring(root, host, install, check);
         var guardian = new GpuProcessSpec(Path.Combine(root, files[0].Path), [], root, Path.Combine(root, "state/worker.log"),
             host.TimeoutSeconds, host.MaxLogBytes, host.MaxPrivateBytes,
             Inputs: [.. files.Select(file => new GpuInputIdentity(file.Path, file.Sha256)), new(policy.Path, policy.Sha256)])
@@ -325,6 +358,116 @@ internal static class GnmDispatchFixtures
         }
     }
 
+    static async Task TestProductionReservationWiring(string root, HostExecutionContext host, GnmInstallation installation, Action<bool, string> check)
+    {
+        var resourceRoot = Path.Combine(root, "guardian-bundle-fixture");
+        var scripts = new[] { "bootstrap.py", "worker.py", "native.py", "track.py" }.ToDictionary(
+            name => "resources/model-to-performance/providers/gnm/" + name,
+            name => Write(resourceRoot, "resources/model-to-performance/providers/gnm/" + name, new { fixture = name }).Sha256);
+        var catalog = Write(resourceRoot, "resources/catalog.json", new { schemaVersion = 1, files = scripts });
+        var clock = new ReservationClock();
+        var workspace = new HashObservingWorkspace(root, host, file =>
+        {
+            if (file == installation.Models.HeadBasis.Path) clock.SlowValidation();
+        });
+        var worker = new GnmPerformanceWorker(workspace, host, new AuditedResources(resourceRoot, catalog.Sha256));
+        const string attempt = "state/production-guardian-fixture";
+        var selection = new GnmRequest("gnm-head", installation.Notices, installation.Notices, installation.Notices, installation.Notices);
+        var producer = new GnmProducer("fixture", attempt, PerformanceService.GnmSourceRevision, "fixture", selection,
+            new Dictionary<string, FileIdentity>(), []);
+        var expires = DateTimeOffset.UtcNow.AddMinutes(1);
+        var input = new GnmNativeInput(attempt, "poses", selection, installation, new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose),
+            [], producer, "{}"u8.ToArray(), expires);
+        var runner = new ReservationProbe(host, clock, installation.ToolRoot, expires);
+        var reservations = 0;
+        var result = await worker.GenerateOwned(input, token =>
+        {
+            token.ThrowIfCancellationRequested();
+            reservations++;
+            return Task.CompletedTask;
+        }, runner, default);
+        check(reservations == 1 && runner.CallbackDuration == TimeSpan.Zero && clock.Elapsed == TimeSpan.FromSeconds(124),
+            "Production GNM wiring leaves four controlled 31-second validations outside the original 30-second handshake");
+        check(result.Track.Sha256 == Workspace.Hash(Path.Combine(root, result.Track.Path))
+            && result.Evidence.Sha256 == Workspace.Hash(Path.Combine(root, result.Evidence.Path)),
+            "The production worker still returns observed exact owned output identities after validation and retirement");
+    }
+
+    sealed class HashObservingWorkspace(string root, HostExecutionContext host, Action<string> afterHash) : Workspace(root, host)
+    {
+        public override string HashProjectFile(string path)
+        {
+            var digest = base.HashProjectFile(path);
+            afterHash(path);
+            return digest;
+        }
+    }
+
+    sealed class ReservationClock : TimeProvider
+    {
+        public TimeSpan Elapsed { get; private set; }
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch + Elapsed;
+        public void SlowValidation() => Elapsed += TimeSpan.FromSeconds(31);
+    }
+
+    sealed class ReservationProbe(HostExecutionContext host, ReservationClock clock, string toolRoot, DateTimeOffset expires) : INativeProcess
+    {
+        public TimeSpan CallbackDuration { get; private set; }
+
+        public Task Run(string executable, IEnumerable<string> args, string cwd, string log, int seconds,
+            CancellationToken cancellation = default, long maximumLogBytes = 16_777_216, IReadOnlyDictionary<string, string>? environment = null)
+            => throw new InvalidOperationException("GNM can only run under its guardian.");
+
+        public async Task RunGpu(GpuProcessSpec spec, CancellationToken cancellation = default,
+            Func<CancellationToken, Task>? beforeStart = null)
+        {
+            if (spec.ClosedToolRoot != toolRoot || spec.AuthorityExpiresAt != expires || beforeStart is null)
+                throw new InvalidOperationException("GNM production did not pass the exact tool tree, authority and callback to the guardian.");
+            _ = GpuGuardian.VerifyClosedToolInputs(host, spec, cancellation);
+            clock.SlowValidation();
+            var start = clock.GetUtcNow();
+            await beforeStart(cancellation);
+            CallbackDuration = clock.GetUtcNow() - start;
+            if (CallbackDuration >= TimeSpan.FromSeconds(30))
+                throw new TimeoutException("GNM exceeded the guardian's 30-second reservation window.");
+            _ = GpuGuardian.VerifyClosedToolInputs(host, spec, cancellation);
+            clock.SlowValidation();
+            foreach (var name in new[] { "worker-track.json", "worker-evidence.json" })
+                File.WriteAllText(Path.Combine(spec.WorkingDirectory, name), "{}");
+        }
+    }
+
+    internal static Task<int> ServeClosureGuardian(string[] arguments)
+    {
+        var contextOption = Array.IndexOf(arguments, "--host-context");
+        if (contextOption < 0 || contextOption + 1 >= arguments.Length)
+            return Audio2FaceOfflineGuardianFixture.ServeGuardian(arguments);
+        var context = arguments[contextOption + 1];
+        var state = Path.GetDirectoryName(context)?.Replace('\\', '/');
+        if (state is not ("guardian-closure/cancel-in-final-validation" or "guardian-closure/expire-in-final-validation"))
+            return Audio2FaceOfflineGuardianFixture.ServeGuardian(arguments);
+
+        var policy = Path.GetFullPath(ClosurePolicy);
+        var reservation = Path.GetFullPath(Path.Combine(state, ClosureReservation));
+        var validation = Path.GetFullPath(Path.Combine(state, FinalValidationReached));
+        var release = Path.GetFullPath(Path.Combine(state, FinalValidationRelease));
+        var observed = 0;
+        return GpuGuardian.Serve(arguments, path =>
+        {
+            if (path == policy && File.Exists(reservation) && Interlocked.Exchange(ref observed, 1) == 0)
+            {
+                File.WriteAllText(validation, "post-reservation registered policy validation");
+                var waiting = System.Diagnostics.Stopwatch.StartNew();
+                while (!File.Exists(release))
+                {
+                    if (waiting.Elapsed > TimeSpan.FromSeconds(18)) throw new TimeoutException("The fixture did not release the guarded policy read.");
+                    Thread.Sleep(10);
+                }
+            }
+            return File.OpenRead(path);
+        }, TimeProvider.System);
+    }
+
     static async Task TestGuardianLaunchClosure(string root, Action<bool, string> check)
     {
         var executable = Environment.ProcessPath;
@@ -349,8 +492,9 @@ internal static class GnmDispatchFixtures
         var inventory = Directory.EnumerateFiles(toolDirectory).Select(file => new GpuInputIdentity(
             Path.GetRelativePath(root, file).Replace('\\', '/'), Workspace.Hash(file))).ToArray();
         var installedSha = Workspace.Hash(installed);
-        var policy = Write(root, "inputs/guardian-closure-policy.json", new { fixture = true });
-        foreach (var scenario in new[] { "exact", "extra-after-reservation", "changed-after-reservation" })
+        var policy = Write(root, ClosurePolicy, new { fixture = true });
+        foreach (var scenario in new[] { "exact", "extra-after-reservation", "changed-after-reservation",
+            "cancel-before-reservation", "expire-before-reservation", "cancel-in-final-validation", "expire-in-final-validation" })
         {
             var state = "guardian-closure/" + scenario;
             Directory.CreateDirectory(Path.Combine(root, state));
@@ -367,21 +511,57 @@ internal static class GnmDispatchFixtures
             var host = HostExecutionContext.Load(root, context.Path);
             var marker = Path.Combine(root, state, "launched.txt");
             var extra = Path.Combine(toolDirectory, "new-cache.py");
+            var beforeReservation = scenario.EndsWith("-before-reservation", StringComparison.Ordinal);
+            var finalValidation = scenario.EndsWith("-in-final-validation", StringComparison.Ordinal);
+            var expire = scenario.StartsWith("expire-", StringComparison.Ordinal);
+            var expires = DateTimeOffset.UtcNow.AddSeconds(expire ? 8 : 60);
+            var validation = Path.Combine(root, state, FinalValidationReached);
             var spec = new GpuProcessSpec(installed, ["--gnm-closed-tool-fixture", marker], Path.Combine(root, state),
                 Path.Combine(root, state, "worker.log"), host.TimeoutSeconds, host.MaxLogBytes, null,
                 Inputs: inventory, MaximumWaitSeconds: 10)
-            { ClosedToolRoot = toolRoot, AuthorityExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1) };
+            { ClosedToolRoot = toolRoot, AuthorityExpiresAt = expires };
             var reservations = 0;
             using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-            Task Run() => new HostNativeProcess(host, new NativeProcess()).RunGpu(spec, safety.Token, token =>
+            using var interrupt = CancellationTokenSource.CreateLinkedTokenSource(safety.Token);
+            Task Run() => new HostNativeProcess(host, new NativeProcess()).RunGpu(spec, interrupt.Token, token =>
             {
                 token.ThrowIfCancellationRequested();
                 reservations++;
+                if (finalValidation) File.WriteAllText(Path.Combine(root, state, ClosureReservation), "reserved");
                 if (scenario == "extra-after-reservation") File.WriteAllText(extra, "unlisted fixture cache");
                 if (scenario == "changed-after-reservation") File.AppendAllText(notice, " changed");
                 return Task.CompletedTask;
             });
-            if (scenario == "exact")
+            var guardianRoot = Path.Combine(root, state, "gpu-guardian");
+            if (beforeReservation)
+            {
+                using var lease = await GpuLease.Acquire(10, safety.Token);
+                var operation = Run();
+                await GnmOwnedProcessFixture.WaitFor(() => Directory.Exists(guardianRoot)
+                    && Directory.EnumerateFiles(guardianRoot, "job.json", SearchOption.AllDirectories).Any(), operation, safety.Token);
+                if (!expire) interrupt.Cancel();
+                await Interrupted(operation);
+                check(reservations == 0 && !File.Exists(marker), "Queued GNM cancellation or expiry leaves no reservation or worker: " + scenario);
+            }
+            else if (finalValidation)
+            {
+                var operation = Run();
+                try
+                {
+                    await GnmOwnedProcessFixture.WaitFor(() => File.Exists(validation), operation, safety.Token);
+                    check(reservations == 1 && !File.Exists(marker), "GNM reached exact post-reservation validation before launch: " + scenario);
+                    if (expire)
+                    {
+                        var remaining = expires - DateTimeOffset.UtcNow;
+                        if (remaining >= TimeSpan.Zero) await Task.Delay(remaining + TimeSpan.FromMilliseconds(100), safety.Token);
+                    }
+                    else interrupt.Cancel();
+                }
+                finally { File.WriteAllText(Path.Combine(root, state, FinalValidationRelease), "continue"); }
+                await Interrupted(operation);
+                check(reservations == 1 && !File.Exists(marker), "GNM invalidation denies native launch after one original reservation: " + scenario);
+            }
+            else if (scenario == "exact")
             {
                 await Run();
                 check(reservations == 1 && File.ReadAllText(marker) == "launched", "The real guardian launches its exact closed CPU tool after reservation");
@@ -396,12 +576,24 @@ internal static class GnmDispatchFixtures
                     "The real guardian observes the changed tool closure: " + scenario);
                 check(reservations == 1 && !File.Exists(marker), "The real guardian rechecks the closed tool tree after reservation before native launch: " + scenario);
             }
-            var result = Directory.EnumerateFiles(Path.Combine(root, state, "gpu-guardian"), "result.json", SearchOption.AllDirectories).Single();
+            var result = Directory.EnumerateFiles(guardianRoot, "result.json", SearchOption.AllDirectories).Single();
             var outcome = JsonSerializer.Deserialize<GpuGuardianOutcome>(File.ReadAllBytes(result), Workspace.Json)!;
             check(outcome.NativeRetired && outcome.Status == (scenario == "exact" ? "succeeded" : "failed"),
                 "The real guardian retains a retired, measured closure outcome: " + scenario);
+            if (beforeReservation || finalValidation)
+            {
+                using var available = await GpuLease.Acquire(4, safety.Token);
+                check(!safety.IsCancellationRequested, "The guardian relinquishes its lease after closed GNM authorization interruption: " + scenario);
+            }
             File.Delete(extra);
             File.WriteAllText(notice, "original fixture notice");
+
+            static async Task Interrupted(Task operation)
+            {
+                try { await operation; }
+                catch (Exception error) when (error is OperationCanceledException or InvalidOperationException) { return; }
+                throw new InvalidOperationException("The interrupted guardian unexpectedly ran its tool.");
+            }
         }
     }
 

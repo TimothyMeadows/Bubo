@@ -21,6 +21,12 @@ public sealed class GnmPerformanceWorker(Workspace workspace, HostExecutionConte
         var runner = new HostNativeProcess(host, new NativeProcess());
         if (host.MaxPrivateBytes is null || !runner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("GNM requires a finite enforceable committed-memory ceiling.");
+        return await GenerateOwned(input, reserve, runner, cancellation);
+    }
+
+    internal async Task<GnmWorkerResult> GenerateOwned(GnmNativeInput input, Func<CancellationToken, Task> reserve,
+        INativeProcess runner, CancellationToken cancellation)
+    {
         var install = input.Installation;
         var toolRoot = VerifyToolRoot(install);
         if (Within(input.Attempt, toolRoot) || Within(toolRoot, input.Attempt)

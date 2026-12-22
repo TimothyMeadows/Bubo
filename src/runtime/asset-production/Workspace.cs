@@ -59,7 +59,7 @@ public class Workspace(string root, HostExecutionContext? hostContext = null) : 
         }
         return Hash(absolutePath);
     }
-    public string HashProjectFile(string path) => Hash(Resolve(path));
+    public virtual string HashProjectFile(string path) => Hash(Resolve(path));
     public static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true, PropertyNameCaseInsensitive = true };
     public void Save<T>(string path, T value)
     {

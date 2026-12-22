@@ -30,14 +30,28 @@ internal static class ClosedToolInventory
                 || workspace.HashProjectFile(file.Path) != file.Sha256)
                 throw new InvalidOperationException("The installed tool closure differs from its exact inventory or size bound.");
         }
+        var remainingFiles = new HashSet<string>(files, paths);
+        var remainingDirectories = new HashSet<string>(directories, paths);
+        remainingDirectories.Remove(root);
         foreach (var folder in directories)
-        foreach (var item in Directory.EnumerateFileSystemEntries(workspace.Resolve(folder)))
         {
             cancellation.ThrowIfCancellationRequested();
-            var path = workspace.Relative(item);
-            if (!files.Contains(path) && !directories.Contains(path))
-                throw new InvalidOperationException("The installed tool closure contains an unexpected entry.");
+            var directory = workspace.Resolve(folder);
+            if (!Directory.Exists(directory))
+                throw new InvalidOperationException("The installed tool closure is missing an expected directory.");
+            foreach (var item in Directory.EnumerateFileSystemEntries(directory))
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var path = workspace.Relative(item);
+                var attributes = File.GetAttributes(item);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException("The installed tool closure contains an unexpected linked entry.");
+                var seen = (attributes & FileAttributes.Directory) != 0 ? remainingDirectories.Remove(path) : remainingFiles.Remove(path);
+                if (!seen) throw new InvalidOperationException("The installed tool closure contains an unexpected entry or entry kind.");
+            }
         }
+        if (remainingFiles.Count != 0 || remainingDirectories.Count != 0)
+            throw new InvalidOperationException("The installed tool closure is missing an expected entry.");
         return directories;
     }
 

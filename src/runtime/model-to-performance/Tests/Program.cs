@@ -3,7 +3,7 @@ using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
 
 if (args is ["gpu-guardian", "run", ..])
-    return await Audio2FaceOfflineGuardianFixture.ServeGuardian(args[2..]);
+    return await GnmDispatchFixtures.ServeClosureGuardian(args[2..]);
 if (Audio2FaceOfflineGuardianFixture.IsWorker)
     return Audio2FaceOfflineGuardianFixture.Worker(args);
 if (args is ["--gnm-process-fixture", var processMarker])
