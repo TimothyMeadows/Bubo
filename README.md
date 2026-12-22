@@ -43,6 +43,28 @@ Explicit [model-to-action v2](resources/model-to-action/README.md) binds actual 
 
 Optional [model-to-performance](resources/model-to-performance/README.md) composes facial controls against an exact rig and timeline, bakes editable source with Blender 4.5 LTS, and independently verifies the exported GLB. Baked playback uses separate game audio and requires only the selected engine. Check the live performance capability for installed provider options.
 
+The Babylon.js and Phaser browser fixture uses a two-second, 24 kHz unvoiced Blender export with split-primitive morphs, a local jaw rotation and a separate `ForgeIdle` body clip. The reference producer is Hephaera `c25b2bcfbb9ea5b1b170b560e90d00c3d6d27083` with its Bubo #64 pin `6f57154fc3638838e7c469ca442045879865f4d4` and Blender 4.5.18 LTS. In a disposable Hephaera source checkout at that revision, build the pinned runtime and generate both installed fixtures.
+
+```bash
+git submodule update --init --checkout runtime/bubo
+bash commands/build-bubo-runtime.sh Release
+python3 tests/test-performance-installed.py --evidence .local/browser-fixture \
+  --blender /absolute/path/to/blender
+node -p 'require("./.local/browser-fixture/summary.json").results.clone.blender.package'
+```
+
+The report's `results.clone.blender.package.path` is relative to the generated clone project at `.local/browser-fixture/run-*/c/`. Its parent directory is `PORTABLE`. It contains `package.json`, `bindings.json` and `performance.glb`. Pass `results.clone.blender.package.sha256` as `PACKAGE_SHA256`. It comes from the verified producer receipt, which also retains it as `package.sha256` in the fixture version's `bake-receipt.json`. The reference run's package SHA-256 is `7c2235303f2b1e5437af29184e1c9503bb10884f9fe388d0befed5d969c40b69`. For a fresh run use that run's verified receipt.
+
+From Bubo, run the fixture using existing local Babylon.js core and glTF loader 9.40.0, Phaser 3.90.0, Playwright Core and a Chromium-based browser.
+
+```bash
+node tests/test-performance-web-browser.mjs \
+  PORTABLE PACKAGE_SHA256 BABYLON_NODE_MODULES PHASER_PACKAGE \
+  PLAYWRIGHT_NODE_MODULES BROWSER_EXECUTABLE NEW_EVIDENCE_DIRECTORY both
+```
+
+The last argument also accepts `babylon` or `phaser`. Both paths check the trusted unvoiced manifest before opening its bounded dependencies. Babylon.js renders two independent actors and measures split morphs, local jaw rotation and the body-owned hammer. Phaser presents a separate test atlas in Canvas and must restore neutral when interrupted during a visible wink. For each engine the report records decoded-audio source offsets and stops, advancing samples, retained pose against the actual audio clock at pause, seek and interruption, renderer and source identities. The evidence directory retains the three source package files, exact fixture and receiver modules, diagnostic audio and rendered captures. Run the focused byte-limit and shutdown tests with `node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs`. Speech articulation requires an independently qualified spoken fixture.
+
 Workflows are `proof-to-model`, `model-to-animation`, `model-to-action`, `blender-inspection`, `media`, dimension-driven `floor-plan-to-model` design/construction/export and `schematic-to-model` design, independent parts, mechanical assembly, sampled readiness and portable export. `capabilities --api-version 2` advertises the supported API/backends and exact build/resource identities without a host project. API v2 results are JSON on stdout; logs are on stderr and bounded task-local files. The result's `data` contains workflow status data; exported motion/action package formats use their new Hephaera identities. API 1 is rejected; existing historical packages and approvals are not silently relabeled.
 
 The host-context contract is implemented in `src/Bubo.Host/` and exercised by its executable tests. Its `bubo-host-context/v1` object contains the absolute project root and task, declared state/staging/tool/input/output roots, selected pipeline/engine and policy fingerprints, hash-bound rights/consent/review/input references, explicit existing native executable hashes, finite process budgets, and provisioning/promotion permissions. Permissions default false. References and input-only roots remain read-only; paths cannot escape or traverse Git metadata, aliases or reparse points. These cooperative checks and native process ownership are not an OS sandbox.
