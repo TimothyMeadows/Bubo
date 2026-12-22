@@ -69,6 +69,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     {
         if (input.Conditioning is not null)
             throw new InvalidOperationException("Internal Audio2Emotion conditioning is only available for offline speech.");
+        if (input.Installation.Profile != "regression")
+            throw new InvalidOperationException("Incremental speech requires the registered Audio2Face regression profile.");
         var admission = AdmitSpeech(input, revalidate, cancellation);
         input = admission.Input;
         var prepared = Prepare(admission, keepPlayableAudio: true, cancellation);
@@ -93,6 +95,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 
     NativeSpeechAdmission AdmitSpeech(SpeechNativeInput input, Action? additional, CancellationToken cancellation)
     {
+        if (input.Conditioning is not null && additional is null)
+            throw new InvalidOperationException("Internal conditioning requires current offline authorization.");
         _ = host.RegisteredReferenceByteLimit(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes);
         var scope = ScopeSpeech(input, cancellation);
         scope.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
@@ -124,8 +128,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             throw new InvalidOperationException("Audio2Emotion conditioning requires its own closed tool directory.");
         var closure = AdmitInstallation(install, cancellation, incremental: keepPlayableAudio);
         if (input.Conditioning is not null)
-            closure = [.. closure, .. VerifyConditioning(input, cancellation,
-                revalidate ?? throw new InvalidOperationException("Internal conditioning requires current offline authorization."))];
+            closure = [.. closure, .. VerifyConditioning(input, cancellation, Revalidate)];
         if (Overlap(input.Attempt, install.ToolRoot))
             throw new InvalidOperationException("The private Audio2Face attempt overlaps the selected installation.");
         if (Overlap(input.Wav.Path, install.ToolRoot) || Overlap(input.Wav.Path, input.Attempt))
