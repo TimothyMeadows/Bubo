@@ -60,7 +60,7 @@ public class Workspace(string root, HostExecutionContext? hostContext = null) : 
         }
         return Hash(absolutePath);
     }
-    public string HashProjectFile(string path) => Hash(Resolve(path));
+    public virtual string HashProjectFile(string path) => Hash(Resolve(path));
     internal virtual (string Sha256, NativeFileCustody.FileStamp Stamp) HashClosedToolFile(
         string path, long maximumBytes, CancellationToken cancellation)
     {

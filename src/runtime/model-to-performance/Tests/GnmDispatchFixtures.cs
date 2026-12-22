@@ -696,7 +696,7 @@ internal static class GnmDispatchFixtures
                 "The real guardian retains a retired, measured closure outcome: " + scenario);
             if (beforeReservation || finalValidation)
             {
-                check(IsAuthorityInterruption(outcome.Error) && !safety.IsCancellationRequested
+                check(IsAuthorityInterruption(outcome.Error, expire) && !safety.IsCancellationRequested
                     && (expire ? !interrupt.IsCancellationRequested && DateTimeOffset.UtcNow >= expires
                         : interrupt.IsCancellationRequested && DateTimeOffset.UtcNow < expires)
                     && reservations == (beforeReservation ? 0 : 1),
@@ -712,13 +712,13 @@ internal static class GnmDispatchFixtures
                 try { await operation; }
                 catch (OperationCanceledException) when (!expire && interrupt.IsCancellationRequested && !safety.IsCancellationRequested) { return; }
                 catch (InvalidOperationException error) when (expire && error.Message.StartsWith(failurePrefix, StringComparison.Ordinal)
-                    && IsAuthorityInterruption(error.Message[failurePrefix.Length..])) { return; }
+                    && IsAuthorityInterruption(error.Message[failurePrefix.Length..], expire)) { return; }
                 throw new InvalidOperationException("The interrupted guardian unexpectedly ran its tool.");
             }
         }
 
-        static bool IsAuthorityInterruption(string? error) =>
-            error is "The operation was canceled." or "A task was canceled." or "GPU launch authority expired";
+        static bool IsAuthorityInterruption(string? error, bool expired) =>
+            error is "The operation was canceled." or "A task was canceled." || (expired && error == "GPU launch authority expired");
     }
 
     static async Task RegistrationChecks(string root, GnmInstallation installation, FileIdentity policy, Action<bool, string> check)
