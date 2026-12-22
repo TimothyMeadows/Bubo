@@ -384,6 +384,8 @@ def provider_authority(root, case, selection, context, installation):
     speech = case == "speech"
     source = selection["wav" if speech else "source"]
     require_provider_reference(context, source, "input")
+    if speech:
+        require_provider_reference(context, selection["map"], "input")
     grant, grant_expires = authority(selection["authorization"], "consent" if case == "capture" else "rights")
     terms, terms_expire = authority(selection["terms"], "rights")
     scope = {"speech": "speech-analysis", "poses": "gnm-pose", "capture": "gnm-capture"}[case]
@@ -421,11 +423,11 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
 
     grant = verify_authority() if context is not None else None
     source = selection if speech else document(root, selection["source"], 1_048_576)[0]
-    if check_claim:
-        check_claim(source)
     def verify_private_read():
         if check_claim:
             check_claim(source)
+        if not speech:
+            document(root, selection["source"], 1_048_576)
         verify_authority()
 
     if grant is not None and not speech:
@@ -433,8 +435,13 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         require(grant.get("original") == capture.get("original") and grant.get("performer") == capture.get("performer"),
                 "GNM source grant differs from the original media or selected performer.")
         if case == "capture":
+            performer = capture.get("performer")
+            require(isinstance(performer, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", performer),
+                    "GNM capture requires an explicit valid performer in the source and grant.")
             for key in ("original", "rgb", "timeline"):
                 require_provider_reference(context, capture[key], "input")
+    if check_claim:
+        check_claim(source)
     inventory = installation["files"]
     require(isinstance(inventory, list) and 0 < len(inventory) <= (256 if speech else 32_768),
             "The selected provider inventory must be bounded.")
@@ -442,21 +449,28 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
     before = snapshot() if snapshot else None
     files = [(selection[key], 65_536, 1) for key in ("terms", "authorization")]
     files.extend((item, MAX_ASSET, 1 if speech else 0) for item in inventory)
+    media = []
     if speech:
-        files.extend(((selection["wav"], 80 * 1024 * 1024, 1), (selection["map"], 262_144, 1)))
+        files.append((selection["map"], 262_144, 1))
+        media.append((selection["wav"], 80 * 1024 * 1024, 1))
     elif case == "capture":
-        files.extend((source["capture"][key], bound, 1) for key, bound in
+        media.extend((source["capture"][key], bound, 1) for key, bound in
                      (("original", 2 * 1024**3), ("rgb", 512 * 1024**2 + 4096), ("timeline", 2 * 1024**2)))
-    for item, bound, minimum in files:
-        ref = file_ref(item)
-        private = item == selection.get("wav") if speech else case == "capture" and item in source["capture"].values()
-        file = project_path(root, ref["path"])
-        if rehash:
-            try:
-                hash_file(file, ref["sha256"], bound, minimum=minimum,
-                          before_body=verify_private_read if context is not None and private else None)
-            except ValueError as error:
-                raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
+
+    def verify_files(inventory_files, before_body=None):
+        for item, bound, minimum in inventory_files:
+            ref = file_ref(item)
+            file = project_path(root, ref["path"])
+            if rehash:
+                try:
+                    hash_file(file, ref["sha256"], bound, minimum=minimum, before_body=before_body)
+                except ValueError as error:
+                    raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
+
+    verify_files(files)
+    if snapshot:
+        require(snapshot() == before, "The retained provider inventory changed before protected media verification.")
+    verify_files(media, verify_private_read if context is not None else None)
     if snapshot:
         require(snapshot() == before, "The retained provider inventory changed during qualification.")
     return installation, source
@@ -865,6 +879,57 @@ def arguments():
 
 
 class Fixtures(unittest.TestCase):
+    def assert_retained_expiry_boundaries(self, root, case, selection, context, target, private):
+        target_size = target.stat().st_size
+        self.assertGreater(target_size, 1)
+        regular_file, read_document = held_file, document
+
+        for boundary in (0, 1, 2):
+            with self.subTest(case=case, body_reads_before_expiry=boundary):
+                clock = datetime(2098, 1, 1, tzinfo=timezone.utc)
+                expired_at = datetime(2099, 1, 1, 0, 0, 1, tzinfo=timezone.utc)
+                opened, attempts, positive = [], [], []
+
+                class Clock(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return clock
+
+                def after_terms(*args):
+                    nonlocal clock
+                    result = read_document(*args)
+                    if args[1] == selection["terms"] and opened == [target] and len(positive) == boundary:
+                        clock = expired_at
+                    return result
+
+                @contextmanager
+                def observe_reads(file, limit, *, minimum=1):
+                    with regular_file(file, limit, minimum=minimum) as physical:
+                        if file in private:
+                            opened.append(file)
+                        if file != target:
+                            yield physical
+                            return
+
+                        class ShortPhysical:
+                            def read(self, length):
+                                attempts.append(physical.tell())
+                                result = physical.read(min(length, target_size - 1))
+                                if result:
+                                    positive.append(len(result))
+                                return result
+
+                        yield ShortPhysical()
+
+                with mock.patch.object(sys.modules[__name__], "held_file", side_effect=observe_reads), \
+                        mock.patch.object(sys.modules[__name__], "document", side_effect=after_terms), \
+                        mock.patch.object(sys.modules[__name__], "datetime", Clock), \
+                        self.assertRaisesRegex(ValueError, "authority expired"):
+                    provider_inputs(root, case, selection, context["roots"], rehash=True, context=context)
+                self.assertEqual(opened, [target])
+                self.assertEqual(attempts, [0, target_size - 1][:boundary])
+                self.assertEqual(positive, [target_size - 1, 1][:boundary])
+
     def test_exact_result_references(self):
         dispatch = ({"requestId": "fixture"}, {"sha256": "a" * 64}, {}, {"sha256": "b" * 64})
         envelope = {"schemaVersion": "bubo-execution-result/v1", "apiVersion": 2, "workflow": WORKFLOW,
@@ -1106,13 +1171,13 @@ class Fixtures(unittest.TestCase):
                      "scope": "speech-analysis", "source": selection["wav"], "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
             terms = {"schemaVersion": "bubo-audio2face-terms/v1", "task": "fixture", "purpose": "local-audio2face-inference",
                      "installation": selection["installation"], "modelId": installation["modelId"], "maximumAttempts": 1,
-                     "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
+                     "authorized": True, "expiresAt": "2100-01-01T00:00:00Z"}
             selection.update(authorization=put("authorization.json", grant), terms=put("terms.json", terms))
             request = put("request.json", {"schemaVersion": "bubo-performance-request/v1", "requestId": "retained-fixture",
                                            "operation": "speech", "speech": selection})
             context = put("context.json", {"schemaVersion": "bubo-host-context/v1", "projectRoot": str(root),
                                            "task": "fixture", "roots": roots, "references": [dict(request, kind="input"),
-                *(dict(selection[name], kind="input") for name in ("installation", "wav")),
+                *(dict(selection[name], kind="input") for name in ("installation", "map", "wav")),
                 *(dict(selection[name], kind="rights") for name in ("authorization", "terms"))]})
             expectations = put("expectations.json", {"schemaVersion": EXPECTED, "case": "speech", "request": request,
                               "events": [{"id": "closure", "channel": "jaw", "earliestTick": "0", "latestTick": "10",
@@ -1195,6 +1260,7 @@ class Fixtures(unittest.TestCase):
             original_hash = hash_file
 
             def grow_tool_store(path, *args, **kwargs):
+                self.assertNotEqual(path, root / selection["wav"]["path"], "Inventory changes must stop before the private WAV opens.")
                 size = original_hash(path, *args, **kwargs)
                 if path == root / dependency["path"]:
                     put(rogue, b"added while verifying the retained dependency")
@@ -1224,7 +1290,7 @@ class Fixtures(unittest.TestCase):
                     replacement = put("other-authorization.json", dict(grant, **change))
                     inputs = dict(selection, authorization=replacement)
                     protected_context = {"task": "fixture", "roots": roots, "references": [dict(replacement, kind="rights"),
-                        dict(selection["terms"], kind="rights"), dict(selection["wav"], kind="input"),
+                        dict(selection["terms"], kind="rights"), dict(selection["wav"], kind="input"), dict(selection["map"], kind="input"),
                         dict(selection["installation"], kind="input")]}
                     with self.assertRaisesRegex(ValueError, denial):
                         provider_inputs(root, "speech", inputs, roots, rehash=True, context=protected_context)
@@ -1235,6 +1301,11 @@ class Fixtures(unittest.TestCase):
             protected_context["references"][:2] = [dict(selection["authorization"], kind="consent"), dict(selection["terms"], kind="rights")]
             with mock.patch.object(Path, "open", watch_open), self.assertRaisesRegex(ValueError, "exact registered rights role"):
                 provider_inputs(root, "speech", selection, roots, rehash=True, context=protected_context)
+            protected_context["references"][:2] = [dict(selection["authorization"], kind="rights"), dict(selection["terms"], kind="rights")]
+            missing_map = dict(protected_context, references=[item for item in protected_context["references"] if item["path"] != selection["map"]["path"]])
+            with mock.patch.object(Path, "open", watch_open), self.assertRaisesRegex(ValueError, "registered input role: map.json"):
+                provider_inputs(root, "speech", selection, roots, rehash=True, context=missing_map)
+            self.assert_retained_expiry_boundaries(root, "speech", selection, protected_context, protected, {protected})
             grant_for_clock = put("changing-expiry.json", dict(grant, expiresAt="2030-01-01T00:00:00Z"))
             protected_context["references"][:2] = [dict(grant_for_clock, kind="rights"), dict(selection["terms"], kind="rights")]
             document_read = document
@@ -1282,7 +1353,8 @@ class Fixtures(unittest.TestCase):
             grant = put("consent.json", dict(lifetime, schemaVersion="bubo-gnm-source-authorization/v1", purpose=WORKFLOW,
                 scope="gnm-capture", performer="synthetic-actor", source=source, original=private["original"]))
             terms = put("terms.json", dict(lifetime, schemaVersion="bubo-gnm-terms/v1", purpose="local-gnm-inference",
-                installation=installation, modelId="fixture", backend=backend, sharedState=roots["mediaState"], maximumAttempts=1))
+                installation=installation, modelId="fixture", backend=backend, sharedState=roots["mediaState"], maximumAttempts=1,
+                expiresAt="2100-01-01T00:00:00Z"))
             chosen = {"backend": backend, "source": source, "installation": installation, "terms": terms, "authorization": grant}
             context = {"task": "fixture", "roots": roots, "references": [dict(terms, kind="rights"), dict(grant, kind="consent"),
                 *(dict(ref, kind="input") for ref in (source, installation, *private.values()))]}
@@ -1298,12 +1370,39 @@ class Fixtures(unittest.TestCase):
             private_paths = {root / ref["path"] for ref in private.values()}
             opened = set()
             open_file = Path.open
+            self.assert_retained_expiry_boundaries(root, "capture", chosen, context, root / private["original"]["path"], private_paths)
 
             def track_private_opens(file, *args, **kwargs):
                 if file in private_paths:
                     opened.add(file)
                 return open_file(file, *args, **kwargs)
 
+            omitted_source = put("no-performer.json", {"capture": private})
+            omitted_grant = put("no-performer-consent.json", dict(lifetime, schemaVersion="bubo-gnm-source-authorization/v1", purpose=WORKFLOW,
+                scope="gnm-capture", source=omitted_source, original=private["original"]))
+            omitted_context = dict(context, references=[ref for ref in context["references"] if ref["path"] not in {source["path"], grant["path"]}]
+                                   + [dict(omitted_source, kind="input"), dict(omitted_grant, kind="consent")])
+            with mock.patch.object(Path, "open", track_private_opens), self.assertRaisesRegex(ValueError, "explicit valid performer"):
+                provider_inputs(root, "capture", dict(chosen, source=omitted_source, authorization=omitted_grant), roots,
+                                rehash=True, context=omitted_context)
+            self.assertEqual(opened, set())
+
+            hash_original = hash_file
+            source_path = root / source["path"]
+            source_bytes = source_path.read_bytes()
+
+            def mutate_source(file, *args, **kwargs):
+                result = hash_original(file, *args, **kwargs)
+                if file == root / model["path"]:
+                    source_path.write_bytes(source_bytes + b" ")
+                return result
+
+            with mock.patch.object(Path, "open", track_private_opens), \
+                    mock.patch.object(sys.modules[__name__], "hash_file", side_effect=mutate_source), \
+                    self.assertRaisesRegex(ValueError, "JSON artifact identity changed"):
+                provider_inputs(root, "capture", chosen, roots, rehash=True, context=context)
+            self.assertEqual(opened, set())
+            source_path.write_bytes(source_bytes)
             for scenario in ("missing", "foreign", "exact"):
                 with self.subTest(scenario=scenario), mock.patch.object(Path, "open", track_private_opens):
                     claim = put(claim_path, dict(claim_fields, authorization=terms) if scenario == "foreign" else claim_fields)
