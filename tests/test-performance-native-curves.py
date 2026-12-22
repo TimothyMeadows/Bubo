@@ -1,5 +1,6 @@
 """CPU tests for native engine curve extraction from exact sealed GLB bytes."""
 
+from fractions import Fraction
 from hashlib import sha256
 import importlib.util
 import json
@@ -17,7 +18,7 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("native_curves", BASE / "engines/export-native-curves.py")
 native_curves = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native_curves)
-from performance_glb import body_signature, read_glb, write_glb
+from performance_glb import body_signature, float32, read_glb, write_glb
 
 
 def fixture_directory():
@@ -144,8 +145,8 @@ class CinematicAssembly(unittest.TestCase):
         self.output = self.root / "take"
         self.markers = self.root / "markers.json"
 
-    def make_package(self, body_end, overlap=False, stale_signature=False):
-        build(self.source, clock_rate=24_000, clock_length=24_000)
+    def make_package(self, body_end, overlap=False, stale_signature=False, clock_rate=24_000):
+        build(self.source, clock_rate=clock_rate, clock_length=clock_rate)
         glb = self.source / "performance.glb"
         document, binary = read_glb(glb)
         document["nodes"].append({"name": "HandWithProp"})
@@ -171,7 +172,7 @@ class CinematicAssembly(unittest.TestCase):
         put(binding, bindings)
         self.package_digest = seal(self.source)
         put(self.markers, {"schemaVersion": "bubo-performance-cinematic-markers/v1", "bodyClip": "Body",
-                           "bodyClipSha256": signature, "rate": 24_000,
+                           "bodyClipSha256": signature, "rate": clock_rate,
                            "markers": [{"id": "hold-prop", "name": "Hold Prop", "tick": "12000"}]})
 
     def invoke(self, policy, *flags):
@@ -275,6 +276,56 @@ class CinematicAssembly(unittest.TestCase):
         receipt = json.loads((self.output / "cinematic.json").read_bytes())
         self.assertEqual(receipt["timing"]["bodyEndTick"], "48049")
         self.assertEqual(receipt["clock"]["length"], "48049")
+
+    def reject_ambiguous_body(self, frame, expected, rounded):
+        body_seconds = float(Fraction(frame * 1001, 30_000))
+        self.assertEqual(Fraction(frame * 1001 * 24_000, 30_000), expected)
+        self.assertEqual(Fraction(float32(body_seconds)) * 24_000, Fraction(rounded))
+        self.make_package(body_seconds)
+        inventory = json.loads(self.markers.read_bytes())
+        inventory["markers"][0]["tick"] = str(expected)
+        put(self.markers, inventory)
+        result = self.invoke("hold-shorter")
+        self.assertIn("adjacent master ticks share the same glTF float32 timestamp", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_long_body_rejects_indistinguishable_tick_after_rounded_up_timestamp(self):
+        self.reject_ambiguous_body(15_360, 12_300_288, "12300288.57421875")
+
+    def test_long_body_rejects_indistinguishable_tick_before_rounded_down_timestamp(self):
+        self.reject_ambiguous_body(15_345, 12_288_276, "12288275.390625")
+
+    def test_long_unambiguous_body_retains_its_terminal_marker(self):
+        frame, expected = 15_390, 12_324_312
+        self.make_package(float(Fraction(frame * 1001, 30_000)))
+        inventory = json.loads(self.markers.read_bytes())
+        inventory["markers"][0]["tick"] = str(expected)
+        put(self.markers, inventory)
+        result = self.invoke("hold-shorter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.output / "cinematic.json").read_bytes())
+        self.assertEqual(receipt["timing"]["bodyEndTick"], str(expected))
+        self.assertEqual(receipt["markers"], inventory["markers"])
+
+    def test_even_binary32_endpoint_includes_a_tied_adjacent_tick(self):
+        rate = 131_072
+        self.assertEqual(float32(128 + 1 / rate), 128)
+        self.make_package(128, clock_rate=rate)
+        result = self.invoke("hold-shorter")
+        self.assertIn("adjacent master ticks share the same glTF float32 timestamp", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_odd_binary32_endpoint_excludes_both_tied_adjacent_ticks(self):
+        rate = 131_072
+        body_seconds = 128 + 2 / rate
+        self.assertEqual(float32(body_seconds - 1 / rate), 128)
+        self.assertEqual(float32(body_seconds + 1 / rate), 128 + 4 / rate)
+        self.make_package(body_seconds, clock_rate=rate)
+        result = self.invoke("hold-shorter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.output / "cinematic.json").read_bytes())
+        self.assertEqual(receipt["timing"]["bodyEndTick"], str(128 * rate + 2))
 
     def put_supplementary_markers(self):
         markers = [{"id": f"marker-{index}", "name": "\U0001f528" * 127 + chr(0x1F300 + index),

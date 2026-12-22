@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from math import ceil, floor
 import re
+import struct
 
 from performance_glb import (
     MAX_GLB, animation, body_signature, decode_glb, glb_chunks, indexed, matching_time, require, track_times,
@@ -89,6 +90,26 @@ def checked_markers(value, clip, signature, rate, endpoint):
     return markers
 
 
+def body_end_bounds(seconds, rate):
+    position = Fraction(seconds) * rate
+    bits, = struct.unpack("<I", struct.pack("<f", seconds))
+    before, after = (Fraction(struct.unpack("<f", struct.pack("<I", value))[0])
+                     for value in (bits - 1, bits + 1))
+    # The midpoints of the two adjacent binary32 values bound all real
+    # timestamps that encode to this accessor value. Ties round to even.
+    lower = (position + before * rate) / 2
+    upper = (position + after * rate) / 2
+    if bits & 1:
+        first, last = floor(lower) + 1, ceil(upper) - 1
+    else:
+        first, last = ceil(lower), floor(upper)
+    require(first >= last, "Ambiguous body endpoint: adjacent master ticks share the same glTF float32 timestamp")
+    nearest = first if first == last else round(position)
+    if nearest > 0 and matching_time(seconds, nearest / rate, rate):
+        return nearest, nearest
+    return ceil(position), floor(position)
+
+
 def assemble(package, bindings, document, binary, package_digest, markers, marker_digest, policy):
     face = animation(document, package["clip"])
     body_name = bindings.get("bodyClip")
@@ -106,11 +127,7 @@ def assemble(package, bindings, document, binary, package_digest, markers, marke
     require(policy in {"same-duration", "hold-shorter"}, "Select an explicit cinematic duration policy")
     aligned = matching_time(body_seconds, face_ticks / rate, rate)
     require(policy == "hold-shorter" or aligned, "The same-duration policy requires aligned body and face endpoints")
-    body_position = Fraction(body_seconds) * rate
-    nearest = round(body_position)
-    snap_to_tick = nearest > 0 and matching_time(body_seconds, nearest / rate, rate)
-    body_ticks = nearest if snap_to_tick else ceil(body_position)
-    last_marker_tick = nearest if snap_to_tick else floor(body_position)
+    body_ticks, last_marker_tick = body_end_bounds(body_seconds, rate)
     marks = checked_markers(markers, body_name, signature, rate, last_marker_tick)
     clip = {"name": CINEMATIC, "channels": channels, "samplers": samplers}
     combined = {**document, "animations": [*document["animations"], clip]}
