@@ -78,6 +78,7 @@ internal sealed class Audio2FacePacketSource : IIncrementalFaceSource
 
                 if (sawExit)
                 {
+                    await worker.VerifyClosedPackets(sequence, cancellation);
                     var end = await worker.ReadPacket(Audio2FacePacketKind.Complete, 0, cancellation)
                         ?? throw new InvalidOperationException("The Audio2Face worker exited without completing its stream.");
                     using var completion = new MemoryStream(end, writable: false);
