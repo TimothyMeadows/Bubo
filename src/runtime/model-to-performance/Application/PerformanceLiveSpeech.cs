@@ -48,6 +48,7 @@ public sealed partial class PerformanceService
         Task? readerMonitor = null;
         Task? workerMonitor = null;
         Action? verifyPlaybackAuthority = null;
+        Func<FileIdentity>? verifyReservation = null;
         Exception? failure = null;
 
         ILocalPerformanceTransport OpenTransport(Hephaera.AssetProduction.Workspace _, FileIdentity exactOpen,
@@ -55,6 +56,7 @@ public sealed partial class PerformanceService
         {
             endpointRegistration = token.Register(retirement.Cancel);
             var admitted = AdmitLiveSpeech(exactOpen, requestId, retirement.Token);
+            verifyReservation = admitted.Speech.VerifyClaim;
             var input = admitted.Speech.Input with { LaunchDeadline = admitted.ExpiresAt };
             workerAttempt = input.Attempt;
             var remaining = admitted.ExpiresAt - (time ?? TimeProvider.System).GetUtcNow();
@@ -108,7 +110,8 @@ public sealed partial class PerformanceService
         try
         {
             outcome = await BufferedPerformancePipe.ServeOnce(workspace, selection.Endpoint, null, pipe.Token,
-                selection.Open, counters => progress = counters, OpenTransport, () => verifyPlaybackAuthority!.Invoke());
+                selection.Open, counters => progress = counters, OpenTransport, () => verifyPlaybackAuthority!.Invoke(),
+                verifyClose: () => _ = verifyReservation!.Invoke());
             deadline.CancelAfter(Timeout.InfiniteTimeSpan);
             if (outcome.Terminal == "closed") verifyPlaybackAuthority!.Invoke();
         }
@@ -129,6 +132,16 @@ public sealed partial class PerformanceService
             if (worker is not null) Array.Clear(worker.PlayableAudio.Samples);
         }
 
+        FileIdentity? claim = null;
+        if (failure is null && outcome?.Terminal == "closed")
+        {
+            try
+            {
+                cancellation.ThrowIfCancellationRequested();
+                claim = verifyReservation!.Invoke();
+            }
+            catch (Exception error) { failure = error; }
+        }
         var terminal = failure switch
         {
             OperationCanceledException => "interrupted",
@@ -138,7 +151,7 @@ public sealed partial class PerformanceService
         var evidence = PerformanceJson.Write(workspace, folder + "/outcome.json", new
         {
             schemaVersion = "bubo-audio2face-live-outcome/v1", started, terminal, open.Ticket, progress,
-            workerAttempt, finishedAt = DateTimeOffset.UtcNow
+            workerAttempt, claim, finishedAt = DateTimeOffset.UtcNow
         });
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
         return new { stage = "inferred-session-ended", profile = Audio2FaceRegressionBackend, terminal,
