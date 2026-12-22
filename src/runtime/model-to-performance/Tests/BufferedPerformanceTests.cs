@@ -159,6 +159,32 @@ internal static class BufferedPerformanceTests
         }
         finally { File.WriteAllBytes(fixture.Resolve(approval.Path), admissionBytes); }
 
+        var rehashOpens = 0;
+        var decodedBytes = 0;
+        var rehashedBytes = 0;
+        var revokedInRehash = Prepare(request, openWave: file =>
+        {
+            var pass = ++rehashOpens;
+            var stream = new ObservedFile(file, count =>
+            {
+                if (pass == 1) decodedBytes += count;
+                else rehashedBytes += count;
+            });
+            if (pass == 2) File.WriteAllText(fixture.Resolve(approval.Path), "{}");
+            return stream;
+        });
+        try
+        {
+            check(rehashOpens == 0, "the prepared host defers the private WAV before opening the approved take");
+            var rejected = false;
+            try { using var unused = BufferedPerformanceTransport.Open(revokedInRehash.Workspace, revokedInRehash.Request, clock); }
+            catch (InvalidOperationException error) when (error.Message.Contains("Host reference hash changed", StringComparison.Ordinal))
+            { rejected = true; }
+            check(rejected && rehashOpens == 2 && decodedBytes == new FileInfo(fixture.Resolve(wav.Path)).Length && rehashedBytes == 0,
+                "withdrawal in the final rehash opener follows a full authenticated WAV decode and prevents the second descriptor's first body read");
+        }
+        finally { File.WriteAllBytes(fixture.Resolve(approval.Path), admissionBytes); }
+
         var faceBytes = File.ReadAllBytes(fixture.Resolve(face.Path));
         var metadataReads = 0;
         var oversizedFace = Prepare(request, openMetadata: file => file == fixture.Resolve(face.Path)
@@ -172,6 +198,32 @@ internal static class BufferedPerformanceTests
             check(metadataReads == 0, "an oversized replacement cannot produce a single metadata body read");
         }
         finally { File.WriteAllBytes(fixture.Resolve(face.Path), faceBytes); }
+
+        const string LargeFacePath = "inputs/large-valid-face.json";
+        const int LargeFaceLength = 8 * 1024 * 1024 + 4096;
+        using (var largeJson = File.Create(fixture.Resolve(LargeFacePath)))
+        {
+            largeJson.Write(faceBytes);
+            var whitespace = new byte[64 * 1024];
+            Array.Fill(whitespace, (byte)' ');
+            for (var remaining = LargeFaceLength - faceBytes.Length; remaining > 0;)
+            {
+                var count = Math.Min(remaining, whitespace.Length);
+                largeJson.Write(whitespace.AsSpan(0, count));
+                remaining -= count;
+            }
+        }
+        var largeFace = new FileIdentity(LargeFacePath, fixture.HashProjectFile(LargeFacePath));
+        var largeAdmission = Save("inputs/large-valid-face-admission.json", Admit(wav, largeFace));
+        using (var preparedLarge = Open(request with { Face = largeFace, Admission = largeAdmission }))
+        {
+            var largeAudio = new float[4];
+            var largePose = new float[1];
+            check(preparedLarge.PushAudio(ticket, 0, new Tick(0), 4).Status == LiveInputResult.Accepted
+                && preparedLarge.ReadForPlayback(ticket, largeAudio) == 4 && largeAudio.SequenceEqual(samples[..4])
+                && preparedLarge.Present(ticket, new Tick(2), largePose) == LivePoseResult.Applied && Math.Abs(largePose[0] - .4f) < 1e-6f,
+                "a valid prepared face above 8 MiB keeps exact playback under the existing 16 MiB allowance");
+        }
 
         using (var stopMetadata = new CancellationTokenSource())
         {
@@ -191,6 +243,41 @@ internal static class BufferedPerformanceTests
             }
             catch (OperationCanceledException)
             { check(readAttempts == 1, "prepared metadata hashing stops after its first canceled body read"); }
+        }
+
+        using (var stopMetadata = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            var openPath = fixture.Resolve("inputs/open.json");
+            var armed = false;
+            var opens = 0;
+            var hashed = 0;
+            var parsed = 0;
+            const int PartialReadBytes = 32;
+            var dispatch = Prepare(request, endpoint: BufferedPerformancePipe.CreateEndpoint(), openMetadata: file =>
+            {
+                if (!armed || file != openPath) return File.OpenRead(file);
+                return ++opens == 1
+                    ? new ObservedFile(file, count => hashed += count)
+                    : new ObservedFile(file, count =>
+                    {
+                        parsed += count;
+                        if (count > 0) stopMetadata.Cancel();
+                    }, PartialReadBytes);
+            });
+            var service = new PerformanceService(dispatch.Workspace, dispatch.Workspace.HostContext!, new string('d', 64), null!, null!, null!);
+            armed = true;
+            try
+            {
+                _ = service.Execute("stream", dispatch.Launch!.Path, stopMetadata.Token).GetAwaiter().GetResult();
+                check(false, "prepared open metadata decoding must observe the session token");
+            }
+            catch (OperationCanceledException)
+            {
+                var length = new FileInfo(openPath).Length;
+                check(opens == 2 && hashed == length && parsed == PartialReadBytes && parsed < length
+                    && !Directory.Exists(dispatch.Workspace.Resolve("state/buffered-live")),
+                    "protected prepared metadata verifies all first-pass bytes and stops during a positive second-pass read before starting a session");
+            }
         }
 
         var invalidWave = WriteWave(exactPcm, channels: 1);
@@ -311,12 +398,15 @@ internal static class BufferedPerformanceTests
     static Stream OpenFixtureWave(string file) => OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
         ? NativePerformanceDirectoryMover.OpenSingleLinkInput(file) : File.OpenRead(file);
 
-    sealed class ObservedFile(string path, Action read) : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+    sealed class ObservedFile(string path, Action<int> read, int maximumRead = int.MaxValue)
+        : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1)
     {
+        internal ObservedFile(string path, Action read) : this(path, _ => read()) { }
+
         public override int Read(Span<byte> buffer)
         {
-            var count = base.Read(buffer);
-            read();
+            var count = base.Read(buffer[..Math.Min(buffer.Length, maximumRead)]);
+            read(count);
             return count;
         }
     }
