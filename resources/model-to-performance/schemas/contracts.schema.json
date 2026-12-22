@@ -12,6 +12,7 @@
     { "$ref": "#/$defs/calibrationPlan" },
     { "$ref": "#/$defs/captureSelection" },
     { "$ref": "#/$defs/capturePreparationConsent" },
+    { "$ref": "#/$defs/contactTimingAnnotations" },
     { "$ref": "#/$defs/authorization" },
     { "$ref": "#/$defs/package" }
   ],
@@ -343,7 +344,7 @@
       "properties": {
         "schemaVersion": { "const": "bubo-performance-request/v1" },
         "requestId": { "$ref": "#/$defs/id" },
-        "operation": { "enum": ["doctor", "setup", "provision", "init", "inspect", "status", "prepare-rig", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "poses", "capture", "prepare-capture", "move-directory"] },
+        "operation": { "enum": ["doctor", "setup", "provision", "init", "inspect", "status", "prepare-rig", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "contact-timing", "poses", "capture", "prepare-capture", "move-directory"] },
         "recipe": { "$ref": "#/$defs/identity" },
         "output": { "$ref": "#/$defs/path" },
         "manifest": { "$ref": "#/$defs/identity" },
@@ -358,6 +359,7 @@
         "speech": { "$ref": "#/$defs/speech" },
         "stream": { "$ref": "#/$defs/stream" },
         "contactProbes": { "$ref": "#/$defs/identity" },
+        "contactTiming": { "$ref": "#/$defs/contactTimingRequest" },
         "directoryMove": { "$ref": "#/$defs/directoryMove" },
         "calibration": { "$ref": "#/$defs/identity" },
         "gnm": { "$ref": "#/$defs/gnm" },
@@ -391,11 +393,11 @@
           "else": { "not": { "required": ["speech"] } }
         },
         {
-          "if": { "properties": { "operation": { "enum": ["export", "verify-package", "contact-qa"] } } },
+          "if": { "properties": { "operation": { "enum": ["export", "verify-package", "contact-qa", "contact-timing"] } } },
           "then": { "required": ["bakeReceipt"] }
         },
         {
-          "if": { "properties": { "operation": { "enum": ["bake", "export", "verify-package", "validate", "status", "contact-qa"] } } },
+          "if": { "properties": { "operation": { "enum": ["bake", "export", "verify-package", "validate", "status", "contact-qa", "contact-timing"] } } },
           "else": { "not": { "required": ["bakeReceipt"] } }
         },
         {
@@ -407,6 +409,11 @@
           "if": { "properties": { "operation": { "const": "contact-qa" } } },
           "then": { "required": ["contactProbes"] },
           "else": { "not": { "required": ["contactProbes"] } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "contact-timing" } } },
+          "then": { "required": ["contactTiming"] },
+          "else": { "not": { "required": ["contactTiming"] } }
         },
         {
           "if": { "properties": { "operation": { "const": "move-directory" } } },
@@ -445,6 +452,43 @@
           }
         }
       ]
+    },
+    "contactTimingRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["report", "probes", "annotations"],
+      "properties": {
+        "report": { "$ref": "#/$defs/identity" },
+        "probes": { "$ref": "#/$defs/identity" },
+        "annotations": { "$ref": "#/$defs/identity" }
+      }
+    },
+    "contactTimingAnnotations": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "package", "probes", "clip", "clock", "events"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-contact-timing-annotations/v1" },
+        "package": { "$ref": "#/$defs/identity" },
+        "probes": { "$ref": "#/$defs/identity" },
+        "clip": { "const": "PerformanceFace" },
+        "clock": { "$ref": "#/$defs/clock" },
+        "events": {
+          "type": "array", "minItems": 1, "maxItems": 48,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "window", "probe", "transition", "earliestTick", "latestTick"],
+            "properties": {
+              "id": { "$ref": "#/$defs/semanticId" },
+              "window": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+              "probe": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+              "transition": { "enum": ["close", "open"] },
+              "earliestTick": { "$ref": "#/$defs/position" },
+              "latestTick": { "$ref": "#/$defs/position" }
+            }
+          }
+        }
+      }
     },
     "calibrationPlan": {
       "type": "object",

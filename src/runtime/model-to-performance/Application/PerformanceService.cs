@@ -54,7 +54,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["manifest"] = ManifestSchema, ["rig"] = "bubo-face-rig/v1", ["track"] = "bubo-face-track/v1",
             ["curves"] = "bubo-performance-curves/v1", ["package"] = PackageSchema, ["gnmSource"] = GnmInputSchema,
             ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
-            ["captureSelection"] = CaptureSelectionSchema
+            ["captureSelection"] = CaptureSelectionSchema, ["contactTimingAnnotations"] = ContactTimingAnnotationSchema,
+            ["contactTiming"] = ContactTimingSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["directoryMove"] = new JsonObject
@@ -128,7 +129,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             "stream" => await StreamBuffered(request.Value.Stream!, request.Identity, cancellation),
             "move-directory" => MoveDirectory(request.Value.DirectoryMove!, cancellation),
             "init" => Initialize(request.Value, cancellation),
-            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "calibrate" or "bake" or "export" or "verify-package" or "contact-qa" =>
+            "inspect" or "status" or "compose" or "validate" or "prepare-rig" or "calibrate" or "bake" or "export" or "verify-package" or "contact-qa" or "contact-timing" =>
                 await ExecuteStage(request.Value, cancellation),
             _ => throw new InvalidOperationException("Unsupported performance operation.")
         };
@@ -205,6 +206,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             return await Bake(request, manifest, inputs, curves, completedBake, cancellation);
         if (request.Operation == "contact-qa")
             return await MeasureContact(request, manifest, inputs, curves, cancellation);
+        if (request.Operation == "contact-timing")
+            return ScoreContactTiming(request, manifest, inputs, curves, cancellation);
         if (request.Operation is "export" or "verify-package" || completedBake && request.Operation is ("status" or "validate"))
             return VerifyBaked(manifestRef, manifest, inputs, curves, ReadBakeReceipt(manifest, request.BakeReceipt), cancellation);
         if (rigExists && request.Operation is ("status" or "validate"))
