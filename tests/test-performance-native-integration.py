@@ -766,21 +766,48 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
     return (installation, source), recheck_retained_inputs if rehash else None
 
 
+def speech_cadence(cadence, diagnostic):
+    require(isinstance(cadence, dict) and cadence.keys() == {"numerator", "denominator"}, diagnostic)
+    numerator, denominator = cadence["numerator"], cadence["denominator"]
+    require(type(numerator) is int and type(denominator) is int and 1 <= numerator <= 240_000
+            and 1 <= denominator <= 1001 and denominator <= numerator <= 60 * denominator, diagnostic)
+    return numerator, denominator
+
+
+def installed_speech_cadence(installation, receipt):
+    profile = installation.get("profile")
+    require(profile in ("regression", "diffusion") and type(installation.get("samplingRate")) is int
+            and 8000 <= installation["samplingRate"] <= 96000, "The installed Audio2Face profile or sample rate is invalid.")
+    identity, recorded_identity = installation.get("identityIndex"), receipt.get("identityIndex")
+    if profile == "regression":
+        require(identity is None and recorded_identity is None and installation.get("cadence") is None,
+                "Regression cannot select a diffusion identity or cadence.")
+        return 60, 1
+    require(type(identity) is int and 0 <= identity <= 2 and type(recorded_identity) is int and recorded_identity == identity,
+            "Diffusion requires an installed identity from 0 to 2 and the same recorded identity.")
+    return speech_cadence(installation.get("cadence"), "The installed Audio2Face cadence is outside the supported frame rate.")
+
+
 def callback_ticks(raw, receipt, mapping, track, clock, installation):
     require(len(raw) >= 32, "Audio2Face callback packet is truncated.")
     magic, rate, numerator, denominator, samples, width, count = struct.unpack_from("<8s6i", raw)
     master_rate, length = clock["rate"], clock_length(clock)
-    cadence = installation.get("cadence", {"numerator": 60, "denominator": 1})
-    expected_numerator, expected_denominator = cadence["numerator"], cadence["denominator"]
+    expected_numerator, expected_denominator = installed_speech_cadence(installation, receipt)
+    recorded_cadence = speech_cadence(receipt.get("frameRate"), "The Audio2Face receipt cadence is invalid.")
     require(magic == b"BUBOA2F1" and 8000 <= rate <= 96000 and rate == receipt["providerRate"] == installation["samplingRate"]
             and 1 <= denominator <= 1001 and denominator <= numerator <= 60 * denominator
             and numerator * expected_denominator == expected_numerator * denominator
-            and receipt["frameRate"] == {"numerator": numerator, "denominator": denominator}
+            and recorded_cadence == (numerator, denominator)
             and samples == (length * rate + master_rate - 1) // master_rate and 1 <= samples <= 100 * rate
             and 1 <= width <= 512 and 1 <= count <= 24004 and width * count <= 1_000_000 and receipt["frameCount"] == count,
             "Audio2Face callback header differs from the exact registered rates, duration or layout.")
     require(mapping["schemaVersion"] == "bubo-audio2face-map/v1" and 1 <= len(mapping["bindings"]) <= 256,
             "The Audio2Face callback projection needs its exact named map.")
+    playable_scale = master_rate * expected_denominator
+    maximum_playable = (length * expected_numerator + playable_scale - 1) // playable_scale + 1
+    maximum_preroll = (30 * expected_numerator + expected_denominator - 1) // expected_denominator + 1
+    require((maximum_playable + maximum_preroll) * len(mapping["bindings"]) <= 600_000,
+            "The Audio2Face map and playable duration exceed the registered cadence's source key budget.")
     bindings = {}
     projected = {}
     for binding in mapping["bindings"]:
@@ -962,9 +989,9 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
                 and receipt["filterDelay"] == "0" and receipt["resampler"] == "centered-hann-sinc-v1"
                 and receipt["timingQualification"] == "needs-reviewed-visible-event-measurement",
                 "The speech receipt lacks exact playable interval or callback evidence.")
-        if backend == "audio2face-3d-diffusion":
-            require(installation["profile"] == "diffusion" and receipt["identityIndex"] == installation["identityIndex"]
-                    and "cadence" in installation, "Diffusion requires the exact installed identity and cadence in its evidence.")
+        require((backend, installation.get("profile")) in (("audio2face-3d-regression", "regression"),
+                                                          ("audio2face-3d-diffusion", "diffusion")),
+                "Speech evidence must use the exact selected backend and installed profile.")
         callbacks, callback_ref = read_speech_callbacks(root, attempt, receipt, observe, guard)
         mapping, _ = document(root, selection["map"], 262_144, observe=observe, guard=guard)
         measured_ticks = callback_ticks(callbacks, receipt, mapping, track, clock, installation)
@@ -1789,7 +1816,7 @@ class Fixtures(unittest.TestCase):
                           for start, end, value in ((-267, 0, .25), (0, 267, .25), (267, 367, .75)))
         receipt = {"providerRate": 16_000, "frameRate": {"numerator": 60, "denominator": 1},
                    "frameCount": 3, "firstCallback": "-267", "finalCallbackEnd": "367", "unmappedNames": []}
-        installation = {"samplingRate": 16_000}
+        installation = {"profile": "regression", "samplingRate": 16_000}
         mapping = {"schemaVersion": "bubo-audio2face-map/v1",
                    "bindings": [{"group": "skin", "name": "JawOpen", "channel": "jaw", "neutral": 0}]}
         event = {"id": "closure", "channel": "jaw", "earliestTick": "401", "latestTick": "401",
@@ -1827,7 +1854,7 @@ class Fixtures(unittest.TestCase):
             clock = {"rate": 16_000, "length": "1600"}
             mapping = {"schemaVersion": "bubo-audio2face-map/v1",
                        "bindings": [{"group": "skin", "name": "JawOpen", "channel": "jaw", "neutral": 0}]}
-            installation = {"samplingRate": 48_000}
+            installation = {"profile": "regression", "samplingRate": 48_000}
             starts = list(range(0, 4_800, 800))
             ticks = ("0", "267", "533", "800", "1067", "1333")
             for end, terminal, error in ((4_800, "1600", None), (4_799, "1600", "approved provider sample count"),
@@ -1851,7 +1878,7 @@ class Fixtures(unittest.TestCase):
 
     def test_rounded_preroll_and_padding_are_projected_but_cannot_supply_measured_motion(self):
         clock = {"rate": 24_000, "length": "500"}
-        installation = {"samplingRate": 96_000}
+        installation = {"profile": "regression", "samplingRate": 96_000}
         mapping = {"schemaVersion": "bubo-audio2face-map/v1",
                    "bindings": [{"group": "skin", "name": "JawOpen", "channel": "jaw", "neutral": 0}]}
         header = struct.pack("<8s6i", b"BUBOA2F1", 96_000, 60, 1, 2_000, 1, 3) + bytes((0, 7)) + b"JawOpen"
@@ -1901,9 +1928,36 @@ class Fixtures(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed from the exact speech receipt"):
                 read_speech_callbacks(root, "attempt", {"callbacks": ref})
 
+    def test_diffusion_callback_requires_an_independently_bounded_cadence_and_identity(self):
+        clock = {"rate": 24_000, "length": "2400"}
+        installation = {"profile": "diffusion", "samplingRate": 24_000, "identityIndex": 2,
+                        "cadence": {"numerator": 60, "denominator": 2}}
+        receipt = {"providerRate": 24_000, "identityIndex": 2, "frameRate": {"numerator": 30, "denominator": 1},
+                   "frameCount": 3, "firstCallback": "0", "finalCallbackEnd": "2400", "unmappedNames": []}
+        mapping = {"schemaVersion": "bubo-audio2face-map/v1", "bindings": [
+            {"group": "skin", "name": "Jaw", "channel": "jaw", "neutral": 0}]}
+        track = {"channels": [{"id": "jaw", "neutral": 0, "keys": [
+            {"tick": str(tick), "value": .5} for tick in range(0, 2401, 800)]}]}
+        raw = (struct.pack("<8s6i", b"BUBOA2F1", 24_000, 30, 1, 2400, 1, 3) + b"\0\x03Jaw"
+               + b"".join(struct.pack("<qqf", start, start + 800, .5) for start in range(0, 2400, 800)))
+        self.assertEqual(callback_ticks(raw, receipt, mapping, track, clock, installation), {0, 800, 1600})
+        for cadence in (None, {"numerator": 0, "denominator": 0}, {"numerator": 30_060, "denominator": 1002},
+                        {"numerator": 61, "denominator": 1}, {"numerator": 1, "denominator": 2},
+                        {"numerator": 30.0, "denominator": 1}, {"numerator": 30, "denominator": True}):
+            with self.subTest(cadence=cadence), self.assertRaisesRegex(ValueError, "installed Audio2Face cadence"):
+                callback_ticks(raw, receipt, mapping, track, clock, dict(installation, cadence=cadence))
+        for identity in (-1, 3, True, 2.0):
+            with self.subTest(identity=identity), self.assertRaisesRegex(ValueError, "installed identity"):
+                callback_ticks(raw, dict(receipt, identityIndex=identity), mapping, track, clock,
+                               dict(installation, identityIndex=identity))
+        with self.assertRaisesRegex(ValueError, "same recorded identity"):
+            callback_ticks(raw, dict(receipt, identityIndex=1), mapping, track, clock, installation)
+        with self.assertRaisesRegex(ValueError, "Regression cannot select"):
+            callback_ticks(raw, receipt, mapping, track, clock, dict(installation, profile="regression"))
+
     def test_raw_callback_coverage_requires_provider_sample_zero(self):
         clock = {"rate": 24_000, "length": "2400"}
-        installation = {"samplingRate": 48_000}
+        installation = {"profile": "regression", "samplingRate": 48_000}
         mapping = {"schemaVersion": "bubo-audio2face-map/v1", "bindings": [
             {"group": "skin", "name": "Jaw", "channel": "jaw", "neutral": 0}]}
 
@@ -2042,7 +2096,7 @@ class Fixtures(unittest.TestCase):
             tool = "tools/selected"
             dependency = put(tool + "/native/inventoried.bin", b"fixture dependency")
             installation = {"toolRoot": tool, "files": [dependency], "modelId": "fixture-provider",
-                            "model": dependency, "sdkRevision": "a" * 40, "samplingRate": 48_000}
+                            "model": dependency, "sdkRevision": "a" * 40, "profile": "regression", "samplingRate": 48_000}
             roots = {"tools": ["tools"], "state": "state", "staging": "stage", "mediaState": "media"}
             selection = {key: put(key + ".json", {"fixture": key}) for key in ("terms", "authorization", "map")}
             selection.update(installation=put("installation.json", installation), wav=put("take.wav", b"fixture WAV"),
