@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 
 namespace Bubo.Performance.Domain;
 
@@ -8,7 +9,7 @@ public static partial class Mixer
     public const string RecipeV2 = "bubo-performance-recipe/v2";
     public const string ResidualSchema = "bubo-performance-expression-residual/v1";
     public const int MaximumResidualRules = 32;
-    const decimal MinimumClosureSpan = .001m;
+    const int MinimumClosureDecimalPlaces = 3;
     const double MaximumResidualInterpolationError = .00025;
 
     static void ValidateResidualProfile(Recipe recipe)
@@ -63,10 +64,17 @@ public static partial class Mixer
 
     static double MinimumClosureThreshold(double neutral)
     {
-        // Add the calibration span to the round-trippable decimal neutral, then round the sum once.
+        // Preserve the complete round-trip decimal neutral before adding 0.001 and rounding once.
         var culture = CultureInfo.InvariantCulture;
-        var minimum = decimal.Parse(neutral.ToString("R", culture), NumberStyles.Float, culture) + MinimumClosureSpan;
-        return double.Parse(minimum.ToString(culture), culture);
+        var scientific = neutral.ToString("R", culture).Split('E');
+        var exponent = scientific.Length == 1 ? 0 : int.Parse(scientific[1], culture);
+        var significand = scientific[0].Split('.');
+        var fraction = significand.Length == 1 ? string.Empty : significand[1];
+        var decimalPlaces = fraction.Length - exponent;
+        var scale = Math.Max(MinimumClosureDecimalPlaces, decimalPlaces);
+        var exact = BigInteger.Parse(significand[0] + fraction, culture);
+        var minimum = exact * BigInteger.Pow(10, scale - decimalPlaces) + BigInteger.Pow(10, scale - MinimumClosureDecimalPlaces);
+        return double.Parse(minimum.ToString(culture) + "e-" + scale.ToString(culture), culture);
     }
 
     static bool UnsignedShape(RigChannel channel, string region) => channel.Region == region

@@ -185,7 +185,8 @@ internal static class ExpressionResidualTests
             return Math.Abs(Interpolated(sampledSteady, "smile-left", tick) - expected) <= .00025
                 && Math.Abs(Interpolated(sampledRedundant, "smile-left", tick) - expected) <= .00025;
         }), "equivalent expression tracks near the usable closure boundary preserve every master sample");
-        foreach (var (roundingNeutral, inclusiveLimit) in new[] { (.01, .011), (.029, .030) })
+        foreach (var (roundingNeutral, inclusiveLimit) in new[] { (.01, .011), (.029, .030),
+            (1.0842034648544941e-13, .0010000000001084205) })
         {
             var roundingRig = nearNeutralRig with { Channels = [nearNeutralRig.Channels[0], nearNeutralRig.Channels[1],
                 nearNeutralRig.Channels[2] with { Neutral = roundingNeutral }, nearNeutralRig.Channels[3]] };

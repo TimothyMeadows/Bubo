@@ -213,9 +213,10 @@ def dispatch_cli(binary, root, operation, dispatch):
     return envelope
 
 
-def tick(text):
-    require(isinstance(text, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", text)
-            and int(text) <= 2**63 - 1, "Expected a canonical nonnegative signed-64-bit tick.")
+def tick(text, *, allow_preroll=False):
+    pattern = r"0|-?[1-9][0-9]{0,18}" if allow_preroll else r"0|[1-9][0-9]{0,18}"
+    require(isinstance(text, str) and re.fullmatch(pattern, text)
+            and -(2**63) <= int(text) <= 2**63 - 1, "Expected a canonical bounded signed-64-bit tick.")
     return int(text)
 
 
@@ -254,8 +255,9 @@ def check_track(track, kind, clock, expected_events):
     for channel in track["channels"]:
         name, neutral = channel["id"], channel["neutral"]
         require(name not in controls and finite(neutral) and bool(channel["keys"]), "Track controls must be unique and bounded.")
-        keys = [(tick(key["tick"]), key["value"]) for key in channel["keys"]]
-        require(keys[-1][0] <= length and all(a[0] < b[0] for a, b in zip(keys, keys[1:]))
+        keys = [(tick(key["tick"], allow_preroll=kind == "speech"), key["value"]) for key in channel["keys"]]
+        first_allowed = -30 * clock["rate"] if kind == "speech" else 0
+        require(first_allowed <= keys[0][0] and keys[-1][0] <= length and all(a[0] < b[0] for a, b in zip(keys, keys[1:]))
                 and all(value is None or finite(value) for _, value in keys), "Track keys contain invalid timing or values.")
         controls[name] = (neutral, keys)
     moved = False
@@ -270,7 +272,16 @@ def check_track(track, kind, clock, expected_events):
     return list(events)
 
 
-def check_provider(root, case, data, dispatch, build_id, expectations):
+def check_reserved_claim(root, name, expected_fields, retained_ref=None):
+    if retained_ref is not None:
+        require(file_ref(retained_ref)["path"] == name, "The retained claim escaped its exact protected attempt.")
+    claim, reference = document(root, retained_ref if retained_ref is not None else name, 65_536)
+    require(all(claim.get(key) == value for key, value in expected_fields.items()),
+            "The exact protected source, installation and terms were never reserved for this attempt.")
+    return reference
+
+
+def check_provider(root, case, data, dispatch, build_id, expectations, retained_claim=None):
     request, _, context, _ = dispatch
     backend, kind = CASES[case]
     require(data["operation"] == case and data["stage"] == "inferred-track" and data["qualified"] is False,
@@ -314,14 +325,14 @@ def check_provider(root, case, data, dispatch, build_id, expectations):
             require(observed["capturesAudio"] is False and observed["preset"] == source["capture"]["preset"]
                     and observed["accelerator"] == source["capture"]["accelerator"],
                     "The GNM capture does not bind the selected local visual-only profile.")
-        claim_source = {"backend": backend, "original": original, "source": selection["source"]}
+        claim_source = {"backend": backend, "original": original, "source": selection["source"], "authorization": selection["authorization"]}
     claim_name = (context["roots"]["mediaState"] + "/model-to-performance/" + family
                   + ("" if case == "speech" else "/" + backend) + "/" + original["sha256"]
                   + "/claim-" + match[1] + ".json")
-    claim, claim_ref = document(root, claim_name, 65_536)
-    require(claim["attempt"] == prefix + match[1] and claim["requestId"] == request["requestId"]
-            and claim["runtimeBuildSha256"] == build_id and claim["task"] == context["task"]
-            and all(claim[key] == value for key, value in claim_source.items()), "The exact protected source attempt was never reserved.")
+    claim_ref = check_reserved_claim(root, claim_name, {
+        "attempt": prefix + match[1], "requestId": request["requestId"], "runtimeBuildSha256": build_id,
+        "task": context["task"], "installation": selection["installation"], "terms": selection["terms"], **claim_source
+    }, retained_claim)
     events = check_track(track, kind, clock, expectations["events"])
     return {"track": track_ref, "receipt": receipt_ref, "claim": claim_ref, "matchedTrackEvents": events}
 
@@ -467,6 +478,7 @@ def qualify(options, report):
         raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
     named_events(expectations["events"], clock_length(source["clock"]), source=True)
 
+    retained_claim = None
     if options.retained_report:
         retained, _ = document(root, {"path": options.retained_report, "sha256": options.retained_report_sha256})
         require(retained["schemaVersion"] == REPORT and retained["case"] == options.case
@@ -475,12 +487,13 @@ def qualify(options, report):
                 and retained["native"]["status"] == "executed",
                 "A retained report must refer to an actual execution on this exact request and build.")
         envelope = retained["native"]["envelope"]
+        retained_claim = file_ref(retained["native"]["claim"])
         native_state = "retained-evidence-checked"
     else:
         envelope = dispatch_cli(binary, root, options.case, delivery)
         native_state = "executed"
     data = check_envelope(envelope, options.case, delivery)
-    artifacts = check_provider(root, options.case, data, delivery, build_id, expectations)
+    artifacts = check_provider(root, options.case, data, delivery, build_id, expectations, retained_claim)
     report.update(revision=options.revision, catalogueSha256=options.catalogue, runtimeBuildSha256=build_id,
                   expectations=expectations_ref, native={"status": native_state, "envelope": envelope, **artifacts})
 
@@ -581,6 +594,38 @@ class Fixtures(unittest.TestCase):
                 project_path(root, "../outside")
             with self.assertRaisesRegex(ValueError, "Duplicate JSON"):
                 json_object(b'{"status":1,"status":2}')
+
+    def test_speech_preroll_is_valid_but_event_windows_remain_nonnegative(self):
+        clock = {"rate": 24000, "length": "24000"}
+        event = {"id": "closure", "channel": "lip-seal", "earliestTick": "0", "latestTick": "0",
+                 "minimumValue": .8, "maximumValue": 1}
+        keys = [{"tick": "-401", "value": .1}, {"tick": "0", "value": .9}, {"tick": "24000", "value": 0}]
+        track = {"schemaVersion": "bubo-face-track/v1", "kind": "speech", "clock": clock,
+                 "channels": [{"id": "lip-seal", "neutral": 0, "keys": keys}]}
+        self.assertEqual(check_track(track, "speech", clock, [event]), ["closure"])
+        with self.assertRaisesRegex(ValueError, "canonical bounded"):
+            check_track(track, "speech", clock, [dict(event, earliestTick="-401")])
+        keys[0]["tick"] = "-720001"
+        with self.assertRaisesRegex(ValueError, "invalid timing"):
+            check_track(track, "speech", clock, [event])
+
+    def test_retained_claim_requires_original_bytes_and_selected_installation_and_terms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            claim_file = root / "claim.json"
+            installation = {"path": "install.json", "sha256": "1" * 64}
+            terms = {"path": "terms.json", "sha256": "2" * 64}
+            expected = {"installation": installation, "terms": terms}
+            claim_file.write_text(json.dumps(dict(expected, reservedAt="2026-01-01T00:00:00Z")), encoding="utf-8")
+            retained = check_reserved_claim(root, "claim.json", expected)
+            self.assertEqual(check_reserved_claim(root, "claim.json", expected, retained), retained)
+            claim_file.write_text(json.dumps(dict(expected, reservedAt="2026-02-01T00:00:00Z")), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "JSON artifact identity changed"):
+                check_reserved_claim(root, "claim.json", expected, retained)
+            for field in ("installation", "terms"):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "installation and terms"):
+                    claim_file.write_text(json.dumps(dict(expected, **{field: {"path": "other.json", "sha256": "3" * 64}})), encoding="utf-8")
+                    check_reserved_claim(root, "claim.json", expected)
 
     def test_unregistered_dispatch_and_fixture_claim_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
