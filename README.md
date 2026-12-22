@@ -43,6 +43,16 @@ Explicit [model-to-action v2](resources/model-to-action/README.md) binds actual 
 
 Optional [model-to-performance](resources/model-to-performance/README.md) composes facial controls against an exact rig and timeline, bakes editable source with Blender 4.5 LTS, and independently verifies the exported GLB. Baked playback uses separate game audio and requires only the selected engine. Check the live performance capability for installed provider options.
 
+For browser qualification of the Babylon.js and Phaser receivers, use an unvoiced portable package from the Hephaera installed Blender fixture and its exact approval digest. The fixture uses a two-second 24 kHz performance with asymmetric morphs split across two primitives, an articulated jaw and the separate `ForgeIdle` body clip. Use existing local Babylon.js core and glTF loader 9.40.0, Phaser 3.90.0, Playwright Core and a Chromium-based browser.
+
+```bash
+node tests/test-performance-web-browser.mjs \
+  PORTABLE PACKAGE_SHA256 BABYLON_NODE_MODULES PHASER_PACKAGE \
+  PLAYWRIGHT_NODE_MODULES BROWSER_EXECUTABLE NEW_EVIDENCE_DIRECTORY
+```
+
+The test records the actual Babylon.js WebGL renderer, two actors, body and prop motion, and face pause, seek, resume and interruption against a 24 kHz decoded diagnostic tone. It also checks the Phaser Canvas atlas with a 48 kHz Web Audio clock and a nonzero playable offset. The evidence directory contains renderer captures, the exact source pack, diagnostic audio and measurements. Speech articulation requires an independently qualified spoken fixture.
+
 Workflows are `proof-to-model`, `model-to-animation`, `model-to-action`, `blender-inspection`, `media`, dimension-driven `floor-plan-to-model` design/construction/export and `schematic-to-model` design, independent parts, mechanical assembly, sampled readiness and portable export. `capabilities --api-version 2` advertises the supported API/backends and exact build/resource identities without a host project. API v2 results are JSON on stdout; logs are on stderr and bounded task-local files. The result's `data` contains workflow status data; exported motion/action package formats use their new Hephaera identities. API 1 is rejected; existing historical packages and approvals are not silently relabeled.
 
 The host-context contract is implemented in `src/Bubo.Host/` and exercised by its executable tests. Its `bubo-host-context/v1` object contains the absolute project root and task, declared state/staging/tool/input/output roots, selected pipeline/engine and policy fingerprints, hash-bound rights/consent/review/input references, explicit existing native executable hashes, finite process budgets, and provisioning/promotion permissions. Permissions default false. References and input-only roots remain read-only; paths cannot escape or traverse Git metadata, aliases or reparse points. These cooperative checks and native process ownership are not an OS sandbox.
