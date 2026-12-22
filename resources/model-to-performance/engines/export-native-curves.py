@@ -1,4 +1,4 @@
-"""Decode a sealed performance into an engine-importable, face-only curve document."""
+"""Prepare face curves or an explicitly selected cinematic take from a sealed performance."""
 
 import argparse
 from hashlib import sha256
@@ -10,7 +10,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
 from performance_glb import (
-    MAX_GLB, animation, decode_glb, indexed, matching_time, quaternion_angle, require, track,
+    CLIP, MAX_GLB, animation, decode_glb, indexed, matching_time, quaternion_angle, require, track,
     verify_scene_clips, verify_weight_ownership,
 )
 
@@ -44,11 +44,11 @@ def read_file(path, limit, expected, size=None):
     return data
 
 
-def decode(package_dir, digest):
+def load_seal(package_dir, digest):
     require(not package_dir.is_symlink() and package_dir.is_dir(), "Expected a sealed package directory")
     require({entry.name for entry in package_dir.iterdir()} == FILES, "Incomplete or excessive runtime inventory")
     package = document(read_file(package_dir / "package.json", 1048576, digest))
-    require(package.get("schemaVersion") == "hephaera-performance-package/v1"
+    require(package.get("schemaVersion") == "hephaera-performance-package/v1" and package.get("clip") == CLIP
             and HEX.fullmatch(package.get("rigFingerprint", "")), "Invalid performance package identity")
     audio = package.get("audio")
     rate, end = package["clock"]["rate"], package["clock"]["length"]
@@ -75,6 +75,16 @@ def decode(package_dir, digest):
     if bindings.get("bodyClip") is not None:
         admitted_clips.append(bindings["bodyClip"])
     verify_scene_clips(gltf, bindings.get("scene"), admitted_clips)
+    return package, bindings, gltf, binary
+
+
+def decode(package_dir, digest):
+    return decode_face(*load_seal(package_dir, digest), digest)
+
+
+def decode_face(package, bindings, gltf, binary, digest):
+    rate = package["clock"]["rate"]
+    end = package["clock"]["length"]
     face = animation(gltf, package["clip"])
     channels = {}
     for channel in face["channels"]:
@@ -136,7 +146,7 @@ def decode(package_dir, digest):
     require(set(samples) == set(channels), "The sealed clip contains an unowned track")
     return {"schemaVersion": "hephaera-performance-native-curves/v1", "packageSha256": digest,
             "rigFingerprint": package["rigFingerprint"], "clip": package["clip"], "clock": package["clock"],
-            "audio": audio, "channels": result}
+            "audio": package.get("audio"), "channels": result}
 
 
 def main():
@@ -144,14 +154,34 @@ def main():
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--package-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--cinematic-policy", choices=("same-duration", "hold-shorter"))
+    parser.add_argument("--body-markers", type=Path)
+    parser.add_argument("--body-markers-sha256")
+    parser.add_argument("--verify-cinematic-sha256")
     args = parser.parse_args()
     try:
-        data = decode(args.package, args.package_sha256)
         require(not args.output.resolve().is_relative_to(args.package.resolve()),
                 "Keep converted data outside the sealed input inventory")
-        encoded = (json.dumps(data, separators=(",", ":"), allow_nan=False) + "\n").encode()
-        with args.output.open("xb") as stream:
-            stream.write(encoded)
+        if args.cinematic_policy:
+            from performance_cinematic import assemble, check_output, write_output
+            require(args.body_markers is not None and args.body_markers_sha256 is not None,
+                    "Cinematic assembly requires the exact reviewed body marker inventory")
+            source = load_seal(args.package, args.package_sha256)
+            decode_face(*source, args.package_sha256)
+            markers = document(read_file(args.body_markers, 1048576, args.body_markers_sha256))
+            model, payload, report = assemble(*source, args.package_sha256, markers, args.body_markers_sha256,
+                                              args.cinematic_policy)
+            if args.verify_cinematic_sha256 is None:
+                print(write_output(args.output, model, payload, report))
+            else:
+                check_output(args.output, model, payload, report, args.verify_cinematic_sha256, read_file)
+        else:
+            require(not any((args.body_markers, args.body_markers_sha256, args.verify_cinematic_sha256)),
+                    "Cinematic options require --cinematic-policy")
+            data = decode(args.package, args.package_sha256)
+            encoded = (json.dumps(data, separators=(",", ":"), allow_nan=False) + "\n").encode()
+            with args.output.open("xb") as stream:
+                stream.write(encoded)
     except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
         parser.exit(1, f"{error}\n")
 
