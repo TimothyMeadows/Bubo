@@ -1,4 +1,5 @@
-export function fixtureGlb({unlit = false, initialWink = 0.1, initialBodyX = 0, finalWink = 0.1, finalBodyX = 0} = {}) {
+export function fixtureGlb({unlit = false, initialWink = 0.1, initialBodyX = 0,
+  finalWink = 0.1, finalBodyX = 0, editDocument} = {}) {
   const arrays = [
     [0, 0, 0, 1, 0, 0, 0, 1, 0],
     [0, 0, 0, 0, 0, 0, 0, -0.4, 0],
@@ -38,6 +39,7 @@ export function fixtureGlb({unlit = false, initialWink = 0.1, initialBodyX = 0, 
     data.materials = [{extensions: {KHR_materials_unlit: {}}, pbrMetallicRoughness: {baseColorFactor: [0.16, 0.52, 0.88, 1]}}];
     for (const primitive of data.meshes[0].primitives) primitive.material = 0;
   }
+  editDocument?.(data);
   const json = new TextEncoder().encode(JSON.stringify(data));
   const padding = (4 - json.length % 4) % 4;
   const bytes = new Uint8Array(28 + json.length + padding + offset);

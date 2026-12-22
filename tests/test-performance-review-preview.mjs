@@ -254,6 +254,18 @@ await assert.rejects(openThreePerformanceReview({...options, localAudio: undefin
 await assert.rejects(openThreePerformanceReview({...options, runtime: {...runtime, packageSha256: 'c'.repeat(64)}}), /artifact digest/);
 await assert.rejects(openThreePerformanceReview({...options, diagnostics: {packageSha256: 'c'.repeat(64), notes: []}}), /exact package/);
 await assert.rejects(openThreePerformanceReview({...options, cameras: {...cameras, gameplay: cameras['close-up']}}), /distinct/);
+const outsidePicture = 'blob:https://review.example/98ec9bbf-818d-49bb-9417-84b1cee60d0b';
+class UnopenedLoader {
+  constructor() { assert.fail('An authored external GLB URI reached the loader.'); }
+}
+for (const editDocument of [
+  gltf => { gltf.buffers[0].uri = outsidePicture; },
+  gltf => { gltf.images = [{uri: outsidePicture}]; }
+]) {
+  const external = await makeReviewFixture({editDocument});
+  await assert.rejects(openThreePerformanceReview({...options, ...external, GLTFLoader: UnopenedLoader}), /GLB refers to external/);
+}
+console.log('PASS: exact sealed packages with authored blob references in buffers or images are rejected without constructing GLTFLoader.');
 for (const [field, value] of [
   ['buildSha256', [runtime.buildSha256]], ['buildSha256', runtime.buildSha256 + '\n'],
   ['packageSha256', [runtime.packageSha256]]

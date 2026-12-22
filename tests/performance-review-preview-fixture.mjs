@@ -54,8 +54,8 @@ export function fixtureWave(frames, {silent = false, sampleRate = rate, float = 
   return bytes;
 }
 
-export async function makeReviewFixture({voiced = true, silent = false, float = false} = {}) {
-  const glb = fixtureGlb({unlit: true, initialWink, initialBodyX, finalWink, finalBodyX});
+export async function makeReviewFixture({voiced = true, silent = false, float = false, editDocument} = {}) {
+  const glb = fixtureGlb({unlit: true, initialWink, initialBodyX, finalWink, finalBodyX, editDocument});
   const files = {'performance.glb': new Uint8Array(glb), 'bindings.json': encoded(bindings)};
   const identity = async name => ({path: name, bytes: files[name].length, sha256: await digest(files[name])});
   files['package.json'] = encoded({schemaVersion: 'hephaera-performance-package/v1', clip: bindings.clip, clock,
