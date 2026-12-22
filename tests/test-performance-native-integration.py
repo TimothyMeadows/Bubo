@@ -401,9 +401,10 @@ def provider_authority(root, case, selection, context, installation):
         require(terms.get("backend") == selection["backend"] == CASES[case][0]
                 and terms.get("sharedState") == context["roots"]["mediaState"],
                 "GNM terms differ from the exact backend and shared media state.")
-    require(datetime.now(timezone.utc) < min(grant_expires, terms_expire),
+    deadline = min(grant_expires, terms_expire)
+    require(datetime.now(timezone.utc) < deadline,
             "Provider authority expired before protected media verification.")
-    return grant
+    return grant, deadline
 
 
 def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None, check_claim=None):
@@ -421,14 +422,14 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
             check_dispatch()
         return provider_authority(root, case, selection, context, installation)
 
-    grant = verify_authority() if context is not None else None
+    grant, _ = verify_authority() if context is not None else (None, None)
     source = selection if speech else document(root, selection["source"], 1_048_576)[0]
     def verify_private_read():
         if check_claim:
             check_claim(source)
         if not speech:
             document(root, selection["source"], 1_048_576)
-        verify_authority()
+        return verify_authority()[1]
 
     if grant is not None and not speech:
         capture = source.get("capture") or {}
@@ -447,6 +448,14 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
             "The selected provider inventory must be bounded.")
     snapshot = tool_inventory(root, installation["toolRoot"], inventory, roots, speech) if rehash else None
     before = snapshot() if snapshot else None
+
+    def recheck_retained_inputs():
+        document(root, selection["installation"], 8_388_608)
+        deadline = verify_private_read() if context is not None else None
+        require(snapshot() == before, "The retained provider inventory changed during qualification.")
+        if deadline is not None:
+            require(datetime.now(timezone.utc) < deadline, "Provider authority expired before protected media verification.")
+
     files = [(selection[key], 65_536, 1) for key in ("terms", "authorization")]
     files.extend((item, MAX_ASSET, 1 if speech else 0) for item in inventory)
     media = []
@@ -457,9 +466,11 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         media.extend((source["capture"][key], bound, 1) for key, bound in
                      (("original", 2 * 1024**3), ("rgb", 512 * 1024**2 + 4096), ("timeline", 2 * 1024**2)))
 
-    def verify_files(inventory_files, before_body=None):
+    def verify_files(inventory_files, before_body=None, before_file=None):
         for item, bound, minimum in inventory_files:
             ref = file_ref(item)
+            if before_file:
+                before_file()
             file = project_path(root, ref["path"])
             if rehash:
                 try:
@@ -469,11 +480,9 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
 
     verify_files(files)
     if snapshot:
-        require(snapshot() == before, "The retained provider inventory changed before protected media verification.")
-    verify_files(media, verify_private_read if context is not None else None)
-    if snapshot:
-        require(snapshot() == before, "The retained provider inventory changed during qualification.")
-    return installation, source
+        verify_files(media, verify_private_read if context is not None else None, recheck_retained_inputs)
+        recheck_retained_inputs()
+    return (installation, source), recheck_retained_inputs if snapshot else None
 
 
 def callback_ticks(raw, receipt, mapping, track, clock, installation):
@@ -557,10 +566,11 @@ def callback_ticks(raw, receipt, mapping, track, clock, installation):
                 projected[channel]["keys"].append({"tick": str(position), "value": value})
                 moving |= measured_frame and abs(value - neutral) > .0001
                 emitted += 1
-    require(first == tick(receipt["firstCallback"], allow_preroll=True) and first <= interval
+    require(first == tick(receipt["firstCallback"], allow_preroll=True)
             and next_position == tick(receipt["finalCallbackEnd"], allow_preroll=True)
             and frames_before_zero <= 1801 and playable_frames <= playable_limit and emitted <= 600_000,
             "The real Audio2Face callbacks do not bind the receipt or satisfy the callback bounds.")
+    require(first <= 0, "The real Audio2Face callbacks do not cover provider sample zero.")
     require(covered_end == length, "The real Audio2Face callbacks do not cover the complete approved master interval.")
     require(next_position >= samples, "The real Audio2Face callbacks end before the approved provider sample count.")
     require(moving, "The real Audio2Face callbacks contain no measured in-interval motion.")
@@ -805,7 +815,7 @@ def qualify(options, report):
 
     retained_claim = check_claim = None
     if options.retained_report:
-        retained, _ = document(root, {"path": options.retained_report, "sha256": options.retained_report_sha256})
+        retained, retained_ref = document(root, {"path": options.retained_report, "sha256": options.retained_report_sha256})
         require(retained["schemaVersion"] == REPORT and retained["case"] == options.case
                 and retained["runtimeBuildSha256"] == build_id and retained["revision"] == options.revision
                 and retained["catalogueSha256"] == options.catalogue and retained["expectations"] == expectations_ref
@@ -820,8 +830,8 @@ def qualify(options, report):
         native_state = "retained-evidence-checked"
 
     try:
-        inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"], rehash=options.retained_report is not None,
-                                 context=delivery[2], check_dispatch=check_dispatch, check_claim=check_claim)
+        inputs, recheck_retained_inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"],
+            rehash=options.retained_report is not None, context=delivery[2], check_dispatch=check_dispatch, check_claim=check_claim)
     except FileNotFoundError as error:
         raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
     named_events(expectations["events"], clock_length(inputs[1]["clock"]), source=True)
@@ -831,6 +841,9 @@ def qualify(options, report):
         native_state = "executed"
     data = check_envelope(envelope, options.case, delivery)
     artifacts = check_provider(root, options.case, data, delivery, build_id, expectations, inputs, retained_claim)
+    if recheck_retained_inputs:
+        document(root, retained_ref)
+        recheck_retained_inputs()
     report.update(revision=options.revision, catalogueSha256=options.catalogue, runtimeBuildSha256=build_id,
                   expectations=expectations_ref, native={"status": native_state, "envelope": envelope, **artifacts})
 
@@ -850,6 +863,9 @@ def qualify(options, report):
             timing = dispatch_cli(binary, root, "contact-timing", timing_dispatch)
             contact = check_contact(root, timing["data"], timing_dispatch, package_ref, package, expectations["visibleEvents"])
             report["contactTiming"] = {"status": "measured", **contact}
+        if recheck_retained_inputs:
+            document(root, retained_ref)
+            recheck_retained_inputs()
 
 
 def arguments():
@@ -1115,6 +1131,29 @@ class Fixtures(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed from the exact speech receipt"):
                 read_speech_callbacks(root, "attempt", {"callbacks": ref})
 
+    def test_raw_callback_coverage_requires_provider_sample_zero(self):
+        clock = {"rate": 24_000, "length": "2400"}
+        installation = {"samplingRate": 48_000}
+        mapping = {"schemaVersion": "bubo-audio2face-map/v1", "bindings": [
+            {"group": "skin", "name": "Jaw", "channel": "jaw", "neutral": 0}]}
+
+        for first in (0, 1, 800):
+            with self.subTest(first_provider_sample=first):
+                starts = [first, *range(800 if first < 800 else 1600, 4800, 800)]
+                ends = starts[1:] + [4800]
+                expected = [{"tick": str((position + 1) // 2), "value": .875} for position in starts]
+                expected.append({"tick": "2400", "value": .875})
+                track = {"channels": [{"id": "jaw", "neutral": 0, "keys": expected}]}
+                raw = (struct.pack("<8s6i", b"BUBOA2F1", 48_000, 60, 1, 4800, 1, len(starts))
+                       + b"\0\x03Jaw" + b"".join(struct.pack("<qqf", start, end, .875) for start, end in zip(starts, ends)))
+                receipt = {"providerRate": 48_000, "frameRate": {"numerator": 60, "denominator": 1},
+                           "frameCount": len(starts), "firstCallback": str(first), "finalCallbackEnd": "4800", "unmappedNames": []}
+                if first == 0:
+                    self.assertEqual(callback_ticks(raw, receipt, mapping, track, clock, installation), {0, 400, 800, 1200, 1600, 2000})
+                else:
+                    with self.assertRaisesRegex(ValueError, "cover provider sample zero"):
+                        callback_ticks(raw, receipt, mapping, track, clock, installation)
+
     def test_retained_provider_inputs_are_rehashed_before_accepting_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1131,7 +1170,9 @@ class Fixtures(unittest.TestCase):
                             put("tools/provider/runtime/worker.bin", b"worker")]}
             choice = {key: put(key + ".json", {"fixture": key}) for key in ("terms", "authorization", "map")}
             choice.update(installation=put("installation.json", installation), wav=put("take.wav", b"fixture WAV"))
-            self.assertEqual(provider_inputs(root, "speech", choice, roots, rehash=True), (installation, choice))
+            inputs, recheck = provider_inputs(root, "speech", choice, roots, rehash=True)
+            self.assertEqual(inputs, (installation, choice))
+            recheck()
             for name in ("terms.json", "authorization.json", "tools/provider/model.bin",
                          "tools/provider/runtime/worker.bin", "take.wav", "map.json"):
                 with self.subTest(name=name):
@@ -1162,11 +1203,14 @@ class Fixtures(unittest.TestCase):
 
             tool = "tools/selected"
             dependency = put(tool + "/native/inventoried.bin", b"fixture dependency")
-            installation = {"toolRoot": tool, "files": [dependency], "modelId": "fixture-provider"}
+            installation = {"toolRoot": tool, "files": [dependency], "modelId": "fixture-provider",
+                            "model": dependency, "sdkRevision": "a" * 40, "samplingRate": 48_000}
             roots = {"tools": ["tools"], "state": "state", "staging": "stage", "mediaState": "media"}
             selection = {key: put(key + ".json", {"fixture": key}) for key in ("terms", "authorization", "map")}
             selection.update(installation=put("installation.json", installation), wav=put("take.wav", b"fixture WAV"),
-                             clock={"rate": 24_000, "length": "100"})
+                             clock={"rate": 24_000, "length": "100"}, playableStart="0", playableEnd="100",
+                             map=put("map.json", {"schemaVersion": "bubo-audio2face-map/v1", "bindings": [
+                                 {"group": "skin", "name": "Jaw", "channel": "jaw", "neutral": 0}]}))
             grant = {"schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture", "purpose": WORKFLOW,
                      "scope": "speech-analysis", "source": selection["wav"], "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
             terms = {"schemaVersion": "bubo-audio2face-terms/v1", "task": "fixture", "purpose": "local-audio2face-inference",
@@ -1188,12 +1232,23 @@ class Fixtures(unittest.TestCase):
             claim_path = roots["mediaState"] + "/model-to-performance/audio2face/" + selection["wav"]["sha256"] + "/claim-" + attempt_id + ".json"
             claim = put(claim_path, {"attempt": attempt, "requestId": "retained-fixture", "runtimeBuildSha256": build,
                 "task": "fixture", "installation": selection["installation"], "terms": selection["terms"], "wav": selection["wav"]})
+            track = put(attempt + "/speech-track.json", {"schemaVersion": "bubo-face-track/v1", "kind": "speech",
+                "clock": selection["clock"], "channels": [{"id": "jaw", "neutral": 0, "keys": [
+                    {"tick": "0", "value": .875}, {"tick": "100", "value": .875}]}]})
+            callbacks = put(attempt + "/result.bin", struct.pack("<8s6i", b"BUBOA2F1", 48_000, 60, 1, 200, 1, 1)
+                + b"\0\x03Jaw" + struct.pack("<qqf", 0, 200, .875))
+            evidence = put(attempt + "/receipt.json", {"schemaVersion": "bubo-performance-speech/v1",
+                "backend": CASES["speech"][0], "runtimeBuildSha256": build, "track": track, "original": selection["wav"],
+                "model": installation["model"], "sdkRevision": installation["sdkRevision"], "filterDelay": "0",
+                "resampler": "centered-hann-sinc-v1", "timingQualification": "needs-reviewed-visible-event-measurement",
+                "callbacks": callbacks, "providerRate": 48_000, "frameRate": {"numerator": 60, "denominator": 1},
+                "frameCount": 1, "firstCallback": "0", "finalCallbackEnd": "200", "unmappedNames": [],
+                **{key: selection[key] for key in ("clock", "installation", "authorization", "terms", "map", "playableStart", "playableEnd")}})
             envelope = {"schemaVersion": "bubo-execution-result/v1", "apiVersion": 2, "workflow": WORKFLOW,
                         "status": "succeeded", "operation": "speech", "requestId": "retained-fixture",
                         "requestSha256": request["sha256"], "hostContextSha256": context["sha256"],
                         "data": {"operation": "speech", "stage": "inferred-track", "qualified": False,
-                                 "track": {"path": attempt + "/speech-track.json", "sha256": "d" * 64},
-                                 "evidence": {"path": attempt + "/receipt.json", "sha256": "e" * 64}}}
+                                 "track": track, "evidence": evidence}}
             retained = put("retained.json", {"schemaVersion": REPORT, "case": "speech", "revision": revision,
                            "catalogueSha256": catalogue, "runtimeBuildSha256": build, "expectations": expectations,
                            "native": {"status": "executed", "envelope": envelope, "claim": claim}})
@@ -1205,16 +1260,17 @@ class Fixtures(unittest.TestCase):
                     "--revision", revision, "--catalogue", catalogue, "--build-receipt-sha256", build_receipt["sha256"],
                     "--request", request["path"], "--context", context["path"], "--expectations", expectations["path"],
                     "--retained-report", retained["path"], "--retained-report-sha256", retained["sha256"]]
-            # Mock only machine and build admission and the later provider evidence
-            # consumer. Exercise the real retained report route and installed files.
+            # Isolate machine and build admission. Consume the real retained
+            # report, physical files and synthetic callback packet.
             with mock.patch.object(sys, "argv", argv), mock.patch.object(platform, "machine", return_value="x86_64"), \
                     mock.patch.object(sys.modules[__name__], "check_runtime", return_value=(binary, caps, build)), \
-                    mock.patch.object(sys.modules[__name__], "check_provider", return_value={}) as consumer, \
+                    mock.patch.object(sys.modules[__name__], "check_provider", wraps=check_provider) as consumer, \
                     mock.patch.object(sys.modules[__name__], "dispatch_cli", side_effect=AssertionError("retained checks cannot launch a worker")):
                 options = arguments()
                 report = {}
                 qualify(options, report)
                 self.assertEqual(report["native"]["status"], "retained-evidence-checked")
+                self.assertEqual(report["native"]["trackEventTicks"], {"closure": "0"})
                 self.assertEqual(consumer.call_count, 1)
                 self.assertEqual(consumer.call_args.args[-2], (installation, selection))
                 wav_path = root / selection["wav"]["path"]
@@ -1244,8 +1300,35 @@ class Fixtures(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory: " + rogue):
                     qualify(options, {})
                 self.assertEqual(consumer.call_count, 1)
+                (root / rogue).unlink()
 
-            (root / rogue).unlink()
+                read_packet = read_speech_callbacks
+                for changed in ("installation", "authorization", "inventory"):
+                    with self.subTest(changed_during_evidence=changed):
+                        victim = root / (rogue if changed == "inventory" else selection[changed]["path"])
+                        former = victim.read_bytes() if victim.exists() else None
+                        consumed = []
+
+                        def mutate_after_packet(*args):
+                            packet = read_packet(*args)
+                            consumed.append(packet[1])
+                            victim.write_bytes((former or b"") + b" ")
+                            return packet
+
+                        denied = {}
+                        expected = "Unexpected entry|JSON artifact identity changed|Retained provider input failed verification"
+                        try:
+                            with mock.patch.object(sys.modules[__name__], "read_speech_callbacks", side_effect=mutate_after_packet), \
+                                    self.assertRaisesRegex(ValueError, expected):
+                                qualify(options, denied)
+                            self.assertEqual(consumed, [callbacks])
+                            self.assertNotIn("native", denied)
+                        finally:
+                            if former is None:
+                                victim.unlink()
+                            else:
+                                victim.write_bytes(former)
+
             empty = root / tool / "unlisted-empty-directory"
             empty.mkdir()
             with self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory: .*unlisted-empty-directory"):
@@ -1403,6 +1486,38 @@ class Fixtures(unittest.TestCase):
                 provider_inputs(root, "capture", chosen, roots, rehash=True, context=context)
             self.assertEqual(opened, set())
             source_path.write_bytes(source_bytes)
+
+            original = root / private["original"]["path"]
+            rogue = root / "tools/gnm/added-during-capture.bin"
+            physical_file = held_file
+            counts = []
+
+            @contextmanager
+            def observe_capture(file, *args, **kwargs):
+                with physical_file(file, *args, **kwargs) as stream:
+                    if file != original:
+                        yield stream
+                        return
+
+                    class Capture:
+                        def read(self, length):
+                            data = stream.read(length)
+                            if data and not counts:
+                                counts.append(len(data))
+                                rogue.write_bytes(b"new dependency during the original video read")
+                            return data
+
+                    yield Capture()
+
+            with mock.patch.object(Path, "open", track_private_opens), \
+                    mock.patch.object(sys.modules[__name__], "held_file", side_effect=observe_capture), \
+                    self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory"):
+                provider_inputs(root, "capture", chosen, roots, rehash=True, context=context)
+            self.assertEqual(counts, [original.stat().st_size])
+            self.assertEqual(opened, {original})
+            rogue.unlink()
+            opened.clear()
+
             for scenario in ("missing", "foreign", "exact"):
                 with self.subTest(scenario=scenario), mock.patch.object(Path, "open", track_private_opens):
                     claim = put(claim_path, dict(claim_fields, authorization=terms) if scenario == "foreign" else claim_fields)
@@ -1414,8 +1529,13 @@ class Fixtures(unittest.TestCase):
                             check_claim=lambda packet: provider_claim(root, "capture", attempt, dispatch, build, packet, claim))
 
                     if scenario == "exact":
-                        verify()
+                        _, closing_check = verify()
                         self.assertEqual(opened, private_paths)
+                        closing_check()
+                        source_path.write_bytes(source_bytes + b" ")
+                        with self.assertRaisesRegex(ValueError, "JSON artifact identity changed"):
+                            closing_check()
+                        source_path.write_bytes(source_bytes)
                     else:
                         expected = (FileNotFoundError, "claim-") if scenario == "missing" else (ValueError, "never reserved")
                         with self.assertRaisesRegex(*expected):
