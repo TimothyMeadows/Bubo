@@ -12,6 +12,10 @@ cmake --build .bubo/audio2face-build --config Release
 
 The SDK output directory must contain `include` and the exact `lib/audio2x` link library. For multi-configuration SDK builds, set `AUDIO2X_LIBRARY` explicitly to the selected Release link library during configuration. Install the worker, SDK and dependency libraries together in a dedicated project tool closure. Keep the target registry limited to `win-x64` or `linux-x64` with compatible CUDA hardware. This CMake source stays outside ordinary CPU builds. Sources and interface documentation are available in the [pinned SDK](https://github.com/NVIDIA/Audio2Face-3D-SDK/tree/1ca0f02535ed774f5dbcd724a31cd486368dc783) and the [model terms and component matrix](https://github.com/NVIDIA/Audio2Face-3D).
 
+### PCM digest dependency
+
+Windows uses the system CNG `bcrypt.dll`. Linux requires OpenSSL 3 headers and shared `libcrypto` for this worker build. Include the approved real `libcrypto.so.3` file beside the Linux live worker and record its digest in the installation inventory. Inspect that exact binary's `NEEDED` entries and include any redistributable additional runtime libraries required by the selected OpenSSL build in the verified closure. Distribution builds may depend on zlib and zstd as well as the target's compatible system loader and C runtime. Keep their notices with the installation. Bubo checks the Linux crypto library's inventory before the worker preparation opens the WAV.
+
 ## Protected speech operation
 
 Under a full-art LOCAL host selection with an explicit hash-bound media policy and shared media-state root, register the exact reviewed WAV as `input`, its `speech-analysis` grant as `rights`, the mapping and installation as `input`, and the installation terms as `rights`. Register the exact worker executable as a host tool. Use the built Bubo apphost for GPU operations so the existing GPU guardian can own execution and verify exact hashes after queueing. A bounded attempt claim is reserved on the shared project ledger immediately before launch. A failed, interrupted or cancelled attempt keeps its claim and private evidence. A changed task ID does not reset the source's allowance.
@@ -32,7 +36,7 @@ The `stream` operation accepts the explicit `audio2face-3d-regression` profile. 
 
 The pipe opens only the selected request and starts one owned native worker. The game submits ranges of the approved take in order and reads playable PCM as inference covers its face timeline. Sample facial presentation at the audio device's actual position. The last playable sample waits for complete facial coverage. An interruption, deadline, or closed connection retires the worker and leaves private attempt evidence. This profile starts from a completed WAV and does not perform streaming speech synthesis. Neither the provider path nor device latency is natively qualified in the current ARM64 fixture environment.
 
-The private worker invocation `bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY` accepts the same complete approved `BUBOPCM1` packet. The owner supplies a private attempt directory and leaves the result subdirectory absent for the worker to create. This mode feeds 512-sample blocks into one persistent host-solver regression executor. It dispatches the SDK's available inference windows during intake, so a sufficiently long input can produce callbacks before EOF. Short takes may produce their first frame during the final drain. The worker does not acquire audio, change source admission, or provide an engine playback endpoint.
+The private worker invocation `bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY --pcm-sha256 SHA256` takes the digest of the exact prepared `BUBOPCM1` packet. The worker loads a bounded owned copy and verifies its header and PCM bytes before opening the GPU solver. The owner supplies an attempt directory and leaves the result subdirectory absent for the worker to create. Unix attempts and their PCM files use owner-only permissions. On Windows they inherit access from the selected state location, which must already be restricted to authorized users. The worker feeds the verified samples in 512-sample blocks to one persistent host-solver regression executor. It dispatches the SDK's available inference windows during intake, so a sufficiently long input can produce callbacks before EOF. Short takes may produce their first frame during the final drain.
 
 Result files publish individually by renaming a closed pending file within the owned directory. The private little-endian format is:
 
@@ -50,4 +54,11 @@ The standalone C++ test below exercises the identical CPU packet writer when no 
 mkdir -p .bubo
 c++ -std=c++20 tests/test-audio2face-stream-packets.cpp -o .bubo/audio2face-stream-packets-test
 .bubo/audio2face-stream-packets-test .bubo/audio2face-stream-test-result
+```
+
+Run the standalone PCM custody test with an installed OpenSSL 3 development package on Linux. On Windows, use the Windows SDK and link `bcrypt.lib` (`-lbcrypt` with MinGW).
+
+```bash
+c++ -std=c++20 tests/test-audio2face-pcm.cpp -lcrypto -o .bubo/audio2face-pcm-test
+.bubo/audio2face-pcm-test
 ```

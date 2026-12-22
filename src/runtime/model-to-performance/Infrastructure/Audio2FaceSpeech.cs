@@ -57,6 +57,12 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         if (host.MaxPrivateBytes is not null && !runner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("Selected Audio2Face memory ceiling cannot be enforced on this host.");
         var closure = AdmitInstallation(install, cancellation);
+        if (keepPlayableAudio && OperatingSystem.IsLinux())
+        {
+            var crypto = Path.GetDirectoryName(install.Worker.Path) + "/libcrypto.so.3";
+            if (!closure.Any(file => file.Path == crypto))
+                throw new InvalidOperationException("The OpenSSL 3 runtime library must be inventoried next to the live Audio2Face worker.");
+        }
         if (Overlap(input.Attempt, install.ToolRoot))
             throw new InvalidOperationException("The private Audio2Face attempt overlaps the selected installation.");
         if (Overlap(input.Wav.Path, install.ToolRoot) || Overlap(input.Wav.Path, input.Attempt))
@@ -89,7 +95,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             var pcm = PcmWave.Resample(decoded, install.SamplingRate, cancellation);
             try
             {
-                Directory.CreateDirectory(directory);
+                CreateAttemptDirectory(directory);
                 var pcmPath = input.Attempt + "/audio.pcm";
                 var recordedPcm = WriteOwnedPcm(workspace.ResolveWrite(pcmPath), pcmPath, install.SamplingRate, pcm);
                 if (!keepPlayableAudio) Array.Clear(decoded.Samples);
@@ -104,9 +110,17 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         }
     }
 
+    internal static void CreateAttemptDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
+        else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
     internal static FileIdentity WriteOwnedPcm(string outputPath, string relative, int rate, float[] pcm)
     {
-        using var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        using var output = new FileStream(outputPath, options);
         using var hash = SHA256.Create();
         using var hashing = new CryptoStream(output, hash, CryptoStreamMode.Write, leaveOpen: true);
         using var buffered = new BufferedStream(hashing, 64 * 1024);
@@ -137,7 +151,9 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var model = workspace.Resolve(install.Model.Path);
         var pcm = workspace.Resolve(prepared.Pcm.Path);
         var result = workspace.ResolveWrite(resultPath);
-        string[] arguments = incremental ? ["--stream", model, pcm, result] : [model, pcm, result];
+        string[] arguments = incremental
+            ? ["--stream", model, pcm, result, "--pcm-sha256", prepared.Pcm.Sha256]
+            : [model, pcm, result];
         var spec = new GpuProcessSpec(worker, arguments, prepared.Directory,
             workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
             host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds));

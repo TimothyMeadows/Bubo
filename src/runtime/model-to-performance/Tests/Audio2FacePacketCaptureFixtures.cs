@@ -13,13 +13,23 @@ static class Audio2FacePacketCaptureFixtures
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-packets-");
         try
         {
-            var path = Path.Combine(root.FullName, "audio.pcm");
+            var shared = Directory.CreateDirectory(Path.Combine(root.FullName, "shared")).FullName;
+            const UnixFileMode ownerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            const UnixFileMode ownerDirectory = ownerFile | UnixFileMode.UserExecute;
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(shared, ownerDirectory
+                | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            var pcmAttempt = Path.Combine(shared, "attempt");
+            Audio2FaceSpeech.CreateAttemptDirectory(pcmAttempt);
+            var path = Path.Combine(pcmAttempt, "audio.pcm");
             float[] original = [-.25f, .75f, -.125f];
             using var expected = new MemoryStream();
             Audio2FaceTrack.WritePcm(expected, 16_000, original);
             var admitted = Audio2FaceSpeech.WriteOwnedPcm(path, "attempt/audio.pcm", 16_000, original);
             check(admitted.Path == "attempt/audio.pcm" && File.ReadAllBytes(path).AsSpan().SequenceEqual(expected.ToArray()),
                 "Audio2Face hashes the exact existing PCM format as it writes the admitted samples");
+            if (!OperatingSystem.IsWindows())
+                check(File.GetUnixFileMode(pcmAttempt) == ownerDirectory && File.GetUnixFileMode(path) == ownerFile,
+                    "Audio2Face restricts the attempt directory and derived PCM despite a shared parent");
             File.Move(path, path + ".original");
             _ = Audio2FaceSpeech.WriteOwnedPcm(path, admitted.Path, 16_000, [.25f, .5f, .125f]);
             check(admitted.Sha256 == Convert.ToHexStringLower(SHA256.HashData(expected.ToArray()))

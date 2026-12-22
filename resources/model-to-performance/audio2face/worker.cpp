@@ -2,7 +2,7 @@
 #include <audio2x/cuda_stream.h>
 #include <audio2x/cuda_utils.h>
 
-#include "stream_packets.h"
+#include "pcm_packet.h"
 
 #include <algorithm>
 #include <array>
@@ -29,46 +29,9 @@ void check(std::error_code error, const char* action) {
     if (error) throw std::system_error(error, action);
 }
 
-template <typename Type> Type read(std::istream& stream) {
-    Type value{};
-    require(static_cast<bool>(stream.read(reinterpret_cast<char*>(&value), sizeof(value))), "Truncated PCM packet");
-    return value;
-}
-
-struct Audio {
-    std::uint32_t rate{};
-    std::vector<float> samples;
-};
-
-struct PcmHeader {
-    std::uint32_t rate;
-    std::uint32_t count;
-};
-
-PcmHeader read_pcm_header(std::istream& input) {
-    std::array<char, 8> header{};
-    require(static_cast<bool>(input.read(header.data(), header.size()))
-        && std::string(header.data(), header.size()) == "BUBOPCM1", "Missing PCM packet");
-    const auto rate = read<std::uint32_t>(input);
-    const auto count = read<std::uint32_t>(input);
-    require(rate >= 8000 && rate <= 96000 && count >= 1 && count <= rate * 100, "Unsupported PCM bounds");
-    return {rate, count};
-}
-
-void read_pcm_samples(std::istream& input, std::span<float> samples) {
-    for (auto& sample : samples) {
-        sample = read<float>(input);
-        require(std::isfinite(sample) && std::abs(sample) <= 1.0f, "Invalid normalized PCM");
-    }
-}
-
-Audio read_audio(const std::filesystem::path& path) {
+PcmAudio read_audio(const std::filesystem::path& path, std::optional<std::string_view> expected) {
     std::ifstream input(path, std::ios::binary);
-    const auto header = read_pcm_header(input);
-    Audio audio {header.rate, std::vector<float>(header.count)};
-    read_pcm_samples(input, audio.samples);
-    require(input.peek() == std::char_traits<char>::eof(), "PCM packet has extra data");
-    return audio;
+    return read_pcm(input, expected);
 }
 
 void collect_names(std::vector<NamedWeight>& names, nva2f::IBlendshapeSolver* solver, std::uint8_t group) {
@@ -181,7 +144,7 @@ void retire_failed(Bundle& bundle) {
     bundle.reset(); // Retire SDK owners while callback and source memory still exist.
 }
 
-void write_results(const std::filesystem::path& path, const Audio& audio, std::uint32_t numerator,
+void write_results(const std::filesystem::path& path, const PcmAudio& audio, std::uint32_t numerator,
     std::uint32_t denominator, const std::vector<NamedWeight>& names, const std::vector<Frame>& frames) {
     require(!std::filesystem::exists(path), "Result destination must be fresh");
     auto pending = path;
@@ -202,8 +165,8 @@ void write_results(const std::filesystem::path& path, const Audio& audio, std::u
     std::filesystem::rename(pending, path);
 }
 
-void run_offline(const char* model, const char* pcm, const char* result) {
-    const auto audio = read_audio(pcm);
+void run_offline(const char* model, const char* pcm, const char* result, std::optional<std::string_view> expected) {
+    const auto audio = read_audio(pcm, expected);
     Collector collector;
     std::vector<float> neutral;
     auto session = open_regression(model, audio.rate);
@@ -240,19 +203,15 @@ void run_offline(const char* model, const char* pcm, const char* result) {
     }
 }
 
-void run_stream(const char* model, const char* pcm, const char* result) {
+void run_stream(const char* model, const char* pcm, const char* result, std::optional<std::string_view> expected) {
     require(!std::filesystem::exists(std::filesystem::symlink_status(result)), "Streaming result directory must be fresh");
-    std::ifstream input(pcm, std::ios::binary | std::ios::ate);
-    const auto fileSize = input.tellg();
-    require(static_cast<bool>(input.seekg(0)), "Cannot open complete PCM input");
-    const auto header = read_pcm_header(input);
-    require(fileSize == std::streampos(16 + static_cast<std::streamoff>(header.count) * static_cast<std::streamoff>(sizeof(float))),
-        "PCM packet has an unmatched file length");
+    const auto input = read_audio(pcm, expected);
+    const auto inputCount = static_cast<std::uint32_t>(input.samples.size());
 
     Collector collector;
     std::vector<float> neutral;
-    std::array<float, 512> inputBlock{};
-    auto session = open_regression(model, header.rate);
+    constexpr std::uint32_t inputBlock = 512;
+    auto session = open_regression(model, input.rate);
     auto& bundle = session.bundle;
     try {
         auto& executor = bundle->GetExecutor();
@@ -263,7 +222,7 @@ void run_stream(const char* model, const char* pcm, const char* result) {
         collector.frames.reserve(kMaxBatchFrames);
         set_neutral(*bundle, neutral);
         check(executor.SetResultsCallback(receive_frame, &collector), "Register blendshape callback");
-        StreamPackets packets(result, header.rate, session.numerator, session.denominator, header.count, session.names);
+        StreamPackets packets(result, input.rate, session.numerator, session.denominator, inputCount, session.names);
 
         std::uint32_t acceptedSamples = 0;
         std::size_t dispatched = 0;
@@ -285,16 +244,14 @@ void run_stream(const char* model, const char* pcm, const char* result) {
                 }
                 if (dispatched % kMaxBatchFrames == 0) emit();
             }
-            // Accumulate accepts a host view asynchronously. Do not reuse the block early,
-            // even when too little input is available to schedule an execution yet.
+            // Finish the CUDA intake even if this block alone did not make a frame ready.
             check(cuda.Synchronize(), "Drain streaming CUDA input and results");
             emit();
         };
 
-        while (acceptedSamples < header.count) {
-            const auto count = std::min(header.count - acceptedSamples, static_cast<std::uint32_t>(inputBlock.size()));
-            read_pcm_samples(input, std::span(inputBlock).first(count));
-            check(audio.Accumulate(nva2x::HostTensorFloatConstView{inputBlock.data(), count}, cuda.Data()), "Accumulate streaming PCM");
+        while (acceptedSamples < inputCount) {
+            const auto count = std::min(inputCount - acceptedSamples, inputBlock);
+            check(audio.Accumulate(nva2x::HostTensorFloatConstView{input.samples.data() + acceptedSamples, count}, cuda.Data()), "Accumulate streaming PCM");
             acceptedSamples += count;
             require(audio.NbAccumulatedSamples() == acceptedSamples, "Unexpected accumulated PCM count");
             drain_ready();
@@ -304,7 +261,6 @@ void run_stream(const char* model, const char* pcm, const char* result) {
             const auto keepFrom = std::min(executor.GetNextAudioSampleToRead(0), static_cast<std::size_t>(acceptedSamples));
             if (keepFrom > audio.NbDroppedSamples()) check(audio.DropSamplesBefore(keepFrom), "Retire consumed PCM buffers");
         }
-        require(input.peek() == std::char_traits<char>::eof() && input.eof() && !input.bad(), "PCM packet has extra or unreadable data");
         check(audio.Close(), "Close streaming PCM input");
         const auto frameCount = executor.GetTotalNbFrames(0);
         require(frameCount > 0 && frameCount <= collector.limit && collector.received <= frameCount, "Invalid streaming frame budget");
@@ -322,12 +278,16 @@ void run_stream(const char* model, const char* pcm, const char* result) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 5 && std::string_view(argv[1]) == "--stream") run_stream(argv[2], argv[3], argv[4]);
-        else {
-            require(argc == 4, "Usage: bubo-audio2face MODEL_JSON PCM_PACKET RESULT_PACKET\n"
-                "       bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY");
-            run_offline(argv[1], argv[2], argv[3]);
-        }
+        const bool streaming = argc > 1 && std::string_view(argv[1]) == "--stream";
+        const int firstPath = streaming ? 2 : 1;
+        const int required = firstPath + 3;
+        const bool hasDigest = argc == required + 2 && std::string_view(argv[required]) == "--pcm-sha256";
+        require(hasDigest || (!streaming && argc == required),
+            "Usage: bubo-audio2face MODEL_JSON PCM_PACKET RESULT_PACKET [--pcm-sha256 SHA256]\n"
+            "       bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY --pcm-sha256 SHA256");
+        const auto expected = hasDigest ? std::optional<std::string_view>(argv[required + 1]) : std::nullopt;
+        const auto execute = streaming ? run_stream : run_offline;
+        execute(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Audio2Face worker failed: " << error.what() << '\n';
