@@ -1,5 +1,6 @@
-using System.Text.Json;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
 using Bubo.Performance.Infrastructure;
@@ -17,7 +18,7 @@ internal static class Audio2FaceOfflineGuardianFixture
     const string Observation = "fixture-observation.json";
     const string DigestVariable = "BUBO_AUDIO2FACE_PCM_SHA256";
 
-    internal static bool IsWorker => Path.GetFileNameWithoutExtension(Environment.ProcessPath) == Image;
+    internal static bool IsWorker => Path.GetFileNameWithoutExtension(Environment.ProcessPath) is Image or "bubo-audio2face";
 
     internal static int Worker(string[] arguments)
     {
@@ -26,7 +27,9 @@ internal static class Audio2FaceOfflineGuardianFixture
             Console.Error.WriteLine("The offline fixture requires exactly MODEL PCM RESULT.");
             return 43;
         }
-        var mode = JsonSerializer.Deserialize<string>(File.ReadAllBytes(model));
+        using var descriptor = JsonDocument.Parse(File.ReadAllBytes(model));
+        var mode = descriptor.RootElement.ValueKind == JsonValueKind.String
+            ? descriptor.RootElement.GetString() : descriptor.RootElement.GetProperty("fixtureMode").GetString();
         var digest = Environment.GetEnvironmentVariable(DigestVariable);
         var before = Workspace.Hash(pcm);
         if (mode is "disagreement" or "legacy")
@@ -44,7 +47,22 @@ internal static class Audio2FaceOfflineGuardianFixture
             Console.Error.WriteLine("The CPU fixture PCM differs from the admitted packet digest.");
             return 42;
         }
-        File.WriteAllText(output, "CPU callback placeholder");
+        if (mode == "public-generate")
+        {
+            using var writer = new BinaryWriter(File.Create(output));
+            writer.Write("BUBOA2F1"u8);
+            foreach (var value in new[] { Rate, 60, 1, 2, 1, 2 }) writer.Write(value);
+            writer.Write((byte)0);
+            writer.Write((byte)3);
+            writer.Write("jaw"u8);
+            writer.Write(-267L);
+            writer.Write(0L);
+            writer.Write(0f);
+            writer.Write(0L);
+            writer.Write(267L);
+            writer.Write(.5f);
+        }
+        else File.WriteAllText(output, "CPU callback placeholder");
         return 0;
     }
 
@@ -64,6 +82,9 @@ internal static class Audio2FaceOfflineGuardianFixture
                 "initial-withdrawal", "leased-withdrawal", "leased-partial-withdrawal", "wave-as-grant", "wave-as-installation",
                 "public-loader", "public-loader-oversized" })
                 await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
+            if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+                await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, "public-generate")).FullName, apphost, "public-generate", check);
+            else Console.WriteLine("NOT RUN: the full public three-argument Generate CPU worker fixture requires an x64 apphost.");
         }
         finally { root.Delete(recursive: true); }
     }
@@ -79,7 +100,8 @@ internal static class Audio2FaceOfflineGuardianFixture
             return Identity(name);
         }
 
-        var workerName = Image + (OperatingSystem.IsWindows() ? ".exe" : "");
+        var publicGenerate = mode == "public-generate";
+        var workerName = (publicGenerate ? "bubo-audio2face" : Image) + (OperatingSystem.IsWindows() ? ".exe" : "");
         var tool = Directory.CreateDirectory(Path.Combine(root, ToolRoot));
         File.Copy(apphost, Path.Combine(tool.FullName, workerName));
         if (!OperatingSystem.IsWindows())
@@ -93,7 +115,20 @@ internal static class Audio2FaceOfflineGuardianFixture
                 File.Copy(member, Path.Combine(tool.FullName, name));
         }
         var worker = Identity(ToolRoot + "/" + workerName);
-        var model = Json(ToolRoot + "/model.json", mode);
+        var model = publicGenerate ? Json(ToolRoot + "/model.json", new
+        {
+            fixtureMode = mode, networkInfoPath = "fixture.bin", networkPath = "fixture.bin", emotionDatabasePath = "fixture.bin",
+            modelConfigPath = "fixture.bin", modelDataPath = "fixture.bin", blendshapePaths = new
+            {
+                skin = new { config = "fixture.bin", data = "fixture.bin" },
+                tongue = new { config = "fixture.bin", data = "fixture.bin" }
+            }
+        }) : Json(ToolRoot + "/model.json", mode);
+        if (publicGenerate)
+        {
+            File.WriteAllText(Path.Combine(tool.FullName, OperatingSystem.IsWindows() ? "audio2x.dll" : "libaudio2x.so"), "inert CPU fixture");
+            File.WriteAllText(Path.Combine(tool.FullName, "fixture.bin"), "inert fixture model");
+        }
         var inventory = Directory.EnumerateFiles(tool.FullName).Order(StringComparer.Ordinal)
             .Select(file => Identity(ToolRoot + "/" + Path.GetFileName(file))).ToArray();
         var installation = new SpeechInstallation("bubo-audio2face-installation/v1", "1ca0f02535ed774f5dbcd724a31cd486368dc783",
@@ -156,7 +191,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 if (mode == "leased-partial-withdrawal") WithdrawAuthorization();
             }, mode == "leased-partial-withdrawal" ? 32 : int.MaxValue);
         }, reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
-        var usePublicLoader = mode is "public-loader" or "public-loader-oversized";
+        var usePublicLoader = publicGenerate || mode is "public-loader" or "public-loader-oversized";
         var host = usePublicLoader ? HostExecutionContext.Load(root, context.Path)
             : HostExecutionContext.Load(root, context.Path, verification, safety.Token);
         var workspace = new Workspace(root, host);
@@ -235,6 +270,24 @@ internal static class Audio2FaceOfflineGuardianFixture
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
             clock, new Tick(0), new Tick(2), 1);
+        if (publicGenerate)
+        {
+            var eligible = 0;
+            IPerformanceSpeech original = speech;
+            var projection = await original.Generate(input, token =>
+            {
+                token.ThrowIfCancellationRequested();
+                eligible++;
+                return Task.CompletedTask;
+            }, safety.Token);
+            var (closed, job) = ReadGuardian(root);
+            check(eligible == 1 && closed.Status == "succeeded" && closed.NativeRetired
+                && job.ContextSha256 == host.ContextSha256 && job.Process.Arguments.Length == 3
+                && projection.Track.Clock == clock && projection.Track.Channels.Single().Keys[^1].Value == .5
+                && projection.Callbacks == Identity(result),
+                "the original public loader and three-argument Generate run the CPU worker through the real guardian");
+            return;
+        }
         var positive = Prepare(attempt);
         var directory = positive.Directory;
         var pcm = positive.Pcm;
@@ -287,6 +340,21 @@ internal static class Audio2FaceOfflineGuardianFixture
         if (mode == "disagreement")
             check(File.ReadAllText(Path.Combine(directory, "worker.log")).Contains("PCM differs from the admitted packet digest", StringComparison.Ordinal),
                 "A PCM disagreement after actual guardian verification is refused by the worker");
+        if (mode == "public-loader")
+        {
+            File.AppendAllText(workspace.Resolve(host.ContextPath), " ");
+            var rejected = false;
+            try
+            {
+                await speech.LaunchOwned(input, positive, result, incremental: false, _ => Task.CompletedTask, safety.Token);
+            }
+            catch (InvalidOperationException error) when (error.Message.Contains("Host context hash changed", StringComparison.Ordinal))
+            {
+                rejected = true;
+            }
+            check(rejected && Directory.GetDirectories(Path.Combine(root, State, "gpu-guardian")).Length == 1,
+                "the original loader refuses a changed context snapshot before a second guardian starts");
+        }
     }
 
     static (GpuGuardianOutcome Outcome, GpuGuardianJob Job) ReadGuardian(string root)
