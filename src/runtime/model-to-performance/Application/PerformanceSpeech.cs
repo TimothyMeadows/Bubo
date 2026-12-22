@@ -63,6 +63,8 @@ public sealed partial class PerformanceService
         {
             CheckRights();
             context.VerifyContextIdentity();
+            foreach (var policy in context.References.Where(reference => reference.Kind == "policy"))
+                context.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, cancellation);
             context.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, cancellation);
             context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, cancellation);
             CheckRights();

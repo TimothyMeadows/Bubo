@@ -26,7 +26,7 @@ internal static class Audio2FaceLiveServiceTests
         var root = Directory.CreateDirectory(Path.Combine(".bubo", "live-service", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize" })
+            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize", "policy" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -110,7 +110,7 @@ internal static class Audio2FaceLiveServiceTests
 
             check(Status(await client.Require("push-audio", sequence: 1, position: Block, frames: Block)) == "accepted",
                 "the current actor queues its next exact block");
-            if (scenario is "terms" or "admission" or "oversize")
+            if (scenario is "terms" or "admission" or "oversize" or "policy")
             {
                 await RevokeAuthority(scenario, client, serving, fixture, worker, token, check);
                 return;
@@ -170,14 +170,15 @@ internal static class Audio2FaceLiveServiceTests
         worker.PublishPackets();
         await worker.ReadFullWatermark.WaitAsync(token);
         var workspace = fixture.Workspace;
-        var revoked = scenario == "terms" ? fixture.Speech.Terms : fixture.Admission;
+        var revoked = scenario switch { "terms" => fixture.Speech.Terms, "policy" => fixture.Policy, _ => fixture.Admission };
         var file = workspace.Resolve(revoked.Path);
-        var oversized = file + ".oversized";
+        var substitute = file + ".substitute";
         if (scenario == "oversize")
         {
-            using var replacement = File.Create(oversized);
+            using var replacement = File.Create(substitute);
             replacement.SetLength(1L << 21);
         }
+        if (scenario == "policy") File.WriteAllText(substitute, "{\"fixture\":\"withdrawn LOCAL policy\"}");
         check(workspace.HashProjectFile(revoked.Path) == revoked.Sha256,
             "the live fixture removes an exact current decision after its first private PCM reply");
         while (true)
@@ -185,7 +186,7 @@ internal static class Audio2FaceLiveServiceTests
             token.ThrowIfCancellationRequested();
             try
             {
-                if (scenario == "oversize") File.Move(oversized, file, overwrite: true);
+                if (scenario is "oversize" or "policy") File.Move(substitute, file, overwrite: true);
                 else File.Delete(file);
                 break;
             }
@@ -201,8 +202,9 @@ internal static class Audio2FaceLiveServiceTests
         check(withheld && !serving.IsCompleted && !worker.Retired,
             "removing the live " + scenario + " closes the pipe before another PCM reply and cancels the active owner");
         worker.AllowRetirement();
-        try { await Reject(serving, scenario == "oversize" ? "byte bound" : "Host reference is missing", token); }
-        catch (FileNotFoundException error) when (scenario != "oversize" && error.FileName == file) { }
+        var reason = scenario switch { "oversize" => "byte bound", "policy" => "Host reference hash changed", _ => "Host reference is missing" };
+        try { await Reject(serving, reason, token); }
+        catch (FileNotFoundException error) when (scenario is "terms" or "admission" && error.FileName == file) { }
         var outcome = ReadOutcome(workspace);
         check(outcome.GetProperty("terminal").GetString() == "failed"
             && Progress(outcome) == new BufferedPerformanceProgress(new Tick(2 * Block), new Tick(Block), new Tick(401))
@@ -263,7 +265,7 @@ internal static class Audio2FaceLiveServiceTests
         && Math.Abs(Data(response).GetProperty("values")[0].GetSingle() - value) < 1e-6f;
 
     sealed record Fixture(Workspace Workspace, HostExecutionContext Context, FileIdentity Request, FileIdentity Open,
-        FileIdentity AlternateOpen, FileIdentity Admission, SpeechRequest Speech);
+        FileIdentity AlternateOpen, FileIdentity Admission, SpeechRequest Speech, FileIdentity Policy);
 
     static Fixture Prepare(string root, string endpoint, string scenario)
     {
@@ -318,7 +320,7 @@ internal static class Audio2FaceLiveServiceTests
             budgets = new { timeoutSeconds = 20, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
         }));
         var context = HostExecutionContext.Load(root, "context.json");
-        return new(new Workspace(root, context), context, request, open, alternate, admission, speech);
+        return new(new Workspace(root, context), context, request, open, alternate, admission, speech, policy);
     }
 
     sealed class Client(string endpoint, CancellationToken cancellation) : IDisposable
