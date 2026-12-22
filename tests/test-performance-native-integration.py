@@ -5,7 +5,9 @@ with schemaVersion bubo-performance-native-expectations/v1, case (speech, poses
 or capture), the exact request {path, sha256}, and events. Each track event
 specifies id, channel, earliestTick, latestTick, minimumValue and maximumValue.
 Ticks are decimal strings on the source clock. Require at least one measured
-key in each window and one event with measurable movement from neutral.
+key in each window and one event with measurable movement from neutral. Speech
+uses exact worker callbacks from the native receipt. Copied terminal keys do
+not count as measured events.
 
 Save the first invocation's report privately if authoring the package later.
 Use --retained-report plus its independent digest to recheck the provider
@@ -29,10 +31,12 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import unicodedata
 
 
 CASES = {"speech": ("audio2face-3d-regression", "speech"),
@@ -44,6 +48,7 @@ REPORT = "bubo-performance-native-integration/v1"
 REF_FIELDS = {"path", "sha256"}
 MAX_JSON = 64 * 1024 * 1024
 MAX_ASSET = 8 * 1024 * 1024 * 1024
+MAX_CALLBACK_BYTES = 8 * 1024 * 1024
 
 
 class NotRun(ValueError):
@@ -246,10 +251,11 @@ def named_events(expectations, length, source):
     return events
 
 
-def check_track(track, kind, clock, expected_events):
+def check_track(track, kind, clock, expected_events, measured_ticks=None):
     require(track["schemaVersion"] == "bubo-face-track/v1" and track["kind"] == kind and track["clock"] == clock,
             "The canonical track does not bind the exact source kind and clock.")
     length = clock_length(clock)
+    require(kind != "speech" or measured_ticks is not None, "Speech event attribution requires verified native callbacks.")
     events = named_events(expected_events, length, source=True)
     controls = {}
     for channel in track["channels"]:
@@ -261,15 +267,147 @@ def check_track(track, kind, clock, expected_events):
                 and all(value is None or finite(value) for _, value in keys), "Track keys contain invalid timing or values.")
         controls[name] = (neutral, keys)
     moved = False
+    verified = {}
     for first, last, event in events.values():
         require(event["channel"] in controls, "A named event has no exact mapped control: " + event["id"])
         neutral, keys = controls[event["channel"]]
-        matched = [value for position, value in keys if first <= position <= last and value is not None
+        matched = [(position, value) for position, value in keys if first <= position <= last and value is not None
+                   and (measured_ticks is None or position in measured_ticks)
                    and event["minimumValue"] <= value <= event["maximumValue"]]
         require(matched, "No actual mapped key satisfies event " + event["id"])
-        moved |= any(abs(value - neutral) > 0.00001 for value in matched)
+        position, value = next((entry for entry in matched if abs(entry[1] - neutral) > 0.00001), matched[0])
+        moved |= abs(value - neutral) > 0.00001
+        verified[event["id"]] = str(position)
     require(moved, "The selected event windows do not demonstrate movement from neutral.")
-    return list(events)
+    return verified
+
+
+def provider_inputs(root, case, selection, rehash):
+    speech = case == "speech"
+    installation, _ = document(root, selection["installation"], 8_388_608)
+    source = selection if speech else document(root, selection["source"], 1_048_576)[0]
+    inventory = installation["files"]
+    require(isinstance(inventory, list) and 0 < len(inventory) <= (256 if speech else 32_768),
+            "The selected provider inventory must be bounded.")
+    files = [(selection[key], 65_536) for key in ("terms", "authorization")]
+    files.extend((item, MAX_ASSET) for item in inventory)
+    if speech:
+        files.extend(((selection["wav"], 80 * 1024 * 1024), (selection["map"], 262_144)))
+    elif case == "capture":
+        files.extend((source["capture"][key], bound) for key, bound in
+                     (("original", 2 * 1024**3), ("rgb", 512 * 1024**2 + 4096), ("timeline", 2 * 1024**2)))
+    for item, bound in files:
+        ref = file_ref(item)
+        file = project_path(root, ref["path"])
+        if rehash:
+            try:
+                hash_file(file, ref["sha256"], bound)
+            except ValueError as error:
+                raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
+    return installation, source
+
+
+def callback_ticks(raw, receipt, mapping, track, clock, installation):
+    require(len(raw) >= 32, "Audio2Face callback packet is truncated.")
+    magic, rate, numerator, denominator, samples, width, count = struct.unpack_from("<8s6i", raw)
+    master_rate, length = clock["rate"], clock_length(clock)
+    require(magic == b"BUBOA2F1" and 8000 <= rate <= 96000 and rate == receipt["providerRate"] == installation["samplingRate"]
+            and 1 <= denominator <= 1001 and numerator == 60 * denominator
+            and receipt["frameRate"] == {"numerator": numerator, "denominator": denominator}
+            and samples == (length * rate + master_rate - 1) // master_rate and 1 <= samples <= 100 * rate
+            and 1 <= width <= 512 and 1 <= count <= 24004 and width * count <= 1_000_000 and receipt["frameCount"] == count,
+            "Audio2Face callback header differs from the exact registered rates, duration or layout.")
+    require(mapping["schemaVersion"] == "bubo-audio2face-map/v1" and 1 <= len(mapping["bindings"]) <= 256,
+            "The Audio2Face callback projection needs its exact named map.")
+    bindings = {}
+    projected = {}
+    for binding in mapping["bindings"]:
+        pair = (binding["group"], binding["name"])
+        channel, neutral, gain = binding["channel"], binding["neutral"], binding.get("gain", 1)
+        require(pair not in bindings and channel not in projected and pair[0] in ("skin", "tongue")
+                and finite(neutral) and abs(neutral) <= 1 and finite(gain) and abs(gain) <= 16,
+                "The Audio2Face map has ambiguous names or unsupported projection values.")
+        bindings[pair] = (channel, neutral, gain)
+        projected[channel] = {"id": channel, "neutral": neutral, "keys": []}
+
+    at = 32
+    names, unmapped, layout = set(), [], []
+    for _ in range(width):
+        require(at + 2 <= len(raw), "Audio2Face callback names are truncated.")
+        group, size = struct.unpack_from("BB", raw, at)
+        at += 2
+        require(group in (0, 1) and size > 0 and at + size <= len(raw), "The Audio2Face callback has an invalid named weight.")
+        name = raw[at:at + size].decode("utf-8")
+        at += size
+        pair = (("skin", "tongue")[group], name)
+        require(name == name.strip() and len(name.encode("utf-16-le")) <= 256
+                and not any(unicodedata.category(character) == "Cc" for character in name)
+                and pair not in names, "Audio2Face callback names are invalid or duplicated.")
+        names.add(pair)
+        layout.append(bindings.get(pair))
+        if pair not in bindings:
+            unmapped.append("/".join(pair))
+    require(bindings.keys() <= names and receipt["unmappedNames"] == unmapped,
+            "The Audio2Face callback name inventory differs from its canonical projection.")
+    stride = struct.Struct("<qq" + str(width) + "f")
+    require(len(raw) - at == count * stride.size, "The Audio2Face callback payload is truncated or has extra bytes.")
+
+    def convert(position):
+        whole, remainder = divmod(abs(position) * master_rate, rate)
+        rounded = whole + (2 * remainder >= rate)
+        return -rounded if position < 0 else rounded
+
+    interval = (rate * denominator + numerator - 1) // numerator
+    playable_limit = (length * 60 + master_rate - 1) // master_rate + 1
+    first = next_position = previous_tick = covered_end = None
+    measured, frames_before_zero, emitted, moving = set(), 0, 0, False
+    for start, end, *weights in stride.iter_unpack(memoryview(raw)[at:]):
+        position = convert(start)
+        require(-30 * rate <= start < end <= samples + 2 * interval and end - start <= interval + 1
+                and (next_position is None or start == next_position)
+                and (previous_tick is None or position > previous_tick),
+                "Audio2Face callback intervals have a gap, reorder, or invalid signed timestamp.")
+        if first is None:
+            first = start
+        next_position, previous_tick = end, position
+        require(all(finite(weight) and abs(weight) <= 16 for weight in weights), "The Audio2Face callback weights are invalid.")
+        if position > length:
+            continue
+        covered_end = min(length, convert(end))
+        if position < 0:
+            frames_before_zero += 1
+        else:
+            measured.add(position)
+        for binding, weight in zip(layout, weights):
+            if binding is not None:
+                channel, neutral, gain = binding
+                value = min(1, max(-1, neutral + weight * gain))
+                projected[channel]["keys"].append({"tick": str(position), "value": value})
+                moving |= position >= 0 and abs(value - neutral) > .0001
+                emitted += 1
+    require(first == tick(receipt["firstCallback"], allow_preroll=True) and first <= interval and next_position >= samples - interval
+            and next_position == tick(receipt["finalCallbackEnd"], allow_preroll=True) and moving
+            and frames_before_zero <= 1801 and len(measured) <= playable_limit and emitted <= 600_000,
+            "The real Audio2Face callbacks do not bind the receipt or cover the approved line.")
+    channels = sorted(projected.values(), key=lambda channel: channel["id"])
+    if tick(channels[0]["keys"][-1]["tick"], allow_preroll=True) < covered_end:
+        require(len(measured) < playable_limit and emitted + len(channels) <= 600_000,
+                "The derived terminal key exceeds the allowed track budget.")
+        for channel in channels:
+            channel["keys"].append({"tick": str(covered_end), "value": channel["keys"][-1]["value"]})
+    require(track["channels"] == channels, "Canonical speech keys differ from the exact named Audio2Face callbacks and terminal projection.")
+    return measured
+
+
+def read_speech_callbacks(root, attempt, receipt):
+    require(receipt.get("callbacks") is not None, "Speech qualification requires callbacks bound by the native speech receipt.")
+    ref = file_ref(receipt.get("callbacks"))
+    require(ref["path"] == attempt + "/result.bin", "The retained callback packet escaped the exact native-owned attempt.")
+    with held_file(project_path(root, ref["path"]), MAX_CALLBACK_BYTES) as stream:
+        raw = stream.read(MAX_CALLBACK_BYTES + 1)
+    require(len(raw) <= MAX_CALLBACK_BYTES and sha256(raw).hexdigest() == ref["sha256"],
+            "The retained callback packet changed from the exact speech receipt.")
+    return raw, ref
 
 
 def check_reserved_claim(root, name, expected_fields, retained_ref=None):
@@ -281,7 +419,7 @@ def check_reserved_claim(root, name, expected_fields, retained_ref=None):
     return reference
 
 
-def check_provider(root, case, data, dispatch, build_id, expectations, retained_claim=None):
+def check_provider(root, case, data, dispatch, build_id, expectations, inputs, retained_claim=None):
     request, _, context, _ = dispatch
     backend, kind = CASES[case]
     require(data["operation"] == case and data["stage"] == "inferred-track" and data["qualified"] is False,
@@ -289,7 +427,7 @@ def check_provider(root, case, data, dispatch, build_id, expectations, retained_
     track, track_ref = document(root, data["track"])
     receipt, receipt_ref = document(root, data["evidence"], 2_097_152)
     selection = request["speech" if case == "speech" else "gnm"]
-    source = document(root, selection["source"], 1_048_576)[0] if case != "speech" else selection
+    installation, source = inputs
     original = selection["wav"] if case == "speech" else (source.get("capture") or {}).get("original", selection["source"])
     clock = source["clock"]
     family, filename, schema = (
@@ -303,11 +441,18 @@ def check_provider(root, case, data, dispatch, build_id, expectations, retained_
             and receipt["track"] == track_ref and receipt["original"] == original and receipt["clock"] == clock
             and all(receipt[key] == selection[key] for key in ("installation", "authorization", "terms")),
             "The provider receipt does not bind the exact selection, backend, build and output.")
+    measured_ticks = None
+    worker_evidence = {}
     if case == "speech":
         require(all(receipt[key] == selection[key] for key in ("map", "playableStart", "playableEnd"))
-                and receipt["frameCount"] > 0 and receipt["providerRate"] > 0
+                and receipt["model"] == installation["model"] and receipt["sdkRevision"] == installation["sdkRevision"]
+                and receipt["filterDelay"] == "0" and receipt["resampler"] == "centered-hann-sinc-v1"
                 and receipt["timingQualification"] == "needs-reviewed-visible-event-measurement",
                 "The speech receipt lacks exact playable interval or callback evidence.")
+        callbacks, callback_ref = read_speech_callbacks(root, prefix + match[1], receipt)
+        mapping, _ = document(root, selection["map"], 262_144)
+        measured_ticks = callback_ticks(callbacks, receipt, mapping, track, clock, installation)
+        worker_evidence["callbacks"] = callback_ref
         claim_source = {"wav": original}
     else:
         require(receipt["operation"] == case and receipt["source"] == selection["source"]
@@ -333,8 +478,9 @@ def check_provider(root, case, data, dispatch, build_id, expectations, retained_
         "attempt": prefix + match[1], "requestId": request["requestId"], "runtimeBuildSha256": build_id,
         "task": context["task"], "installation": selection["installation"], "terms": selection["terms"], **claim_source
     }, retained_claim)
-    events = check_track(track, kind, clock, expectations["events"])
-    return {"track": track_ref, "receipt": receipt_ref, "claim": claim_ref, "matchedTrackEvents": events}
+    events = check_track(track, kind, clock, expectations["events"], measured_ticks)
+    return {"track": track_ref, "receipt": receipt_ref, "claim": claim_ref, "matchedTrackEvents": list(events),
+            "trackEventTicks": events, **worker_evidence}
 
 
 def check_package(root, data, dispatch, track_ref, build_id):
@@ -465,18 +611,10 @@ def qualify(options, report):
     speech = options.case == "speech"
     selection = delivery[0]["speech" if speech else "gnm"]
     try:
-        install, _ = document(root, selection["installation"], 8_388_608)
-        source = selection if speech else document(root, selection["source"], 1_048_576)[0]
-        linked = [selection["terms"], selection["authorization"], *install["files"]]
-        if speech:
-            linked.extend((selection["wav"], selection["map"]))
-        elif options.case == "capture":
-            linked.extend(source["capture"][key] for key in ("original", "rgb", "timeline"))
-        for item in linked:
-            project_path(root, file_ref(item)["path"])
+        inputs = provider_inputs(root, options.case, selection, rehash=options.retained_report is not None)
     except FileNotFoundError as error:
         raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
-    named_events(expectations["events"], clock_length(source["clock"]), source=True)
+    named_events(expectations["events"], clock_length(inputs[1]["clock"]), source=True)
 
     retained_claim = None
     if options.retained_report:
@@ -493,7 +631,7 @@ def qualify(options, report):
         envelope = dispatch_cli(binary, root, options.case, delivery)
         native_state = "executed"
     data = check_envelope(envelope, options.case, delivery)
-    artifacts = check_provider(root, options.case, data, delivery, build_id, expectations, retained_claim)
+    artifacts = check_provider(root, options.case, data, delivery, build_id, expectations, inputs, retained_claim)
     report.update(revision=options.revision, catalogueSha256=options.catalogue, runtimeBuildSha256=build_id,
                   expectations=expectations_ref, native={"status": native_state, "envelope": envelope, **artifacts})
 
@@ -559,7 +697,7 @@ class Fixtures(unittest.TestCase):
                  "minimumValue": .5, "maximumValue": 1}
         control = {"id": "lid-left", "neutral": 0, "keys": [{"tick": "0", "value": 0}, {"tick": "801", "value": .8}]}
         track = {"schemaVersion": "bubo-face-track/v1", "kind": "capture", "clock": clock, "channels": [control]}
-        self.assertEqual(check_track(track, "capture", clock, [event]), ["left-wink"])
+        self.assertEqual(check_track(track, "capture", clock, [event]), {"left-wink": "801"})
         with self.assertRaisesRegex(ValueError, "no exact mapped control"):
             check_track(track, "capture", clock, [dict(event, channel="lid-right")])
         with self.assertRaisesRegex(ValueError, "No actual mapped key"):
@@ -602,12 +740,92 @@ class Fixtures(unittest.TestCase):
         keys = [{"tick": "-401", "value": .1}, {"tick": "0", "value": .9}, {"tick": "24000", "value": 0}]
         track = {"schemaVersion": "bubo-face-track/v1", "kind": "speech", "clock": clock,
                  "channels": [{"id": "lip-seal", "neutral": 0, "keys": keys}]}
-        self.assertEqual(check_track(track, "speech", clock, [event]), ["closure"])
+        self.assertEqual(check_track(track, "speech", clock, [event], {0}), {"closure": "0"})
         with self.assertRaisesRegex(ValueError, "canonical bounded"):
-            check_track(track, "speech", clock, [dict(event, earliestTick="-401")])
+            check_track(track, "speech", clock, [dict(event, earliestTick="-401")], {0})
         keys[0]["tick"] = "-720001"
         with self.assertRaisesRegex(ValueError, "invalid timing"):
-            check_track(track, "speech", clock, [event])
+            check_track(track, "speech", clock, [event], {0})
+
+    def test_bound_callbacks_distinguish_measured_endpoint_from_copied_terminal_pose(self):
+        names = bytes((0, 7)) + b"JawOpen"
+        frames = b"".join(struct.pack("<qqf", start, end, value)
+                          for start, end, value in ((-267, 0, .25), (0, 267, .25), (267, 367, .75)))
+        receipt = {"providerRate": 16_000, "frameRate": {"numerator": 60, "denominator": 1},
+                   "frameCount": 3, "firstCallback": "-267", "finalCallbackEnd": "367", "unmappedNames": []}
+        installation = {"samplingRate": 16_000}
+        mapping = {"schemaVersion": "bubo-audio2face-map/v1",
+                   "bindings": [{"group": "skin", "name": "JawOpen", "channel": "jaw", "neutral": 0}]}
+        event = {"id": "closure", "channel": "jaw", "earliestTick": "401", "latestTick": "401",
+                 "minimumValue": .7, "maximumValue": .8}
+        for length, source_samples in ((550, 367), (401, 268)):
+            with self.subTest(length=length):
+                clock = {"rate": 24_000, "length": str(length)}
+                expected = [{"tick": "-401", "value": .25}, {"tick": "0", "value": .25}, {"tick": "401", "value": .75}]
+                if length > 401:
+                    expected.append({"tick": str(length), "value": .75})
+                track = {"schemaVersion": "bubo-face-track/v1", "kind": "speech", "clock": clock,
+                         "channels": [{"id": "jaw", "neutral": 0, "keys": expected}]}
+                raw = struct.pack("<8s6i", b"BUBOA2F1", 16_000, 60, 1, source_samples, 1, 3) + names + frames
+                measured = callback_ticks(raw, receipt, mapping, track, clock, installation)
+                self.assertEqual(measured, {0, 401})
+                self.assertEqual(check_track(track, "speech", clock, [event], measured), {"closure": "401"})
+                if length > 401:
+                    terminal = dict(event, earliestTick="550", latestTick="550")
+                    with self.assertRaisesRegex(ValueError, "No actual mapped key satisfies event closure"):
+                        check_track(track, "speech", clock, [terminal], measured)
+                    expected[-2] = dict(expected[-2], tick="402")
+                    with self.assertRaisesRegex(ValueError, "Canonical speech keys differ"):
+                        callback_ticks(raw, receipt, mapping, track, clock, installation)
+                with self.assertRaisesRegex(ValueError, "intervals have a gap"):
+                    changed = bytearray(raw)
+                    struct.pack_into("<q", changed, 32 + len(names) + struct.calcsize("<qqf"), 1)
+                    callback_ticks(changed, receipt, mapping, track, clock, installation)
+
+    def test_callback_identity_requires_protected_receipt_and_exact_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempt = root / "attempt"
+            attempt.mkdir()
+            path = attempt / "result.bin"
+            payload = b"original callback bytes"
+            path.write_bytes(payload)
+            ref = {"path": "attempt/result.bin", "sha256": sha256(payload).hexdigest()}
+            self.assertEqual(read_speech_callbacks(root, "attempt", {"callbacks": ref}), (payload, ref))
+            with self.assertRaisesRegex(ValueError, "callbacks bound by the native speech receipt"):
+                read_speech_callbacks(root, "attempt", {})
+            with self.assertRaisesRegex(ValueError, "escaped the exact native-owned attempt"):
+                read_speech_callbacks(root, "different-attempt", {"callbacks": ref})
+            path.write_bytes(b"tampered callback bytes")
+            with self.assertRaisesRegex(ValueError, "changed from the exact speech receipt"):
+                read_speech_callbacks(root, "attempt", {"callbacks": ref})
+
+    def test_retained_provider_inputs_are_rehashed_before_accepting_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def put(name, payload):
+                raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                (root / name).write_bytes(raw)
+                return {"path": name, "sha256": sha256(raw).hexdigest()}
+
+            installation = {"files": [put("model.bin", b"model"), put("worker.bin", b"worker")]}
+            choice = {key: put(key + ".json", {"fixture": key}) for key in ("terms", "authorization", "map")}
+            choice.update(installation=put("installation.json", installation), wav=put("take.wav", b"fixture WAV"))
+            self.assertEqual(provider_inputs(root, "speech", choice, rehash=True), (installation, choice))
+            for name in ("terms.json", "authorization.json", "model.bin", "worker.bin", "take.wav", "map.json"):
+                with self.subTest(name=name):
+                    original = (root / name).read_bytes()
+                    (root / name).write_bytes(b"x" + original[1:])
+                    with self.assertRaisesRegex(ValueError, "Retained provider input failed verification: " + re.escape(name)):
+                        provider_inputs(root, "speech", choice, rehash=True)
+                    (root / name).write_bytes(original)
+            choice["source"] = put("capture.json", {"capture": {
+                name: put(name + ".bin", name.encode()) for name in ("original", "rgb", "timeline")}})
+            provider_inputs(root, "capture", choice, rehash=True)
+            (root / "rgb.bin").write_bytes(b"altered")
+            with self.assertRaisesRegex(ValueError, "Retained provider input failed verification: rgb.bin"):
+                provider_inputs(root, "capture", choice, rehash=True)
 
     def test_retained_claim_requires_original_bytes_and_selected_installation_and_terms(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -639,7 +857,7 @@ class Fixtures(unittest.TestCase):
                 prepare_dispatch(root, "speech", "request.json", "context.json")
             with self.assertRaisesRegex(ValueError, "unqualified native inference stage"):
                 check_provider(root, "speech", {"operation": "speech", "stage": "inferred-track", "qualified": True},
-                               (request, {}, context, {}), "f" * 64, {})
+                               (request, {}, context, {}), "f" * 64, {}, ({}, {}))
 
 
 def main():
