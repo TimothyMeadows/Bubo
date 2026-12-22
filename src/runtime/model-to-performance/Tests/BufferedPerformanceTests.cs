@@ -201,7 +201,7 @@ internal static class BufferedPerformanceTests
         var watchBufferedOpen = false;
         var metadataOpens = 0;
         var metadataObservers = 0;
-        var metadataReads = 0;
+        var acceptedOpenReads = 0;
         var redirectedReads = 0;
         var guardedDirect = Prepare(request,
             openWave: _ => throw new InvalidOperationException("Unexpected buffered private WAV open."),
@@ -209,7 +209,7 @@ internal static class BufferedPerformanceTests
             {
                 if (!watchBufferedOpen || file != bufferedMetadata) return File.OpenRead(file);
                 var pass = ++metadataOpens;
-                if (pass == 1) return new ObservedFile(file, count => metadataReads += count);
+                if (pass == 1) return new ObservedFile(file, count => acceptedOpenReads += count);
                 return new ObservedFile(fixture.Resolve(wav.Path), _ => redirectedReads++, eof: () => redirectedReads++);
             }, observeOpened: (file, _) =>
             {
@@ -220,7 +220,7 @@ internal static class BufferedPerformanceTests
         try { using var unused = BufferedPerformanceTransport.Open(guardedDirect.Workspace, guardedDirect.Request, clock); }
         catch (IOException error) when (error.Message.Contains("aliases a private WAV", StringComparison.Ordinal))
         { rejectedRedirect = true; }
-        check(rejectedRedirect && metadataOpens == 2 && metadataObservers == 2 && metadataReads > 0 && redirectedReads == 0,
+        check(rejectedRedirect && metadataOpens == 2 && metadataObservers == 2 && acceptedOpenReads > 0 && redirectedReads == 0,
             "direct buffered admission guards the second exact open descriptor before any redirected reads");
 
         var substituted = Prepare(request, openWave: file =>
