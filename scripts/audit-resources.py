@@ -16,4 +16,12 @@ for relative,digest in value['files'].items():
     path=ROOT/relative
     assert path.resolve().is_relative_to((ROOT/'resources').resolve()) and not path.is_symlink(), 'Resource escape/link: '+relative
     assert path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==digest, 'Modified/missing audited resource: '+relative
+
+motion_scripts = ROOT / 'resources/model-to-animation/blender/scripts.json'
+shared_reader = 'resources/model-to-performance/blender/performance_glb.py'
+motion_files = json.loads(motion_scripts.read_text(encoding='utf-8'))['files']
+assert motion_files.get(Path(shared_reader).name) == value['files'][shared_reader], (
+    'Motion script inventory disagrees with the audited shared performance GLB reader.'
+)
+
 print('PASS:',len(value['files']),'audited runtime resources; compiled catalog identity matches.')

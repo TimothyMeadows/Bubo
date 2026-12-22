@@ -122,7 +122,7 @@
     "resources/model-to-animation/blender/motion.py": "57e1170164946608e0252b1e5f97bab4cb3c076792385b93dc7fe5eff7d1efed",
     "resources/model-to-animation/blender/README.md": "edc6ff9d08e38529a9dd3bc6a42b291cd706a07623d696597234c9b7b823b7e7",
     "resources/model-to-animation/blender/review.py": "eed37ae1a9b8f47f2145e855f906a8f3f52f422028ca3604afb3c10452b5c662",
-    "resources/model-to-animation/blender/scripts.json": "1aae0be42e05ba242f8c66b3c2b7496262546804c4d37da5d6a99aa804cebf50",
+    "resources/model-to-animation/blender/scripts.json": "f224bed0b0b7e902ff314ce14ec4352a6a265fed6238254ee3982e080a7baf9e",
     "resources/model-to-animation/engines/README.md": "82aa540bae4a06412447cae6cb279db5d1d5c08dd9b2f92a1eaaa9052a7efc2f",
     "resources/model-to-animation/engines/threejs-motion.mjs": "822188298e710ae899c6484cbda49d763d1709bed99afe31a236d897ab89e8b9",
     "resources/model-to-animation/manifest.schema.json": "70161a68e9d1aeb7217b459e2a47103679c3188af3f2440d43b50fbd8176fa4c",
