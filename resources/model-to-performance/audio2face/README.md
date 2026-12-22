@@ -22,6 +22,28 @@ Under a full-art LOCAL host selection with an explicit hash-bound media policy a
 
 Use a `speech` request with `wav`, `authorization`, `installation`, `terms` and `map` file identities, a final decoded `clock`, and the decimal-string `playableStart` and `playableEnd` in the original WAV. The result returns a private canonical speech track and run evidence. Before composition, bind the resulting track to a scoped `speech-animation` grant. The associated approved audio remains a separate game asset.
 
-The worker implements the buffered local regression profile and host-solver callbacks. Live streaming, device-solver callbacks, diffusion, and Audio2Emotion require separate implementation and qualification. The GPU worker has no native run evidence in the current ARM64 fixture environment. Execute the exact worker on a compatible x64 host with a permitted WAV and inventoried SDK/model installation, then measure marked visible contacts and every required runtime preview before accepting a performance.
+The worker supports the buffered local regression profile and host-solver callbacks. The production buffered invocation remains `bubo-audio2face MODEL_JSON PCM_PACKET RESULT_PACKET`. Device-solver callbacks, diffusion and Audio2Emotion remain outside this worker profile. The GPU worker has no native run evidence in the current ARM64 fixture environment. Execute the exact worker on a compatible x64 host with a permitted WAV and inventoried SDK/model installation, then measure marked visible contacts and every required runtime preview before accepting a performance.
 
 The 60 Hz regression profile preserves signed preroll up to 30 seconds. Admission reserves enough of the canonical track's key budget for the retained preroll, any partial playable frame, and a terminal key before claiming an inference attempt.
+
+## Opt-in native streaming producer
+
+The private worker invocation `bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY` accepts the same complete approved `BUBOPCM1` packet. The owner supplies a private attempt directory and leaves the result subdirectory absent for the worker to create. This mode feeds 512-sample blocks into one persistent host-solver regression executor. It dispatches the SDK's available inference windows during intake, so a sufficiently long input can produce callbacks before EOF. Short takes may produce their first frame during the final drain. The worker does not acquire audio, change source admission, or provide an engine playback endpoint.
+
+Result files publish individually by renaming a closed pending file within the owned directory. The private little-endian format is:
+
+| File | Magic | Body |
+| --- | --- | --- |
+| `open.bin` | `BUBOAFS1` | `u32` sampling rate, frame rate numerator and denominator, total input samples, weight count, then each solver name as `u8` group, `u8` UTF-8 byte length and name bytes |
+| `frames-########.bin` | `BUBOAFB1` | `u32` sequence starting at zero, cumulative accepted input samples, and frame count from 1 to 256, then each frame as signed `i64` current and next sample timestamps and the ordered `float32` weights |
+| `complete.bin` | `BUBOAFC1` | `u32` batch count, total frame count and input sample count |
+
+The accumulator closes once when the complete source has been consumed. The worker publishes completion only after the final drain matches the SDK's exact frame count and the solver retires. An interrupted attempt may retain earlier packets. Use host ownership, admission and completion evidence before treating the stream as a successful operation. The private packet format is separate from the buffered result format and requires a matching host consumer and independent native qualification.
+
+The standalone C++ test below exercises the identical CPU packet writer when no model or SDK is installed. It checks the exact bytes, signed timestamps, partial intake, batch boundaries, full completion and fail-closed session limits.
+
+```bash
+mkdir -p .bubo
+c++ -std=c++20 tests/test-audio2face-stream-packets.cpp -o .bubo/audio2face-stream-packets-test
+.bubo/audio2face-stream-packets-test .bubo/audio2face-stream-test-result
+```
