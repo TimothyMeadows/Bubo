@@ -271,7 +271,7 @@ def prepare_dispatch(root, operation, request_path, context_path):
     return request, reference, context, context_ref
 
 
-def prepare_secondary_dispatch(root, operation, request_path, context_path, private_media):
+def private_media_guard(root, private_media):
     protected_digests = {file_ref(ref)["sha256"] for ref in private_media}
     protected_files = {path_stamp(project_path(root, ref["path"]))[:2] for ref in private_media}
 
@@ -279,6 +279,11 @@ def prepare_secondary_dispatch(root, operation, request_path, context_path, priv
         require(expected not in protected_digests and path_stamp(path)[:2] not in protected_files,
                 "A secondary qualification dispatch cannot include private provider media.")
 
+    return check
+
+
+def prepare_secondary_dispatch(root, operation, request_path, context_path, private_media):
+    check = private_media_guard(root, private_media)
     for name in (request_path, context_path):
         check(project_path(root, name))
     dispatch = prepare_dispatch(root, operation, request_path, context_path)
@@ -390,19 +395,19 @@ def tool_inventory(root, tool, inventory, roots, speech):
     working = (key(roots[name]) for name in ("state", "staging", "mediaState"))
     require(not any(within(tool_key, name) or within(name, tool_key) for name in working),
             "The provider tool store must stay separate from task, staging and media state.")
-    files, folders = set(), {tool_key: tool}
+    files, folders = {}, {tool_key: tool}
     for item in inventory:
         relative = file_ref(item)["path"]
         file_key = key(relative)
         require(file_key.startswith(tool_key + "/") and file_key not in files,
                 "The provider inventory has a duplicate or out-of-root file: " + relative)
-        files.add(file_key)
+        files[file_key] = relative
         parent = PurePosixPath(relative).parent
         while (folder_key := key(parent.as_posix())) not in folders:
             folders[folder_key] = parent.as_posix()
             parent = parent.parent
-    require(files.isdisjoint(folders), "The provider inventory identifies a directory as a file.")
-    expected = files | folders.keys()
+    require(files.keys().isdisjoint(folders), "The provider inventory identifies a directory as a file.")
+    expected = files.keys() | folders.keys()
 
     def snapshot():
         observed = {tool_key: path_stamp(project_path(root, tool))}
@@ -430,7 +435,7 @@ def tool_inventory(root, tool, inventory, roots, speech):
             require(path_stamp(physical) == admitted, "The retained provider directory changed during verification: " + name)
         require(observed.keys() == expected, "The retained provider inventory is missing declared files or directories.")
         require(speech or total <= 32 * 1024**3, "The retained GNM inventory exceeds the installed byte limit.")
-        return observed
+        return {folders.get(key) or files[key]: identity for key, identity in observed.items()}
 
     return snapshot
 
@@ -585,9 +590,8 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         for item in typed:
             name = file_ref(item)["path"]
             track(name, path_stamp(project_path(root, name)))
-        for item in inventory:
-            name = file_ref(item)["path"]
-            track(name, before[inventory_key(name)])
+        for name, identity in before.items():
+            track(name, identity)
 
     def recheck_references():
         for name, expected in tracked.items():
@@ -724,10 +728,10 @@ def read_speech_callbacks(root, attempt, receipt, observe=None):
     return raw, ref
 
 
-def check_reserved_claim(root, name, expected_fields, retained_ref=None):
+def check_reserved_claim(root, name, expected_fields, retained_ref=None, observe=None):
     if retained_ref is not None:
         require(file_ref(retained_ref)["path"] == name, "The retained claim escaped its exact protected attempt.")
-    claim, reference = document(root, retained_ref if retained_ref is not None else name, 65_536)
+    claim, reference = document(root, retained_ref if retained_ref is not None else name, 65_536, observe=observe)
     require(all(claim.get(key) == value for key, value in expected_fields.items()),
             "The exact protected source, installation and terms were never reserved for this attempt.")
     return reference
@@ -745,7 +749,7 @@ def provider_attempt(case, data, context):
     return prefix + match[1], track_ref, receipt_ref
 
 
-def provider_claim(root, case, attempt, dispatch, build_id, source, retained_claim=None):
+def provider_claim(root, case, attempt, dispatch, build_id, source, retained_claim=None, observe=None):
     request, _, context, _ = dispatch
     speech = case == "speech"
     backend = CASES[case][0]
@@ -759,7 +763,7 @@ def provider_claim(root, case, attempt, dispatch, build_id, source, retained_cla
     return check_reserved_claim(root, claim_name, {
         "attempt": attempt, "requestId": request["requestId"], "runtimeBuildSha256": build_id,
         "task": context["task"], "installation": selection["installation"], "terms": selection["terms"], **claim_source
-    }, retained_claim)
+    }, retained_claim, observe)
 
 
 def check_provider(root, case, data, dispatch, build_id, expectations, inputs, retained_claim=None, *, observe=None):
@@ -768,7 +772,7 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
     attempt, track_ref, receipt_ref = provider_attempt(case, data, context)
     selection = request["speech" if case == "speech" else "gnm"]
     installation, source = inputs
-    claim_ref = provider_claim(root, case, attempt, dispatch, build_id, source, retained_claim)
+    claim_ref = provider_claim(root, case, attempt, dispatch, build_id, source, retained_claim, observe)
     track, _ = document(root, track_ref, observe=observe)
     receipt, _ = document(root, receipt_ref, 2_097_152, observe=observe)
     original = selection["wav"] if case == "speech" else (source.get("capture") or {}).get("original", selection["source"])
@@ -838,7 +842,7 @@ def check_package(root, data, dispatch, track_ref, build_id):
     return package, ref
 
 
-def check_visible(root, observation, package, package_ref, track_ref, expected):
+def check_visible(root, observation, package, package_ref, track_ref, expected, private_media=()):
     require(observation["schemaVersion"] == OBSERVED and observation["track"] == track_ref
             and observation["package"] == package_ref and observation["clip"] == package["clip"]
             and observation["clock"] == package["clock"] and bool(observation["observer"].strip()),
@@ -854,9 +858,12 @@ def check_visible(root, observation, package, package_ref, track_ref, expected):
     artifacts = observation["artifacts"]
     require(1 <= len(artifacts) <= 8 and len({item["path"] for item in artifacts}) == len(artifacts),
             "Supply unique exact visible observation artifacts.")
+    check = private_media_guard(root, private_media)
     for item in artifacts:
         file_ref(item)
-        hash_file(project_path(root, item["path"]), item["sha256"])
+        file = project_path(root, item["path"])
+        check(file, item["sha256"])
+        hash_file(file, item["sha256"])
     return list(events)
 
 
@@ -989,7 +996,8 @@ def qualify(options, report):
 
     def close_evidence():
         if recheck_retained_inputs:
-            document(root, retained_ref)
+            if options.retained_report:
+                document(root, retained_ref)
             recheck_retained_inputs()
         else:
             check_dispatch()
@@ -1000,6 +1008,16 @@ def qualify(options, report):
             require(path_stamp(project_path(root, name)) == identity, "Retained provider output changed during qualification: " + name)
 
     artifacts = check_provider(root, options.case, data, delivery, build_id, expectations, inputs, retained_claim, observe=observe_output)
+    if not options.retained_report:
+        attempt, _, _ = provider_attempt(options.case, data, delivery[2])
+
+        def check_fresh_claim(source):
+            return provider_claim(root, options.case, attempt, delivery, build_id, source, artifacts["claim"])
+
+        verified_inputs, recheck_retained_inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"],
+            rehash=True, context=delivery[2], check_dispatch=check_dispatch, check_claim=check_fresh_claim,
+            retained_references=(delivery[1], delivery[3], expectations_ref, *policies), authenticated=authenticated.items())
+        require(verified_inputs == inputs, "Native provider inputs changed before post-execution verification.")
     def report_native():
         close_evidence()
         report.update(revision=options.revision, catalogueSha256=options.catalogue, runtimeBuildSha256=build_id,
@@ -1013,28 +1031,59 @@ def qualify(options, report):
     accepted = {}
     captured = inputs[1].get("capture", {}) if options.case == "capture" else {}
     private_media = [selection["wav"]] if speech else [captured[key] for key in ("original", "rgb", "timeline")] if captured else []
+
+    def publish_optional_results():
+        verified = {}
+        invalid = None
+        for name, verify in accepted.items():
+            try:
+                verified[name] = verify()
+            except QUALIFICATION_ERRORS as error:
+                if invalid is None:
+                    invalid = error
+                if name == "package":
+                    break
+        report_native()
+        report.update(verified)
+        if invalid is not None:
+            raise invalid
+
     try:
         package_dispatch = prepare_secondary_dispatch(root, "verify-package", options.package_request, options.package_context, private_media)
         baked = dispatch_cli(binary, root, "verify-package", package_dispatch)
         package, package_ref = check_package(root, baked["data"], package_dispatch, artifacts["track"], build_id)
-        accepted["package"] = {"status": "verified", "reference": package_ref, "bakeReceipt": baked["data"]["bakeReceipt"]}
+
+        def package_status():
+            check_package(root, baked["data"], package_dispatch, artifacts["track"], build_id)
+            return {"status": "verified", "reference": package_ref, "bakeReceipt": baked["data"]["bakeReceipt"]}
+
+        accepted["package"] = package_status
         if options.observations:
-            observed, observed_ref = document(root, {"path": options.observations, "sha256": options.observations_sha256})
-            require(observed_ref not in (expectations_ref, package_ref, artifacts["track"], artifacts["receipt"]),
-                    "Independent visual observations must be supplied as separate evidence.")
-            events = check_visible(root, observed, package, package_ref, artifacts["track"], expectations["visibleEvents"])
-            accepted["visible"] = {"status": "supplied-evidence-checked", "reference": observed_ref, "matchedEvents": events}
+            def observation_status():
+                supplied = file_ref({"path": options.observations, "sha256": options.observations_sha256})
+                private_media_guard(root, private_media)(project_path(root, supplied["path"]), supplied["sha256"])
+                observed, observed_ref = document(root, supplied)
+                require(observed_ref not in (expectations_ref, package_ref, artifacts["track"], artifacts["receipt"]),
+                        "Independent visual observations must be supplied as separate evidence.")
+                events = check_visible(root, observed, package, package_ref, artifacts["track"], expectations["visibleEvents"], private_media)
+                return {"status": "supplied-evidence-checked", "reference": observed_ref, "matchedEvents": events}
+
+            observation_status()
+            accepted["visible"] = observation_status
         if options.timing_request:
             timing_dispatch = prepare_secondary_dispatch(root, "contact-timing", options.timing_request, options.timing_context, private_media)
             timing = dispatch_cli(binary, root, "contact-timing", timing_dispatch)
-            contact = check_contact(root, timing["data"], timing_dispatch, package_ref, package, expectations["visibleEvents"])
-            accepted["contactTiming"] = {"status": "measured", **contact}
+
+            def timing_status():
+                contact = check_contact(root, timing["data"], timing_dispatch, package_ref, package, expectations["visibleEvents"])
+                return {"status": "measured", **contact}
+
+            timing_status()
+            accepted["contactTiming"] = timing_status
     except QUALIFICATION_ERRORS:
-        report_native()
-        report.update(accepted)
+        publish_optional_results()
         raise
-    report_native()
-    report.update(accepted)
+    publish_optional_results()
 
 
 def arguments():
@@ -1397,7 +1446,8 @@ class Fixtures(unittest.TestCase):
                 *(dict(selection[name], kind="rights") for name in ("authorization", "terms"))]})
             expectations = put("expectations.json", {"schemaVersion": EXPECTED, "case": "speech", "request": request,
                               "events": [{"id": "closure", "channel": "jaw", "earliestTick": "0", "latestTick": "10",
-                                          "minimumValue": .5, "maximumValue": 1}]})
+                                          "minimumValue": .5, "maximumValue": 1}],
+                              "visibleEvents": [{"id": "closure", "earliestTick": "0", "latestTick": "10"}]})
             revision, catalogue, build = "a" * 40, "b" * 64, "c" * 64
             attempt_id = "a" * 32
             attempt = roots["state"] + "/audio2face/attempts/" + attempt_id
@@ -1540,12 +1590,12 @@ class Fixtures(unittest.TestCase):
                             else:
                                 victim.write_bytes(former)
 
-                for changed in ("installation", "authorization", "wav", "map", "claim", "media-policy", "dependency", "track", "receipt", "callbacks"):
+                for changed in ("installation", "authorization", "wav", "map", "claim", "media-policy", "dependency", "track", "receipt", "callbacks", "directory"):
                     with self.subTest(changed_during_closing_inventory=changed):
                         refs = {**selection, "claim": claim, "media-policy": media, "dependency": dependency,
-                                "track": track, "receipt": evidence, "callbacks": callbacks}
+                                "track": track, "receipt": evidence, "callbacks": callbacks, "directory": {"path": tool + "/native"}}
                         victim = root / refs[changed]["path"]
-                        former = victim.read_bytes()
+                        former = None if changed == "directory" else victim.read_bytes()
                         times = victim.stat()
                         consumed = []
                         changed_after_scan = []
@@ -1561,8 +1611,12 @@ class Fixtures(unittest.TestCase):
                             def scan():
                                 checked = physical_scan()
                                 if consumed and not changed_after_scan:
-                                    victim.write_bytes(bytes([former[0] ^ 1]) + former[1:])
+                                    if former is None:
+                                        (root / rogue).write_bytes(b"Introduced after enumerating its directory")
+                                    else:
+                                        victim.write_bytes(bytes([former[0] ^ 1]) + former[1:])
                                     os.utime(victim, ns=(times.st_atime_ns, times.st_mtime_ns))
+                                    self.assertEqual(victim.stat().st_mtime_ns, times.st_mtime_ns)
                                     changed_after_scan.append(victim)
                                 return checked
 
@@ -1578,7 +1632,10 @@ class Fixtures(unittest.TestCase):
                             self.assertEqual(changed_after_scan, [victim])
                             self.assertNotIn("native", denied)
                         finally:
-                            victim.write_bytes(former)
+                            if former is None:
+                                (root / rogue).unlink()
+                            else:
+                                victim.write_bytes(former)
 
                 recipe = put("baked/recipe.json", {"sources": [{"track": track}]})
                 manifest = put("baked/manifest.json", {"recipe": recipe, "runtimeBuildSha256": build})
@@ -1592,6 +1649,7 @@ class Fixtures(unittest.TestCase):
                 verification = put("baked/verification.json", {"schemaVersion": "bubo-performance-blender-verification/v1",
                     "freshImport": True, "glb": authored_glb, "bindings": authored_bindings})
                 package = put("baked/portable/package.json", {"schemaVersion": "hephaera-performance-package/v1",
+                    "clip": "PerformanceFace", "clock": selection["clock"],
                     "glb": dict(package_glb, path="performance.glb", bytes=len(visual)),
                     "bindings": dict(package_bindings, path="bindings.json", bytes=(root / package_bindings["path"]).stat().st_size)})
                 bake = put("baked/bake-receipt.json", {"manifest": manifest, "verification": verification, "package": package,
@@ -1613,6 +1671,8 @@ class Fixtures(unittest.TestCase):
 
                         def handoff(_root, _data, _dispatch, exact_track, _build):
                             self.assertEqual(exact_track, track)
+                            if handed_off:
+                                return package_reader(_root, _data, _dispatch, exact_track, _build)
                             if changed == package_glb:
                                 victim.write_bytes(former + b" ")
                             handed_off.append(exact_track)
@@ -1644,6 +1704,62 @@ class Fixtures(unittest.TestCase):
                         finally:
                             if victim:
                                 victim.write_bytes(former)
+
+                timing_req = put("timing-request.json", {"schemaVersion": "bubo-performance-request/v1",
+                    "requestId": "time-fixture", "operation": "contact-timing"})
+                timing_ctx = put("timing-context.json", {"schemaVersion": "bubo-host-context/v1",
+                    "projectRoot": str(root), "references": [dict(timing_req, kind="input")]})
+                render = put("observed-frame.bin", b"Synthetic frame evidence")
+                observation = {"schemaVersion": OBSERVED, "package": package, "track": track, "clip": "PerformanceFace",
+                    "clock": selection["clock"], "observer": "Synthetic observation", "events": [{"id": "closure", "tick": "0"}]}
+                for change in ("unrelated timing failure", "changed GLB", "changed visual artifact", "private artifact", "private observation document", "fresh claim"):
+                    with self.subTest(later_stage=change):
+                        observed = (selection["wav"] if change == "private observation document" else
+                            put("observed.json", dict(observation, artifacts=[selection["wav"] if change == "private artifact" else render])))
+                        timing_argv = package_argv + ["--timing-request", timing_req["path"], "--timing-context", timing_ctx["path"],
+                            "--observations", observed["path"], "--observations-sha256", observed["sha256"]]
+                        if change == "fresh claim":
+                            retained_flag = timing_argv.index("--retained-report")
+                            timing_argv = timing_argv[:retained_flag] + timing_argv[retained_flag + 4:]
+                        changed = {"changed GLB": package_glb, "changed visual artifact": render, "fresh claim": claim}.get(change)
+                        changed_path = root / changed["path"] if changed else None
+                        original = changed_path.read_bytes() if changed_path else None
+                        launched = []
+                        late_reads = []
+
+                        def fixture_dispatch(_binary, _root, operation, _prepared):
+                            launched.append(operation)
+                            if operation == "speech":
+                                return envelope
+                            if operation == "verify-package":
+                                return {"data": verified_data}
+                            if changed_path:
+                                changed_path.write_bytes(original + b" ")
+                            raise ValueError("Synthetic timing evidence rejected")
+
+                        def watch_secondary_media(file, *args, **kwargs):
+                            if "verify-package" in launched and file == wav_path and "r" in kwargs.get("mode", args[0] if args else "r"):
+                                late_reads.append(file)
+                            return open_file(file, *args, **kwargs)
+
+                        output = io.StringIO()
+                        try:
+                            with mock.patch.object(sys, "argv", timing_argv), redirect_stdout(output), \
+                                    mock.patch.object(Path, "open", watch_secondary_media), \
+                                    mock.patch.object(sys.modules[__name__], "dispatch_cli", side_effect=fixture_dispatch):
+                                self.assertEqual(main(), 1)
+                            final = json.loads(output.getvalue())
+                            self.assertEqual(late_reads, [])
+                            native_ok = change != "fresh claim"
+                            self.assertEqual(final["native"]["status"], "retained-evidence-checked" if native_ok else "failed")
+                            self.assertEqual(final["package"]["status"], "verified" if native_ok and change != "changed GLB" else "not-run")
+                            self.assertEqual(final["visible"]["status"], "supplied-evidence-checked" if change == "unrelated timing failure" else "not-run")
+                            self.assertIn("verify-package", launched)
+                            self.assertEqual("contact-timing" in launched, not change.startswith("private"))
+                            self.assertEqual("speech" in launched, change == "fresh claim")
+                        finally:
+                            if changed_path:
+                                changed_path.write_bytes(original)
 
             empty = root / tool / "unlisted-empty-directory"
             empty.mkdir()
@@ -1830,7 +1946,7 @@ class Fixtures(unittest.TestCase):
 
             with mock.patch.object(Path, "open", track_private_opens), \
                     mock.patch.object(sys.modules[__name__], "held_file", side_effect=observe_capture), \
-                    self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory"):
+                    self.assertRaisesRegex(ValueError, "Retained provider reference changed during qualification: tools/gnm"):
                 provider_inputs(root, "capture", chosen, roots, rehash=True, context=context)
             self.assertGreater(original.stat().st_size, 1)
             self.assertEqual(attempts, [0])
@@ -1945,10 +2061,11 @@ class Fixtures(unittest.TestCase):
 
                 physical_inventory = tool_inventory
                 for ref in (source, context_ref, private["rgb"], private["timeline"], claim, media, model, track, receipt,
-                            worker_track, worker_request, observations):
+                            worker_track, worker_request, observations, {"path": "tools/gnm"}):
                     with self.subTest(changed_after_capture_closing_inventory=ref["path"]):
                         file = root / ref["path"]
-                        baseline = file.read_bytes()
+                        baseline = None if file.is_dir() else file.read_bytes()
+                        introduced = file / "unexpected.bin" if baseline is None else None
                         times = file.stat()
                         consumed, closing, reopened = [], [], []
 
@@ -1964,7 +2081,10 @@ class Fixtures(unittest.TestCase):
                             def scan():
                                 checked = physical_scan()
                                 if consumed and not closing:
-                                    file.write_bytes(bytes([baseline[0] ^ 1]) + baseline[1:])
+                                    if introduced:
+                                        introduced.write_bytes(b"Added after the closing inventory scan")
+                                    else:
+                                        file.write_bytes(bytes([baseline[0] ^ 1]) + baseline[1:])
                                     os.utime(file, ns=(times.st_atime_ns, times.st_mtime_ns))
                                     closing.append((file, file.stat().st_mtime_ns))
                                 return checked
@@ -1988,7 +2108,10 @@ class Fixtures(unittest.TestCase):
                             self.assertEqual(reopened, [])
                             self.assertNotIn("native", denied)
                         finally:
-                            file.write_bytes(baseline)
+                            if introduced:
+                                introduced.unlink()
+                            else:
+                                file.write_bytes(baseline)
 
     def test_retained_claim_requires_original_bytes_and_selected_installation_and_terms(self):
         with tempfile.TemporaryDirectory() as directory:
