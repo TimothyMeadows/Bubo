@@ -348,6 +348,7 @@ export async function openThreePerformanceReview({
   async function seek(position) {
     ready();
     const sample = range(tick(position, 'Review seek'), 0, length, 'Review seek');
+    if (player.observeLoss()) return present();
     if (player.inspect().state === 'playing') await player.seek(sample);
     else await scrub(sample);
     return present();
@@ -358,15 +359,21 @@ export async function openThreePerformanceReview({
     diagnostics() { return [...notes]; },
     async play() {
       ready();
+      if (player.observeLoss()) return present();
       const current = player.inspect();
       if (current.state === 'ended' || current.tick === length) await scrub(0);
       await player.play();
       return present();
     },
-    async pause() { ready(); await player.pause(); return present(); },
+    async pause() {
+      ready();
+      if (!player.observeLoss() && player.inspect().state !== 'ended') await player.pause();
+      return present();
+    },
     async setSpeed(value) {
       ready();
       require(value === 0.5 || value === 1, 'Select normal or half-speed review playback.');
+      player.observeLoss();
       if (player.inspect().state !== 'ended') await player.setRate(value);
       speed = value;
       return present();
@@ -374,7 +381,11 @@ export async function openThreePerformanceReview({
     async step(direction) {
       ready();
       require(direction === -1 || direction === 1, 'Step exactly one frame backwards or forwards.');
-      if (player.inspect().state === 'playing') await player.pause();
+      if (player.observeLoss()) return present();
+      if (player.inspect().state === 'playing') {
+        await player.pause();
+        if (player.inspect().state === 'ended') return present();
+      }
       player.present();
       return seek(frameStep(player.inspect().tick, direction));
     },

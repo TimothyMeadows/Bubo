@@ -420,7 +420,7 @@ await seeking.dispose();
 assert.equal(seekingAudio.calls.disconnected, 1);
 console.log('PASS: active seek and both speed transitions replace the exact audio interval, preserve the cursor and synchronize both poses through the endpoint.');
 
-for (const loseDevice of [true, false]) {
+for (const firstCommand of ['setSpeed', 'pause', 'step', 'seek', 'midDispatchSpeed', 'dispose']) {
   const active = controlledAudioContext();
   const activeScene = new THREE.Scene();
   let activeRenders = 0, activeReleases = 0;
@@ -439,9 +439,18 @@ for (const loseDevice of [true, false]) {
   const activeFace = playing.actor.getObjectByName('Face').children;
   activeFace.forEach(mesh => near(mesh.morphTargetInfluences[0], 0.775));
   let expectedStarts = 1;
-  if (loseDevice) {
-    active.audioContext.state = 'suspended';
-    const lost = playing.present();
+  if (firstCommand !== 'dispose') {
+    if (firstCommand === 'midDispatchSpeed') {
+      const readTime = active.audioContext.getOutputTimestamp;
+      active.audioContext.getOutputTimestamp = function () {
+        this.getOutputTimestamp = readTime;
+        queueMicrotask(() => { this.state = 'suspended'; });
+        return readTime.call(this);
+      };
+    } else active.audioContext.state = 'suspended';
+    const command = {setSpeed: () => playing.setSpeed(0.5), pause: () => playing.pause(),
+      step: () => playing.step(1), seek: () => playing.seek(9000), midDispatchSpeed: () => playing.setSpeed(0.5)}[firstCommand];
+    const lost = await command();
     assert.equal(lost.state, 'ended');
     assert.equal(lost.tick, before.tick);
     activeFace.forEach(mesh => near(mesh.morphTargetInfluences[0], 0.1));
@@ -478,7 +487,7 @@ for (const loseDevice of [true, false]) {
   assert.throws(() => playing.present(), /closed/);
   assert.equal(activeRenders, lastRender);
 }
-console.log('PASS: mid-playback audio loss preserves the cursor and releases the face through a speed change. Active disposal retires the source and actor without subsequent rendering.');
+console.log('PASS: speed, pause, step and seek each detect audio loss before dispatch and preserve the cursor and released face. Active disposal retires the source and actor without rendering.');
 
 let cancelledRenders = 0;
 const discardRender = () => { cancelledRenders++; };
