@@ -267,7 +267,7 @@ internal static class GnmDispatchFixtures
         var worker = new GnmPerformanceWorker(new Workspace(root, host), host, new AuditedResources(root, Build));
         check(worker.VerifyInstallation(install, "poses", default).Length == files.Length,
             "GNM exact closed installation inventory verifies without executing a fixture tool");
-        var held = Path.Combine(root, files[0].Path);
+        var held = Path.Combine(root, site, "numpy", "__init__.py");
         var initialBytes = File.ReadAllBytes(held);
         foreach (var replaceWithDirectory in new[] { false, true })
         {
