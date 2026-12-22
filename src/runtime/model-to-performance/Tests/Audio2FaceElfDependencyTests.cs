@@ -27,9 +27,12 @@ static class Audio2FaceElfDependencyTests
         Reject(() => Inspect(sentinel), "ELF dependency metadata", check);
         Reject(() => Inspect(Elf(crypto: true, unsafeRPath: true)), "RPATH", check);
         Reject(() => Inspect(Elf(crypto: true, guard: false)), "OpenSSL mapping guard", check);
+        var priorGuard = rebuilt.ToArray();
+        BinaryPrimitives.WriteUInt32LittleEndian(priorGuard.AsSpan(Notes + 24), 1);
+        Reject(() => Inspect(priorGuard), "OpenSSL mapping guard", check);
         var futureGuard = rebuilt.ToArray();
-        BinaryPrimitives.WriteUInt32LittleEndian(futureGuard.AsSpan(Notes + 24), 2);
-        Reject(() => Inspect(futureGuard), "ELF dependency metadata", check);
+        BinaryPrimitives.WriteUInt32LittleEndian(futureGuard.AsSpan(Notes + 24), 3);
+        Reject(() => Inspect(futureGuard), "OpenSSL mapping guard", check);
         var broken = rebuilt.ToArray();
         BinaryPrimitives.WriteUInt64LittleEndian(broken.AsSpan(Dynamic + 40), 0x7fff_ffff_ffff_ffff);
         Reject(() => Inspect(broken), "ELF dependency metadata", check);
@@ -42,6 +45,27 @@ static class Audio2FaceElfDependencyTests
                 "ELF dependency metadata", check);
 
         if (PerformanceDirectoryMove.NativePlatformSupported) CheckInstallation(legacy, rebuilt, check);
+        if (OperatingSystem.IsLinux()) CheckHeldCrypto(check);
+    }
+
+    static void CheckHeldCrypto(Action<bool, string> check)
+    {
+        var root = Directory.CreateTempSubdirectory("bubo-held-crypto-fixture-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "libcrypto.so.3");
+            byte[] approved = [1, 2, 3];
+            File.WriteAllBytes(path, approved);
+            using var held = NativePerformanceDirectoryMover.HoldAudio2FaceCrypto(path, Digest(approved), default);
+            File.Delete(path);
+            File.WriteAllBytes(path, approved);
+            using var replaced = NativePerformanceDirectoryMover.HoldAudio2FaceCrypto(path, Digest(approved), default);
+            check(held.Identity.Split(':')[2] != replaced.Identity.Split(':')[2],
+                "An open admitted OpenSSL descriptor prevents a replacement from reusing the authenticated inode");
+            Reject(() => NativePerformanceDirectoryMover.HoldAudio2FaceCrypto(path, Digest([9, 8, 7]), default).Dispose(),
+                "inventoried identity", check);
+        }
+        finally { root.Delete(recursive: true); }
     }
 
     static void CheckInstallation(byte[] legacy, byte[] rebuilt, Action<bool, string> check)
@@ -125,7 +149,7 @@ static class Audio2FaceElfDependencyTests
         if (crypto && guard)
         {
             W32(176, 4); W64(184, Notes); W64(192, address + Notes); W64(208, 28); W64(224, 4);
-            W32(Notes, 9); W32(Notes + 4, 4); W32(Notes + 8, 0xb0a20001); W32(Notes + 24, 1);
+            W32(Notes, 9); W32(Notes + 4, 4); W32(Notes + 8, 0xb0a20001); W32(Notes + 24, 2);
             "BUBO-A2F\0"u8.CopyTo(image.AsSpan(Notes + 12));
         }
         return image;

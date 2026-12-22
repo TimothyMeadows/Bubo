@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
             reinterpret_cast<std::uintptr_t>(&EVP_DigestInit_ex),
             reinterpret_cast<std::uintptr_t>(&EVP_DigestUpdate),
             reinterpret_cast<std::uintptr_t>(&EVP_DigestFinal_ex),
-        });
+        }, streaming || std::getenv("BUBO_AUDIO2FACE_PCM_SHA256") != nullptr);
 #endif
         const auto explicitDigest = hasDigest ? std::optional<std::string_view>(argv[required + 1]) : std::nullopt;
         const auto expected = streaming ? explicitDigest : offline_pcm_digest(explicitDigest);

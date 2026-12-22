@@ -166,18 +166,31 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     async Task RunOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
         Func<CancellationToken, Task> reserve, CancellationToken cancellation)
     {
+        using var crypto = BindLinuxCrypto(input.Installation.Worker, prepared.Closure, cancellation);
         await LaunchOwned(input, prepared, resultPath, incremental, token =>
         {
             // The guardian has already rehashed the declared files under the lease.
             // Check the complete directory inventory again so new dependencies cannot join the launch.
             _ = AdmitInstallation(input.Installation, token, verifyBytes: false);
             return reserve(token);
-        }, cancellation);
+        }, cancellation, crypto?.Identity);
         _ = AdmitInstallation(input.Installation, cancellation);
     }
 
+    NativePerformanceDirectoryMover.Audio2FaceCryptoLease? BindLinuxCrypto(FileIdentity worker, FileIdentity[] dependencies,
+        CancellationToken cancellation)
+    {
+        if (!OperatingSystem.IsLinux()) return null;
+        using var executable = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(worker.Path), requireSingleLink: true);
+        if (!Audio2FaceElfDependencies.RequiresOpenSsl3(executable, worker.Sha256, requireElf: true, cancellation)) return null;
+        var folder = Path.GetDirectoryName(worker.Path)!.Replace('\\', '/');
+        var companion = dependencies.SingleOrDefault(entry => entry.Path == folder + "/libcrypto.so.3")
+            ?? throw new InvalidOperationException("The OpenSSL 3 runtime library must be inventoried next to the Audio2Face worker.");
+        return NativePerformanceDirectoryMover.HoldAudio2FaceCrypto(workspace.Resolve(companion.Path), companion.Sha256, cancellation);
+    }
+
     internal Task LaunchOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
-        Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation, string? linuxCryptoIdentity = null)
     {
         var install = input.Installation;
         var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Wav, input.Authorization, input.Map,
@@ -193,6 +206,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             ["LD_PRELOAD"] = "", ["LD_AUDIT"] = "",
             ["TEMP"] = prepared.Directory, ["TMP"] = prepared.Directory, ["TMPDIR"] = prepared.Directory
         };
+        if (OperatingSystem.IsLinux()) environment["BUBO_AUDIO2FACE_LIBCRYPTO_IDENTITY"] = linuxCryptoIdentity ?? "";
         // Preserve the three-argument offline ABI. Earlier workers ignore this
         // binding and rebuilt workers verify it against the owned PCM bytes.
         if (!incremental) environment["BUBO_AUDIO2FACE_PCM_SHA256"] = prepared.Pcm.Sha256;

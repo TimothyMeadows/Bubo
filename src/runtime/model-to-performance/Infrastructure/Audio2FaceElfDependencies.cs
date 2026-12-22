@@ -10,6 +10,7 @@ internal static class Audio2FaceElfDependencies
     const int MaxPrograms = 256, MaxDynamicBytes = 64 * 1024, MaxStringBytes = 1024 * 1024;
     const ulong Needed = 1, StringTable = 5, StringSize = 10, RPath = 15, RunPath = 29;
     const uint LoadSegment = 1, DynamicSegment = 2, NoteSegment = 4, CryptoGuardNote = 0xb0a20001;
+    const uint CryptoGuardVersion = 2;
 
     readonly record struct Segment(ulong FileOffset, ulong Address, ulong FileBytes);
 
@@ -54,7 +55,7 @@ internal static class Audio2FaceElfDependencies
         }
         var requiresCrypto = dynamic is { } segmentTable && ReadDynamic(snapshot, segmentTable, loads);
         if (requiresCrypto && notes.Sum(note => CountCryptoGuards(snapshot, note)) != 1)
-            throw new InvalidOperationException("Rebuild the Linux Audio2Face worker with the inventoried OpenSSL mapping guard.");
+            throw GuardRequired();
         snapshot.Verify(expectedSha256);
         return requiresCrypto;
     }
@@ -76,13 +77,17 @@ internal static class Audio2FaceElfDependencies
             if (next > (ulong)record.Length) throw Invalid();
             if (U32(record, 8) == CryptoGuardNote && record.Slice(noteHeader, (int)ownerLength).SequenceEqual("BUBO-A2F\0"u8))
             {
-                if (descriptionLength != sizeof(uint) || U32(record, (int)description) != 1) throw Invalid();
+                if (descriptionLength != sizeof(uint)) throw Invalid();
+                if (U32(record, (int)description) != CryptoGuardVersion) throw GuardRequired();
                 ++count;
             }
             offset += (int)next;
         }
         return count;
     }
+
+    static InvalidOperationException GuardRequired() =>
+        new("Rebuild the Linux Audio2Face worker with the inventoried OpenSSL mapping guard.");
 
     static bool ReadDynamic(MetadataSnapshot snapshot, Segment segment, List<Segment> loads)
     {
