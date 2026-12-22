@@ -244,6 +244,84 @@ class CinematicAssembly(unittest.TestCase):
         self.assertIn("out-of-range body marker", self.invoke("same-duration").stderr)
         self.assertFalse(self.output.exists())
 
+    def test_fractional_fps_body_snaps_to_the_exact_tick_and_rejects_a_later_marker(self):
+        self.make_package(2.002)
+        original = json.loads(self.markers.read_bytes())
+        marker = original["markers"][0]
+        put(self.markers, {**original, "markers": [{**marker, "tick": "48048"}]})
+        result = self.invoke("hold-shorter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.output / "cinematic.json").read_bytes())
+        self.assertGreater(receipt["timing"]["bodyGlbEndSeconds"], 2.002)
+        self.assertEqual(receipt["timing"]["bodyEndTick"], "48048")
+        self.assertEqual(receipt["clock"]["length"], "48048")
+
+        self.output = self.root / "outside-body"
+        put(self.markers, {**original, "markers": [{**marker, "tick": "48049"}]})
+        rejected = self.invoke("hold-shorter")
+        self.assertIn("out-of-range body marker", rejected.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_off_grid_body_ceil_for_duration_does_not_admit_a_later_marker(self):
+        self.make_package(2.00202)
+        original = json.loads(self.markers.read_bytes())
+        marker = original["markers"][0]
+        put(self.markers, {**original, "markers": [{**marker, "tick": "48049"}]})
+        self.assertIn("out-of-range body marker", self.invoke("hold-shorter").stderr)
+        self.assertFalse(self.output.exists())
+        put(self.markers, {**original, "markers": [{**marker, "tick": "48048"}]})
+        result = self.invoke("hold-shorter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads((self.output / "cinematic.json").read_bytes())
+        self.assertEqual(receipt["timing"]["bodyEndTick"], "48049")
+        self.assertEqual(receipt["clock"]["length"], "48049")
+
+    def put_supplementary_markers(self):
+        markers = [{"id": f"marker-{index}", "name": "\U0001f528" * 127 + chr(0x1F300 + index),
+                    "tick": str(index)} for index in range(1024)]
+        inventory = json.loads(self.markers.read_bytes())
+        self.markers.write_bytes(json.dumps({**inventory, "markers": markers},
+                                           ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLess(self.markers.stat().st_size, 1024 * 1024)
+        return markers
+
+    def test_largest_marker_inventory_with_supplementary_names_can_verify_its_receipt(self):
+        self.make_package(1)
+        markers = self.put_supplementary_markers()
+        result = self.invoke("same-duration")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = (self.output / "cinematic.json").read_bytes()
+        self.assertLessEqual(len(receipt), 1024 * 1024)
+        self.assertEqual(json.loads(receipt)["markers"], markers)
+        check = self.invoke("same-duration", "--verify-cinematic-sha256", result.stdout.strip())
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_oversized_utf8_receipt_is_rejected_before_creating_outputs(self):
+        self.make_package(1)
+        self.put_supplementary_markers()
+        package = self.source / "package.json"
+        audio = {"assetId": "a" * 600_000, "playableStart": "0", "playableEnd": "24000"}
+        put(package, {**json.loads(package.read_bytes()), "audio": audio})
+        self.package_digest = sha256(package.read_bytes()).hexdigest()
+        result = self.invoke("same-duration")
+        self.assertIn("receipt exceeds the supported UTF-8 byte budget", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+
+    def test_rehashed_boolean_cannot_replace_the_numeric_body_endpoint(self):
+        self.make_package(1)
+        result = self.invoke("same-duration")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        file = self.output / "cinematic.json"
+        alternate = json.loads(file.read_bytes())
+        self.assertEqual(alternate["timing"]["bodyGlbEndSeconds"], 1.0)
+        alternate["timing"]["bodyGlbEndSeconds"] = True
+        file.write_bytes((json.dumps(alternate, separators=(",", ":")) + "\n").encode("utf-8"))
+        changed = sha256(file.read_bytes()).hexdigest()
+        check = self.invoke("same-duration", "--verify-cinematic-sha256", changed)
+        self.assertIn("timing, marker or source receipt changed", check.stderr)
+        self.assertNotEqual(check.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

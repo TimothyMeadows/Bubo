@@ -323,6 +323,16 @@ def cinematic_fixture(work, baked, source_id, run, write, ref, bindings):
                  "--cinematic-policy", "hold-shorter"]
     receipt = subprocess.run(arguments, capture_output=True, text=True, check=True, timeout=60).stdout.strip()
     subprocess.run([*arguments, "--verify-cinematic-sha256", receipt], check=True, timeout=60)
+    invalid_markers = json.loads(marker_output.read_bytes())
+    invalid_markers["markers"][0]["tick"] = "96097"
+    invalid_path = write("body-markers-after-end.json", invalid_markers)
+    absent = work / "cinematic-after-end"
+    rejected = arguments.copy()
+    for flag, value in {"--body-markers": str(invalid_path), "--body-markers-sha256": ref(invalid_path)["sha256"],
+                        "--output": str(absent)}.items():
+        rejected[rejected.index(flag) + 1] = value
+    result = subprocess.run(rejected, capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0 and "out-of-range body marker" in result.stderr and not absent.exists(), result
     run(checker, "verify", output / "cinematic.glb", project / "bindings.json", output / "cinematic.json",
         label="cinematic-reimport")
     assert ref(work / source_id["path"]) == source_id and ref(editable) == editable_ref

@@ -3,11 +3,11 @@
 from fractions import Fraction
 from hashlib import sha256
 import json
-from math import ceil
+from math import ceil, floor
 import re
 
 from performance_glb import (
-    MAX_GLB, animation, body_signature, decode_glb, indexed, matching_time, require, track_times, write_glb,
+    MAX_GLB, animation, body_signature, decode_glb, glb_chunks, indexed, matching_time, require, track_times,
 )
 
 CINEMATIC = "PerformanceCinematic"
@@ -17,6 +17,7 @@ SOURCE_MARKERS = "bubo-performance-cinematic-markers/v1"
 MAX_CINEMATIC_TRACKS = 1024
 MAX_ACCESSOR_ROWS = 1_200_000
 MAX_SECONDS = 600
+MAX_RECEIPT = 1024 * 1024
 ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,79}\Z")
 TICK = re.compile(r"0|[1-9][0-9]{0,18}")
 
@@ -105,8 +106,12 @@ def assemble(package, bindings, document, binary, package_digest, markers, marke
     require(policy in {"same-duration", "hold-shorter"}, "Select an explicit cinematic duration policy")
     aligned = matching_time(body_seconds, face_ticks / rate, rate)
     require(policy == "hold-shorter" or aligned, "The same-duration policy requires aligned body and face endpoints")
-    body_ticks = face_ticks if aligned else ceil(Fraction(body_seconds) * rate)
-    marks = checked_markers(markers, body_name, signature, rate, body_ticks)
+    body_position = Fraction(body_seconds) * rate
+    nearest = round(body_position)
+    snap_to_tick = nearest > 0 and matching_time(body_seconds, nearest / rate, rate)
+    body_ticks = nearest if snap_to_tick else ceil(body_position)
+    last_marker_tick = nearest if snap_to_tick else floor(body_position)
+    marks = checked_markers(markers, body_name, signature, rate, last_marker_tick)
     clip = {"name": CINEMATIC, "channels": channels, "samplers": samplers}
     combined = {**document, "animations": [*document["animations"], clip]}
     report = {"schemaVersion": "bubo-performance-cinematic/v1", "packageSha256": package_digest,
@@ -124,25 +129,40 @@ def verify_glb(raw, document, binary):
             "Cinematic GLB changed the admitted sampler references, original animation or binary payload")
 
 
+def sealed_receipt(chunks, report):
+    size = sum(len(chunk) for chunk in chunks)
+    require(28 <= size <= MAX_GLB, "Cinematic GLB exceeds the supported file budget")
+    digest = sha256()
+    for chunk in chunks:
+        digest.update(chunk)
+    glb = {"path": ARTIFACT, "bytes": size, "sha256": digest.hexdigest()}
+    descriptor = {**report, "glb": glb}
+    encoded = (json.dumps(descriptor, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    require(len(encoded) <= MAX_RECEIPT, "Cinematic receipt exceeds the supported UTF-8 byte budget")
+    return glb, encoded
+
+
 def write_output(output, document, binary, report):
+    chunks = glb_chunks(document, binary)
+    glb, encoded = sealed_receipt(chunks, report)
     output.mkdir()
-    glb = output / ARTIFACT
-    write_glb(glb, document, binary)
-    with glb.open("rb") as stream:
-        raw = stream.read(MAX_GLB + 1)
+    path = output / ARTIFACT
+    with path.open("xb") as stream:
+        for chunk in chunks:
+            stream.write(chunk)
+    with path.open("rb") as stream:
+        raw = stream.read(glb["bytes"] + 1)
+    require(len(raw) == glb["bytes"] and sha256(raw).hexdigest() == glb["sha256"], "Cinematic GLB changed while writing")
     verify_glb(raw, document, binary)
-    descriptor = {**report, "glb": {"path": ARTIFACT, "bytes": len(raw), "sha256": sha256(raw).hexdigest()}}
-    encoded = (json.dumps(descriptor, separators=(",", ":"), allow_nan=False) + "\n").encode()
     with (output / MANIFEST).open("xb") as stream:
         stream.write(encoded)
     return sha256(encoded).hexdigest()
 
 
-def check_output(output, document, binary, report, digest, read_file, decode_json):
+def check_output(output, document, binary, report, digest, read_file):
     require(not output.is_symlink() and output.is_dir() and {item.name for item in output.iterdir()} == {ARTIFACT, MANIFEST},
             "Invalid cinematic output inventory")
-    metadata = decode_json(read_file(output / MANIFEST, 1048576, digest))
-    glb = metadata.pop("glb")
-    require(metadata == report and set(glb) == {"path", "bytes", "sha256"} and glb["path"] == ARTIFACT
-            and type(glb["bytes"]) is int, "Cinematic timing, marker or source receipt changed")
+    glb, expected = sealed_receipt(glb_chunks(document, binary), report)
+    require(read_file(output / MANIFEST, MAX_RECEIPT, digest) == expected,
+            "Cinematic timing, marker or source receipt changed")
     verify_glb(read_file(output / ARTIFACT, MAX_GLB, glb["sha256"], glb["bytes"]), document, binary)

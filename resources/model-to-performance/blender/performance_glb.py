@@ -38,14 +38,18 @@ def decode_glb(raw):
     return document, memoryview(raw)[end + 8:]
 
 
-def write_glb(path, document, binary):
+def glb_chunks(document, binary):
     data = json.dumps(document, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     data += b" " * (-len(data) % 4)
+    return (struct.pack("<4sIII4s", b"glTF", 2, 28 + len(data) + len(binary), len(data), b"JSON"),
+            data, struct.pack("<I4s", len(binary), b"BIN\x00"), binary)
+
+
+def write_glb(path, document, binary):
+    chunks = glb_chunks(document, binary)
     with path.open("xb") as output:
-        output.write(struct.pack("<4sIII4s", b"glTF", 2, 28 + len(data) + len(binary), len(data), b"JSON"))
-        output.write(data)
-        output.write(struct.pack("<I4s", len(binary), b"BIN\x00"))
-        output.write(binary)
+        for chunk in chunks:
+            output.write(chunk)
 
 
 def indexed(entries, index, label):

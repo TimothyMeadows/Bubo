@@ -174,7 +174,7 @@ def main():
             if args.verify_cinematic_sha256 is None:
                 print(write_output(args.output, model, payload, report))
             else:
-                check_output(args.output, model, payload, report, args.verify_cinematic_sha256, read_file, document)
+                check_output(args.output, model, payload, report, args.verify_cinematic_sha256, read_file)
         else:
             require(not any((args.body_markers, args.body_markers_sha256, args.verify_cinematic_sha256)),
                     "Cinematic options require --cinematic-policy")

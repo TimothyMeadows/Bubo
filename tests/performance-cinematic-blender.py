@@ -51,6 +51,7 @@ def check_cinematic(glb, bindings_path, report_path):
     rate = scene.render.fps / scene.render.fps_base
     assert abs(combined.frame_range[1] / rate - report["timing"]["bodyGlbEndSeconds"]) < 1 / rate
     assert report["markers"] == [{"id": "hold-hammer", "name": "HoldHammer", "tick": "48048"}]
+    assert report["timing"]["bodyEndTick"] == "96096"
 
     def sample(owner, action, path, time):
         return [curve.evaluate(time * rate) for curve in imported_curves(owner, action, path)]
