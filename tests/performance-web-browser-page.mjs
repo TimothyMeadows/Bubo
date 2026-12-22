@@ -86,7 +86,7 @@ function observeDecodedAudio(context, buffer, start, end) {
   };
 }
 
-async function pausePlayback(face, audio, clock, sourceCount, verifyPresentation) {
+async function pausePlayback(face, audio, clock, sourceCount, verifyPresentation, render = () => {}) {
   const outputBefore = clock.outputTick();
   demand(Number.isSafeInteger(outputBefore) && outputBefore > 0,
     'Pause must start while the decoded source is playing at a nonzero position.');
@@ -94,6 +94,7 @@ async function pausePlayback(face, audio, clock, sourceCount, verifyPresentation
   clock.assertStopped(sourceCount);
   const {outputAtStop} = clock.events.findLast(row => row.event === 'stop' && row.index === sourceCount - 1);
   face.present();
+  render('paused');
   const tick = face.inspect().tick;
   demand(Number.isSafeInteger(outputAtStop) && outputBefore <= tick && tick <= outputAtStop,
     'Pause lost the position independently bracketed by the issued decoded audio source.');
@@ -102,6 +103,7 @@ async function pausePlayback(face, audio, clock, sourceCount, verifyPresentation
   await waitFrame();
   await waitFrame();
   face.present();
+  render('held');
   demand(face.inspect().tick === tick && audio.read().state === 'paused' && audio.read().tick === tick,
     'The paused presentation advanced after retiring the decoded source.');
   const heldPose = verifyPresentation(tick, outputBefore, outputAtStop);
@@ -191,7 +193,7 @@ function actorFaceFixture(gltf, bindings, resolve) {
   return {jaw, targets, verify};
 }
 
-async function verifyBabylonAudio(context, {actor, sealed, bindings, faceGroup, resolveNode, Quaternion, scene, actorFace}) {
+async function verifyBabylonAudio(context, {actor, sealed, bindings, faceGroup, resolveNode, Quaternion, scene, actorFace, images}) {
   const digestFromDriver = document.querySelector('#babylon-audio-digest').content;
   const {sealed: diagnostic} = await readFixturePackage(digestFromDriver, '/babylon-audio-package.json');
   demand(diagnostic.glb.sha256 === sealed.glb.sha256 && diagnostic.bindings.sha256 === sealed.bindings.sha256
@@ -216,7 +218,19 @@ async function verifyBabylonAudio(context, {actor, sealed, bindings, faceGroup, 
     await face.play();
     clock.assertStarted(1, 0);
     const initial = await sample(0, 12);
-    const paused = await pausePlayback(face, audio, clock, 1, actorFace.verify);
+    const pausedRenders = [];
+    const paused = await pausePlayback(face, audio, clock, 1, actorFace.verify, phase => {
+      const previousRender = scene.getRenderId();
+      scene.render();
+      const renderId = scene.getRenderId();
+      demand(renderId > previousRender, 'Babylon did not render the presented ' + phase + ' audio pose.');
+      const file = 'babylon-' + phase + '.png';
+      images[file] = scene.getEngine().getRenderingCanvas().toDataURL('image/png');
+      pausedRenders.push({phase, file, renderId});
+    });
+    demand(pausedRenders.length === 2 && pausedRenders[1].renderId > pausedRenders[0].renderId
+      && images[pausedRenders[0].file] === images[pausedRenders[1].file],
+    'Babylon did not preserve the same rendered pose across two distinct paused frames.');
     await face.seek('24000');
     face.present();
     const seekTick = face.inspect().tick;
@@ -236,7 +250,7 @@ async function verifyBabylonAudio(context, {actor, sealed, bindings, faceGroup, 
     const samples = [...initial, ...resumed, ...playingSeek];
     return {audioSha256, audioSampleRate: decoded.sampleRate, audioFrames: decoded.length,
       diagnosticPackageSha256: digestFromDriver, maxDriftSamples: Math.max(...samples.map(row => row.driftSamples)),
-      observedFrames: samples.length, pauseTick: paused.tick, paused, seekTick, resumeTick: resumed[0].tick,
+      observedFrames: samples.length, pauseTick: paused.tick, paused, pausedRenders, seekTick, resumeTick: resumed[0].tick,
       playingSeekTick: playingSeek[0].tick, sourceEvents: clock.events, samples};
   } finally {
     try { await face.dispose(); }
@@ -354,7 +368,7 @@ async function babylonProof(images, context, {sealed, bindings, glb}) {
     await face2.dispose();
     demand(face1.inspect().state === 'disposed' && face2.inspect().state === 'disposed', 'Face teardown was incomplete.');
     const audio = await verifyBabylonAudio(context, {actor: root1, sealed, bindings, faceGroup: faceGroup1,
-      resolveNode: resolve1, Quaternion, scene, actorFace: actor1});
+      resolveNode: resolve1, Quaternion, scene, actorFace: actor1, images});
     const gl = canvas.getContext('webgl2') ?? canvas.getContext('webgl');
     const debug = gl.getExtension('WEBGL_debug_renderer_info');
     return {engine: Engine.Version, renderer: debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
