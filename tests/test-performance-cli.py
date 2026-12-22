@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -39,7 +40,8 @@ def main():
     assert capability["apiVersions"] == [2] and "media" in capability["workflows"]
     assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression", "gnm-head", "gnm-prediction"}
     assert not any(backend[key] for backend in capability["performance"]["backends"] for key in ("qualified", "installed", "verified", "smokeTested"))
-    assert {"compose", "speech", "poses", "capture"} <= set(capability["performance"]["operations"])
+    assert {"compose", "speech", "poses", "capture", "contact-timing"} <= set(capability["performance"]["operations"])
+    assert capability["performance"]["schemaVersions"]["contactTiming"] == "bubo-performance-contact-timing/v1"
     assert run("capabilities", "--api-version", "1", expected="Explicit --api-version 2")["apiVersion"] == 2
 
     parent = ROOT / ".bubo/performance-cli"
@@ -149,6 +151,10 @@ def main():
         invoke("contact-qa", manifest=manifest, contactProbes=probes, expected="missing or operation-inapplicable fields")
         invoke("contact-qa", manifest=manifest, contactProbes=probes, bakeReceipt=probes, expected="exact original bake receipt")
         invoke("status", manifest=manifest, contactProbes=probes, expected="operation-inapplicable fields")
+        timing = {"report": probes, "probes": probes, "annotations": probes}
+        invoke("contact-timing", manifest=manifest, contactTiming=timing, expected="operation-inapplicable fields")
+        invoke("contact-timing", manifest=manifest, bakeReceipt=probes, expected="operation-inapplicable fields")
+        invoke("status", manifest=manifest, contactTiming=timing, expected="operation-inapplicable fields")
         initial_curves = curves_file.read_bytes()
         curves_file.write_bytes(initial_curves + b"\n")
         invoke("validate", manifest=manifest, expected="saved performance composition differs")
@@ -407,6 +413,7 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     glb = package_path.parent / package["glb"]["path"]
     original_glb = glb.read_bytes()
     original_package = package_path.read_bytes()
+    contact_timing_fixture(project, prefix, glb, original_glb, baked, package, exact_bake, admit, save, ref, invoke)
     glb.write_bytes(original_glb + b"tamper")
     invoke("verify-package", **exact_bake, expected="Performance artifact changed")
     rewritten_glb = ref(glb.relative_to(project).as_posix())
@@ -428,6 +435,80 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
         stream.write(b"tamper")
     invoke("verify-package", **exact_bake, expected="Performance artifact changed")
     print("PASS: protected Blender 4.5 inspect/bake/re-import, preserved body, and independently reverified portable output.")
+
+
+def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_bake, admit, save, ref, invoke):
+    json_length = struct.unpack_from("<I", binary, 12)[0]
+    document = json.loads(binary[20:20 + json_length])
+    node_index, node = next((i, node) for i, node in enumerate(document["nodes"]) if node.get("name") == "UpperTeeth")
+    primitive = document["meshes"][node["mesh"]]["primitives"][0]
+    indices = document["accessors"][primitive["indices"]]
+    view = document["bufferViews"][indices["bufferView"]]
+    scalar = {5121: "B", 5123: "H", 5125: "I"}[indices["componentType"]]
+    start = 28 + json_length + view.get("byteOffset", 0) + indices.get("byteOffset", 0)
+    triangle = list(struct.unpack_from("<" + scalar * 3, binary, start))
+    point = {"mesh": {"node": node_index, "name": node["name"]}, "triangle": 0, "vertices": triangle,
+             "weights": [.2, .4, .40000001]}
+    glb_identity = ref(glb.relative_to(project).as_posix())
+    probes = admit(save(prefix + "/timing-probes.json", {
+        "schemaVersion": "bubo-performance-contact-probes/v1", "glb": glb_identity,
+        "clip": package["clip"], "clock": package["clock"], "units": "meters",
+        "probes": [{"id": "constant-contact", "kind": "lip-contact", "first": point, "second": point, "maximumGap": .001}],
+        "windows": [{"id": "search", "startTick": "100", "endTick": "900", "stepTicks": "300", "probes": ["constant-contact"]}],
+    }))
+    measured = invoke("contact-qa", **exact_bake, contactProbes=probes)
+    assert measured["stage"] == "contact-measured" and measured["passed"] and "metrics" not in measured
+    report = admit(measured["evidence"])
+    annotations = admit(save(prefix + "/timing-annotations.json", {
+        "schemaVersion": "bubo-performance-contact-timing-annotations/v1", "package": baked["package"],
+        "probes": probes, "clip": package["clip"], "clock": package["clock"],
+        "events": [{"id": "unobserved-closure", "window": "search", "probe": "constant-contact", "transition": "close",
+                    "earliestTick": "420", "latestTick": "540"}],
+    }))
+    args = {**exact_bake, "contactTiming": {"report": report, "probes": probes, "annotations": annotations}}
+    source = project / report["path"]
+    original_report = source.read_bytes()
+    result = invoke("contact-timing", **args)
+    assert result["stage"] == "contact-timing-scored" and result["contactReport"] == report and not result["passed"]
+    assert result["matchedEvents"] == 0 and result["missedEvents"] == 1 and result["ambiguousEvents"] == 0, result
+    assert Path(result["evidence"]["path"]).name == "completed.json"
+    assert ref(result["evidence"]["path"]) == result["evidence"]
+    report_value = json.loads((project / result["evidence"]["path"]).read_bytes())
+    assert report_value["schemaVersion"] == "bubo-performance-contact-timing/v1"
+    assert report_value["metrics"]["events"][0]["outcome"] == "missed" and "p95AbsoluteError" not in report_value["metrics"]
+    assert source.read_bytes() == original_report and ref(baked["package"]["path"]) == baked["package"]
+    timing_root = (project / result["evidence"]["path"]).parent.parent
+    accepted = sorted(timing_root.iterdir())
+    tampered = original_report.replace(b'"meters"', b'"metric"', 1)
+    assert tampered != original_report and len(tampered) == len(original_report)
+    try:
+        source.write_bytes(tampered)
+        invoke("contact-timing", **args, expected="Host reference hash changed")
+        assert sorted(timing_root.iterdir()) == accepted
+    finally:
+        source.write_bytes(original_report)
+    print("PASS: CPU timing scores the retained Blender contact report at its barycentric tolerance boundary, reports a missed crossing and refuses changed measurement bytes.")
+
+    other = dict(point, weights=[0, 1, 0])
+    aliases = [f"alias-{i}" for i in range(20)]
+    alias_probes = admit(save(prefix + "/aliased-probes.json", {
+        "schemaVersion": "bubo-performance-contact-probes/v1", "glb": glb_identity,
+        "clip": package["clip"], "clock": package["clock"], "units": "meters",
+        "probes": [{"id": alias, "kind": "lip-contact", "first": point if i % 2 == 0 else other,
+                    "second": other if i % 2 == 0 else point, "maximumGap": .1 + i / 10000} for i, alias in enumerate(aliases)],
+        "windows": [{"id": "search", "startTick": "100", "endTick": "900", "stepTicks": "300", "probes": aliases}],
+    }))
+    alias_report = admit(invoke("contact-qa", **exact_bake, contactProbes=alias_probes)["evidence"])
+    alias_annotations = admit(save(prefix + "/aliased-annotations.json", {
+        "schemaVersion": "bubo-performance-contact-timing-annotations/v1", "package": baked["package"],
+        "probes": alias_probes, "clip": package["clip"], "clock": package["clock"],
+        "events": [{"id": alias, "window": "search", "probe": alias, "transition": "close",
+                    "earliestTick": "420", "latestTick": "540"} for alias in aliases],
+    }))
+    invoke("contact-timing", **exact_bake, contactTiming={"report": alias_report, "probes": alias_probes, "annotations": alias_annotations},
+           expected="same contact transition and physical probe pair")
+    assert sorted(timing_root.iterdir()) == accepted
+    print("PASS: reversed endpoint names and different thresholds cannot count one calibrated lip pair twenty times.")
 
 
 if __name__ == "__main__":

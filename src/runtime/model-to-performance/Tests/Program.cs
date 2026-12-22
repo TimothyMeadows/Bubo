@@ -212,6 +212,7 @@ RigPublicationTests.Run(Check, Reject);
 await Audio2FaceRegistrationTests.Run(Check);
 await GnmDispatchFixtures.Run(Check);
 PreparedCaptureFixtures.Run(Check, Reject);
+ContactTimingFixtures.Run(Check, Reject);
 await PreparedCaptureProtectionFixtures.Run(Check);
 var streamCli = args is ["--stream-cli", var selectedCli] ? Path.GetFullPath(selectedCli) : null;
 BufferedPerformanceTests.Run(Check, Reject, streamCli);
