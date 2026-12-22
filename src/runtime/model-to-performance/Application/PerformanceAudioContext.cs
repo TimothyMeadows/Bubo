@@ -105,6 +105,14 @@ public static class PerformanceAudioContext
         new(PcmWave.MaximumBytes, file => IsWavePath(file) ? openWave(file) : File.OpenRead(file),
             IsPrivateWave);
 
+    internal static HostExecutionContext GuardMetadata(HostExecutionContext context)
+    {
+        if (context.HasReferenceOpenValidation<NativeFileCustody.WaveReferenceGuard>()) return context;
+        var privateWaves = NativeFileCustody.RegisteredPrivateWaves(context);
+        return privateWaves.Length == 0 ? context : context.WithReferenceOpenValidation(
+            new NativeFileCustody.WaveReferenceGuard { PrivateWaves = privateWaves }.Verify);
+    }
+
     public static HostExecutionContext EnsureWaveCustody(HostExecutionContext context, CancellationToken cancellation,
         Func<string, Stream>? openWave = null, IReadOnlyDictionary<FileIdentity, long>? metadata = null)
     {

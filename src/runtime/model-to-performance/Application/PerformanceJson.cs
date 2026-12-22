@@ -37,6 +37,7 @@ internal static class PerformanceJson
         int maximum, Action<JsonElement>? validateShape = null, CancellationToken cancellation = default)
     {
         RequireMetadataPath(reference.Path);
+        maximum = checked((int)workspace.HostContext!.RegisteredReferenceByteLimit(reference.Path, kind, reference.Sha256, maximum));
         return LoadIdentified<T>(workspace, reference, maximum, validateShape, cancellation,
             () => workspace.HostContext!.OpenRegisteredReference(reference.Path, kind, reference.Sha256, cancellation));
     }

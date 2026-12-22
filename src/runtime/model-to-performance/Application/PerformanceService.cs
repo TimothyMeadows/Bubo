@@ -117,7 +117,20 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     public Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation) =>
         Execute(operation, requestPath, cancellation, execute: false);
 
-    public async Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation, bool execute)
+    public Task<PerformanceExecution<object>> Execute(string operation, string requestPath, CancellationToken cancellation, bool execute)
+    {
+        if (operation is "speech" or "stream" && !execute && !context.InspectionOnly && !context.MediaOnly)
+        {
+            var scoped = PerformanceAudioContext.GuardMetadata(context);
+            if (!ReferenceEquals(scoped, context))
+                return new PerformanceService(new Workspace(workspace.Root, scoped), scoped, buildSha256, authoring, speech,
+                    gnm, directoryMover, captureDecoder) { SpeechTime = SpeechTime }
+                    .ExecuteCore(operation, requestPath, cancellation, execute);
+        }
+        return ExecuteCore(operation, requestPath, cancellation, execute);
+    }
+
+    async Task<PerformanceExecution<object>> ExecuteCore(string operation, string requestPath, CancellationToken cancellation, bool execute)
     {
         if (execute && operation != "provision")
             throw new InvalidOperationException("Execute is valid only on the performance provision operation.");

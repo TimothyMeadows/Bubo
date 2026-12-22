@@ -70,6 +70,12 @@ public sealed class BufferedPerformanceTransport : IDisposable
             throw new InvalidOperationException("Buffered playback requires the full art host context.");
         time ??= TimeProvider.System;
         cancellation.ThrowIfCancellationRequested();
+        var guarded = PerformanceAudioContext.GuardMetadata(context);
+        if (!ReferenceEquals(guarded, context))
+        {
+            context = guarded;
+            workspace = new Workspace(workspace.Root, context);
+        }
         var memory = new WorkingMemory(context.MaxPrivateBytes);
         var request = ReadRegistered<BufferedPerformanceOpen>(workspace, requestRef, "input", 65_536, memory, cancellation);
         if (request.SchemaVersion != "bubo-buffered-live-open/v1" || !request.OptIn

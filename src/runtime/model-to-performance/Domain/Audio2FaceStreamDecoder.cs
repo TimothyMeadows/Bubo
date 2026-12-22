@@ -51,6 +51,7 @@ public sealed class Audio2FaceStreamDecoder
     public int ProviderRate => format.Rate;
     public FrameRate FrameRate => format.FrameRate;
     public int InputSampleCount => format.SampleCount;
+    public long? FirstCallback => callbackCount == 0 ? null : timing.First;
     public IReadOnlyList<string> Channels { get; }
     public ReadOnlyMemory<float> Neutral { get; }
     public IReadOnlyList<string> UnmappedNames { get; }

@@ -27,7 +27,7 @@ public sealed class HostExecutionContext
     readonly string[] toolRoots;
     readonly Dictionary<string, HostFileReference> references;
     readonly Dictionary<string, HostFileReference> tools;
-    readonly ReferenceVerification? verification;
+    ReferenceVerification? verification;
 
     public sealed record ReferenceVerification(long DeferredMaximumBytes, Func<string, Stream> OpenFile,
         Predicate<HostFileReference> DeferUntilAuthorized)
@@ -62,6 +62,16 @@ public sealed class HostExecutionContext
     public IReadOnlyList<string> ToolRoots => System.Array.AsReadOnly(toolRoots);
     internal bool HasReferenceOpenValidation<T>() => verification?.VerifyOpenedFile?.GetInvocationList()
         .Any(callback => callback.Target is T) is true;
+
+    internal HostExecutionContext WithReferenceOpenValidation(Action<string, Stream> validate)
+    {
+        // Keep the admitted identities, limits and openers. Installing a validator must
+        // not trigger a generic scan before the operation establishes its selected roles.
+        var scoped = (HostExecutionContext)MemberwiseClone();
+        var existing = verification ?? new ReferenceVerification(long.MaxValue, File.OpenRead, static _ => false);
+        scoped.verification = existing with { VerifyOpenedFile = existing.VerifyOpenedFile + validate };
+        return scoped;
+    }
 
     public static HostExecutionContext Load(string projectRoot, string contextPath) => Load(projectRoot, contextPath, null, default);
 

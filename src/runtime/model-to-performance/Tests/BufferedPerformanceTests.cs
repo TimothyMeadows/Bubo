@@ -48,7 +48,7 @@ internal static class BufferedPerformanceTests
             bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null, int timeoutSeconds = 30,
             Func<string, Stream>? openWave = null, FileIdentity? otherInput = null, Func<string, Stream>? openMetadata = null,
             long maximumWaveBytes = PcmWave.MaximumBytes, string? oversizedMetadata = null, string waveKind = "input",
-            Audio2FaceLiveOpen? inferred = null)
+            Audio2FaceLiveOpen? inferred = null, Action<string, Stream>? observeOpened = null)
         {
             var requestRef = inferred is null
                 ? Save("inputs/open.json", selection, oversizedMetadata == "open" ? 65_537 : 0)
@@ -89,7 +89,8 @@ internal static class BufferedPerformanceTests
             var verification = new HostExecutionContext.ReferenceVerification(maximumWaveBytes,
                 file => file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
                     ? openWave?.Invoke(file) ?? OpenFixtureWave(file) : openMetadata?.Invoke(file) ?? File.OpenRead(file),
-                reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+                reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+            { VerifyOpenedFile = observeOpened };
             var workspace = new Workspace(root, HostExecutionContext.Load(root, contextPath, verification, default));
             return (workspace, requestRef, launch);
         }
@@ -196,6 +197,32 @@ internal static class BufferedPerformanceTests
             check(buffered.Info.Ticket == ticket, "public prepared playback never generically rereads an unselected WAV");
 
         var waveOpens = 0;
+        var bufferedMetadata = fixture.Resolve("inputs/open.json");
+        var watchBufferedOpen = false;
+        var metadataOpens = 0;
+        var metadataObservers = 0;
+        var metadataReads = 0;
+        var redirectedReads = 0;
+        var guardedDirect = Prepare(request,
+            openWave: _ => throw new InvalidOperationException("Unexpected buffered private WAV open."),
+            openMetadata: file =>
+            {
+                if (!watchBufferedOpen || file != bufferedMetadata) return File.OpenRead(file);
+                var pass = ++metadataOpens;
+                if (pass == 1) return new ObservedFile(file, count => metadataReads += count);
+                return new ObservedFile(fixture.Resolve(wav.Path), _ => redirectedReads++, eof: () => redirectedReads++);
+            }, observeOpened: (file, _) =>
+            {
+                if (watchBufferedOpen && file == bufferedMetadata) metadataObservers++;
+            });
+        watchBufferedOpen = true;
+        var rejectedRedirect = false;
+        try { using var unused = BufferedPerformanceTransport.Open(guardedDirect.Workspace, guardedDirect.Request, clock); }
+        catch (IOException error) when (error.Message.Contains("aliases a private WAV", StringComparison.Ordinal))
+        { rejectedRedirect = true; }
+        check(rejectedRedirect && metadataOpens == 2 && metadataObservers == 2 && metadataReads > 0 && redirectedReads == 0,
+            "direct buffered admission guards the second exact open descriptor before any redirected reads");
+
         var substituted = Prepare(request, openWave: file =>
         {
             waveOpens++;

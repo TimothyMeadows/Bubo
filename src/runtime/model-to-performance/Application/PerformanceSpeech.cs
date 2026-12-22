@@ -72,11 +72,11 @@ public sealed partial class PerformanceService
         void VerifyPlaybackAuthority(CancellationToken token)
         {
             CheckRights(token);
-            context.VerifyContextIdentity(token);
-            foreach (var policy in context.References.Where(reference => reference.Kind == "policy"))
-                context.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, token);
-            context.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, token);
-            context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, token);
+            audioContext.VerifyContextIdentity(token);
+            foreach (var policy in audioContext.References.Where(reference => reference.Kind == "policy"))
+                audioContext.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, token);
+            audioContext.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, token);
+            audioContext.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, token);
             CheckRights(token);
             verifyAdditionalAuthority?.Invoke(token);
             CheckRights(token);

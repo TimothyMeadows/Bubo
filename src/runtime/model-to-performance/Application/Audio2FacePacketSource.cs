@@ -68,6 +68,8 @@ internal sealed class Audio2FacePacketSource : IIncrementalFaceSource
                 {
                     using var packet = new MemoryStream(next, writable: false);
                     var batch = decoder.ReadBatch(packet, cancellation);
+                    if (sequence == 0 && decoder.FirstCallback is not <= 0)
+                        throw new InvalidOperationException("The Audio2Face worker did not prove coverage from provider sample zero.");
                     sequence++;
                     if (batch.Frames.Count == 0)
                         await updates.Writer.WriteAsync(new(batch.AcceptedAtMaster), cancellation);

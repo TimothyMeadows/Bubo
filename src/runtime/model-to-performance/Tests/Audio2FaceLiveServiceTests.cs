@@ -287,7 +287,7 @@ internal static class Audio2FaceLiveServiceTests
             map, clock, new(0), clock.Length, 1);
         var limits = new LivePerformanceLimits(masterRate, 1, masterSamples, block, 16, 100, 200, 1, 2, masterSamples,
             TimeSpan.FromSeconds(10), LiveUnderrun.HoldThenRelease);
-        foreach (var finalSample in new[] { providerSamples - 1, providerSamples })
+        foreach (var (firstSample, finalSample) in new[] { (0, providerSamples - 1), (0, providerSamples), (1, providerSamples), (800, providerSamples) })
         {
             using var retirement = new CancellationTokenSource();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -305,16 +305,18 @@ internal static class Audio2FaceLiveServiceTests
                 writer.Write((byte)7);
                 writer.Write("JawOpen"u8);
             });
+            var skippedFrames = firstSample / 800;
+            var frameCount = 6 - skippedFrames;
             var callbacks = Bytes(writer =>
             {
                 writer.Write("BUBOAFB1"u8);
                 writer.Write(0);
                 writer.Write(providerSamples);
-                writer.Write(6);
-                for (var index = 0; index < 6; index++)
+                writer.Write(frameCount);
+                for (var index = 0; index < frameCount; index++)
                 {
-                    writer.Write(index * 800L);
-                    writer.Write(index == 5 ? (long)finalSample : (index + 1) * 800L);
+                    writer.Write(index == 0 ? (long)firstSample : (index + skippedFrames) * 800L);
+                    writer.Write(index == frameCount - 1 ? (long)finalSample : (index + skippedFrames + 1) * 800L);
                     writer.Write(.25f);
                 }
             });
@@ -322,7 +324,7 @@ internal static class Audio2FaceLiveServiceTests
             {
                 writer.Write("BUBOAFC1"u8);
                 writer.Write(1);
-                writer.Write(6);
+                writer.Write(frameCount);
                 writer.Write(providerSamples);
             });
             async Task<byte[]?> Read(Audio2FacePacketKind kind, int sequence, CancellationToken token)
@@ -340,6 +342,21 @@ internal static class Audio2FaceLiveServiceTests
                     return Task.CompletedTask;
                 });
             var source = new Audio2FacePacketSource(worker, input, ["jaw"], [.1f], 16, retirement);
+            if (firstSample > 0)
+            {
+                using var openPacket = new MemoryStream(header);
+                var converter = Audio2FaceStreamDecoder.Open(openPacket, clock, providerRate, providerSamples, map);
+                using var batchPacket = new MemoryStream(callbacks);
+                var converted = converter.ReadBatch(batchPacket);
+                check(converted.Frames[0].Tick == new Tick(Timeline.Convert(firstSample, providerRate, masterRate))
+                    && converter.FirstCallback == firstSample
+                    && (firstSample != 1 || converted.Frames[0].Tick == new Tick(0)),
+                    "general callback conversion preserves the raw start even when positive sample one rounds to master zero");
+                await Reject(source.Completion, "coverage from provider sample zero", timeout.Token);
+                check(!publishEnd.Task.IsCompleted,
+                    "live acceptance refuses the first packet without waiting for completion: provider sample " + firstSample);
+                continue;
+            }
             using var live = new InferredPerformanceTransport(Ticket, clock, RigFingerprint, ["jaw"], [.1f], samples, limits,
                 DateTimeOffset.UtcNow.AddSeconds(5), source);
             for (var start = 0; start < masterSamples; start += block)

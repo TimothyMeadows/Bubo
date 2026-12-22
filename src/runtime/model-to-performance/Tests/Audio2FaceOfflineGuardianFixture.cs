@@ -105,7 +105,8 @@ internal static class Audio2FaceOfflineGuardianFixture
                 "initial-withdrawal", "initial-eof-withdrawal", "leased-withdrawal", "leased-partial-withdrawal",
                 "child-final-admission-expiry", "wave-as-grant", "wave-as-installation", "metadata-decode-alias",
                 "metadata-decode-alternate-handle", "metadata-decode-single-link-wav", "metadata-decode-foreign-regular",
-                "metadata-decode-unverifiable-wrapper", "metadata-independent-file",
+                "metadata-decode-unverifiable-wrapper", "metadata-independent-file", "public-speech-installation-descriptor",
+                "public-speech-request-descriptor", "public-speech-decode-ceiling",
                 "guardian-dependency-alias", "guardian-dependency-distinct",
                 "public-loader", "public-loader-oversized", "deferred-noop-oversized", "public-service", "public-service-hardlink",
                 "guardian-meta-installation", "guardian-meta-map", "guardian-meta-authorization", "guardian-meta-terms",
@@ -144,6 +145,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         var dependencyControl = mode is "guardian-dependency-alias" or "guardian-dependency-distinct";
         var decodeControl = mode is "metadata-decode-alias" or "metadata-decode-alternate-handle" or "metadata-decode-single-link-wav"
             or "metadata-decode-foreign-regular" or "metadata-decode-unverifiable-wrapper";
+        var directDescriptorControl = mode is "public-speech-installation-descriptor" or "public-speech-request-descriptor";
+        var directCapControl = mode == "public-speech-decode-ceiling";
         var independentControl = mode == "metadata-independent-file";
         var openRefusal = mode.EndsWith("-refuse", StringComparison.Ordinal);
         var growthCap = mode.EndsWith("-cap", StringComparison.Ordinal);
@@ -222,6 +225,8 @@ internal static class Audio2FaceOfflineGuardianFixture
             speech = new SpeechRequest(source, mode == "wave-as-grant" ? source : authorization,
                 mode == "wave-as-installation" ? source : installationRef, terms, map, clock, new Tick(0), new Tick(2))
         });
+        var observedMetadataPath = Path.GetFullPath(mode == "public-speech-request-descriptor" ? request.Path : installationRef.Path, root);
+        var originalMetadataLength = new FileInfo(observedMetadataPath).Length;
         object Reference(FileIdentity file, string kind) => new { file.Path, file.Sha256, kind };
         var context = Json("context.json", new
         {
@@ -260,6 +265,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         var decodeHashReads = 0;
         var decodeAliasReads = 0;
         var decodeObserverCalls = 0;
+        var armedWaveOpens = 0;
         var independentReads = 0;
         var initialEof = 0;
         var genericReadsAfterWaveEof = 0;
@@ -271,6 +277,19 @@ internal static class Audio2FaceOfflineGuardianFixture
         {
             if (!file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
             {
+                if ((directDescriptorControl || directCapControl) && decodeArmed && file == observedMetadataPath)
+                {
+                    var pass = ++decodeOpens;
+                    void Observe()
+                    {
+                        if (pass == 1) decodeHashReads++;
+                        else decodeAliasReads++;
+                    }
+                    if (pass == 1) return new ObservedReference(file, Observe, eof: Observe);
+                    if (directDescriptorControl) return new ObservedReference(sourcePath, Observe, eof: Observe);
+                    using (var growth = File.OpenWrite(file)) growth.SetLength(originalMetadataLength + 1);
+                    return new ObservedReference(file, Observe, eof: Observe);
+                }
                 if (independentControl && file == independentPath)
                     return new ObservedReference(file, () => independentReads++);
                 if (decodeControl && decodeArmed && file == Path.GetFullPath(installationRef.Path, root))
@@ -317,6 +336,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                         changed.SetLength(metadataGrowth.Item2 + 1);
                     });
             }
+            if (decodeArmed && (directDescriptorControl || directCapControl)) armedWaveOpens++;
             if (independentControl) throw new InvalidOperationException("The distinct non-WAV control must never open its deferred WAV.");
             if (file != sourcePath) throw new InvalidOperationException("An unselected WAV must never be opened.");
             if (nativePublic)
@@ -368,9 +388,10 @@ internal static class Audio2FaceOfflineGuardianFixture
                 });
         }, reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
         {
-            VerifyOpenedFile = mode == "metadata-decode-unverifiable-wrapper" ? (file, _) =>
+            MaximumVerifiedBytes = directCapControl ? reference => reference.Path == installationRef.Path ? originalMetadataLength : null : null,
+            VerifyOpenedFile = mode == "metadata-decode-unverifiable-wrapper" || directDescriptorControl || directCapControl ? (file, _) =>
             {
-                if (decodeArmed && file == Path.GetFullPath(installationRef.Path, root)) decodeObserverCalls++;
+                if (decodeArmed && file == observedMetadataPath) decodeObserverCalls++;
             } : null
         };
         var usePublicLoader = publicGenerate || mode is "public-loader" or "public-loader-oversized" or "public-service" or "public-service-hardlink";
@@ -499,6 +520,23 @@ internal static class Audio2FaceOfflineGuardianFixture
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
             clock, new Tick(0), new Tick(2), 1);
+        if (directDescriptorControl || directCapControl)
+        {
+            decodeArmed = true;
+            var service = new PerformanceService(workspace, host, new string('a', 64), null!, null!);
+            var rejected = false;
+            try { await service.Execute("speech", request.Path, safety.Token); }
+            catch (IOException error) when (directDescriptorControl && error.Message.Contains("aliases a private WAV", StringComparison.Ordinal))
+            { rejected = true; }
+            catch (InvalidOperationException error) when (directCapControl && error.Message.Contains("Performance input byte budget exceeded", StringComparison.Ordinal))
+            { rejected = true; }
+            check(rejected && decodeOpens == 2 && decodeObserverCalls == 2 && decodeHashReads > 0 && decodeAliasReads == 0
+                && armedWaveOpens == 0
+                && new FileInfo(observedMetadataPath).Length == originalMetadataLength + (directCapControl ? 1 : 0)
+                && !Directory.Exists(workspace.Resolve("media/model-to-performance/audio2face/" + source.Sha256)),
+                "direct public speech guards the second metadata descriptor while preserving the observer and original hash pass: " + mode);
+            return;
+        }
         if (independentControl)
         {
             independentReads = 0;
