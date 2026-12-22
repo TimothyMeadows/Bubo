@@ -52,7 +52,7 @@ function verifyWaveClock(bytes, sampleRate, frames) {
   const invalid = 'The local dialogue must be one bounded RIFF/WAVE PCM or float stream.';
   require(bytes.length >= 44 && view.getUint32(0) === 0x52494646 // RIFF
     && view.getUint32(4, true) === bytes.length - 8 && view.getUint32(8) === 0x57415645, invalid); // WAVE
-  let alignment = 0, channels = 0, dataLength = 0, chunks = 0;
+  let alignment = 0, channels = 0, dataLength = 0, chunks = 0, factFrames;
   for (let offset = 12; offset < bytes.length;) {
     require(bytes.length - offset >= 8 && ++chunks <= 64, invalid);
     const tag = view.getUint32(offset);
@@ -74,12 +74,16 @@ function verifyWaveClock(bytes, sampleRate, frames) {
     } else if (tag === 0x64617461) { // data
       require(alignment && !dataLength && length > 0 && length % alignment === 0, invalid);
       dataLength = length;
-    } else if (tag === 0x4c495354 && length >= 4) { // LIST
-      require(view.getUint32(start) !== 0x7761766c, invalid); // wavl, an alternate audio data list
+    } else if (tag === 0x66616374) { // fact
+      require(factFrames === undefined && length >= 4, invalid);
+      factFrames = view.getUint32(start, true);
+    } else if (tag === 0x4c495354) { // LIST
+      require(length >= 4 && view.getUint32(start) !== 0x7761766c, invalid); // wavl, an alternate audio data list
     }
   }
   require(dataLength > 0, invalid);
   require(dataLength / alignment === frames, 'Local WAV native frame count differs from its approval.');
+  require(factFrames === undefined || factFrames === frames, 'Local WAV fact frame count differs from its PCM data.');
   return channels;
 }
 

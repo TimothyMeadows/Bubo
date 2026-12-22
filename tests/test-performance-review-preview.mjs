@@ -165,26 +165,58 @@ await assert.rejects(openThreePerformanceReview({...options, ...rejectedAudio, l
 assert.equal(rejectedAudio.calls.decodes, 0);
 const exactLocalBytes = bytes => ({approval: {...localAudio.approval,
   sha256: createHash('sha256').update(bytes).digest('hex')}, bytes});
+function revisedWave(bytes, edit) {
+  const changed = new Uint8Array(bytes);
+  edit(new DataView(changed.buffer));
+  return changed;
+}
+function appendWaveChunk(bytes, tag, payload) {
+  const changed = new Uint8Array(bytes.length + 8 + payload.length + (payload.length & 1));
+  changed.set(bytes);
+  changed.set(new TextEncoder().encode(tag), bytes.length);
+  changed.set(payload, bytes.length + 8);
+  const view = new DataView(changed.buffer);
+  view.setUint32(4, changed.length - 8, true);
+  view.setUint32(bytes.length + 4, payload.length, true);
+  return changed;
+}
 const au = new Uint8Array(24 + decodedFrames * 2);
 const auHeader = new DataView(au.buffer);
 [0x2e736e64, 24, decodedFrames * 2, 3, rate, 1].forEach((value, index) => auHeader.setUint32(index * 4, value));
+const pcmWave = localAudio.bytes;
+const voicedFloat = fixtureWave(decodedFrames, {float: true});
 for (const [bytes, error] of [
   [fixtureWave(decodedFrames * 2, {sampleRate: rate * 2}), /native sample rate/],
   [fixtureWave(decodedFrames + 1), /native frame count/],
-  [au, /RIFF\/WAVE/]
+  [au, /RIFF\/WAVE/],
+  [revisedWave(voicedFloat, view => view.setUint32(46, decodedFrames - 1, true)), /fact frame count/],
+  [appendWaveChunk(voicedFloat, 'fact', voicedFloat.subarray(46, 50)), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'fact', new Uint8Array(2)), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', new Uint8Array(0)), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', new Uint8Array(2)), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', new TextEncoder().encode('wavl')), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'fmt ', pcmWave.subarray(20, 36)), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'data', pcmWave.subarray(44)), /RIFF\/WAVE/],
+  [revisedWave(pcmWave, view => view.setUint16(32, 1, true)), /RIFF\/WAVE/],
+  [revisedWave(pcmWave, view => view.setUint32(40, decodedFrames * 2 - 1, true)), /RIFF\/WAVE/]
 ]) {
   const invalidWave = controlledAudioContext(bytes);
   await assert.rejects(openThreePerformanceReview({...options, audioContext: invalidWave.audioContext,
     localAudio: exactLocalBytes(bytes)}), error);
   assert.equal(invalidWave.calls.decodes, 0, 'An invalid approved source cannot reach the browser decoder.');
 }
-const voicedFloat = fixtureWave(decodedFrames, {float: true});
 const floatDecode = controlledAudioContext(voicedFloat);
 const floatPreview = await openThreePerformanceReview({...options, audioContext: floatDecode.audioContext,
   localAudio: exactLocalBytes(voicedFloat)});
 assert.equal(floatDecode.calls.decodes, 1);
 await floatPreview.dispose();
-console.log('PASS: PCM and IEEE float WAV clocks are verified before decoding; exact-digest resampling, frame-count and non-WAV mismatches are rejected.');
+const wrongChannels = controlledAudioContext();
+const decodeMono = wrongChannels.audioContext.decodeAudioData;
+wrongChannels.audioContext.decodeAudioData = raw => ({...decodeMono(raw), numberOfChannels: 2});
+await assert.rejects(openThreePerformanceReview({...options, audioContext: wrongChannels.audioContext}), /WAV channels/);
+assert.equal(wrongChannels.calls.decodes, 1);
+assert.equal(wrongChannels.calls.gain, undefined);
+console.log('PASS: PCM and IEEE float WAV clock and chunk inventory are verified before decoding; a decoded-channel mismatch never allocates gain.');
 await assert.rejects(openThreePerformanceReview({...options, localAudio: undefined}), /approved local audio bytes/);
 await assert.rejects(openThreePerformanceReview({...options, runtime: {...runtime, packageSha256: 'c'.repeat(64)}}), /artifact digest/);
 await assert.rejects(openThreePerformanceReview({...options, diagnostics: {packageSha256: 'c'.repeat(64), notes: []}}), /exact package/);
