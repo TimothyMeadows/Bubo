@@ -60,7 +60,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-offline-guardian-");
         try
         {
-            foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav" })
+            foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav",
+                "initial-withdrawal", "leased-withdrawal", "leased-partial-withdrawal", "wave-as-grant", "wave-as-installation" })
                 await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
         }
         finally { root.Delete(recursive: true); }
@@ -115,7 +116,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         var request = Json("inputs/request.json", new
         {
             schemaVersion = "bubo-performance-request/v1", requestId = "guardian-wav", operation = "speech",
-            speech = new SpeechRequest(source, authorization, installationRef, terms, map, clock, new Tick(0), new Tick(2))
+            speech = new SpeechRequest(source, mode == "wave-as-grant" ? source : authorization,
+                mode == "wave-as-installation" ? source : installationRef, terms, map, clock, new Tick(0), new Tick(2))
         });
         object Reference(FileIdentity file, string kind) => new { file.Path, file.Sha256, kind };
         var context = Json("context.json", new
@@ -136,18 +138,22 @@ internal static class Audio2FaceOfflineGuardianFixture
         var verifyingUnderGuardian = false;
         var guardedOpens = 0;
         var guardedReads = 0;
+        void WithdrawAuthorization() => File.WriteAllText(Path.Combine(root, authorization.Path), "{}");
         var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes, file =>
         {
             if (!file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)) return File.OpenRead(file);
             if (file != sourcePath) throw new InvalidOperationException("An unselected WAV must never be opened.");
             var physical = NativePerformanceDirectoryMover.OpenSingleLinkInput(file);
-            if (!verifyingUnderGuardian) return physical;
+            if (!verifyingUnderGuardian && mode is not ("initial-withdrawal" or "wave-as-grant" or "wave-as-installation"))
+                return physical;
             guardedOpens++;
+            if (mode is "initial-withdrawal" or "leased-withdrawal") WithdrawAuthorization();
             return new ObservedWave(physical, () =>
             {
                 guardedReads++;
                 if (mode == "cancel-wav") safety.Cancel();
-            });
+                if (mode == "leased-partial-withdrawal") WithdrawAuthorization();
+            }, mode == "leased-partial-withdrawal" ? 32 : int.MaxValue);
         }, reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
         var host = HostExecutionContext.Load(root, context.Path, verification, safety.Token);
         var workspace = new Workspace(root, host);
@@ -164,7 +170,24 @@ internal static class Audio2FaceOfflineGuardianFixture
         // Even a successful worker must never trigger a read of this registered
         // but unselected third-party input during any guardian freshness check.
         using (var file = File.OpenWrite(unrelatedPath)) file.SetLength(PcmWave.MaximumBytes + 1);
-        if (mode is "oversized-wav" or "cancel-wav")
+        if (mode is "initial-withdrawal" or "wave-as-grant" or "wave-as-installation")
+        {
+            var launches = 0;
+            var fixture = new SourceGuardFixture((_, _, _) =>
+            {
+                launches++;
+                throw new InvalidOperationException("Rejected input reached the speech adapter.");
+            });
+            var service = new PerformanceService(workspace, host, new string('a', 64), null!, fixture);
+            var reason = mode == "initial-withdrawal" ? "Host reference hash changed" : "private WAV cannot be used";
+            var rejected = false;
+            try { await service.Execute("speech", request.Path, safety.Token); }
+            catch (InvalidOperationException error) when (error.Message.Contains(reason, StringComparison.Ordinal)) { rejected = true; }
+            check(rejected && launches == 0 && guardedReads == 0 && guardedOpens == (mode == "initial-withdrawal" ? 1 : 0),
+                "Offline admission rejects revoked authority after physical open and WAV metadata aliases before reading: " + mode);
+            return;
+        }
+        if (mode is "oversized-wav" or "cancel-wav" or "leased-withdrawal" or "leased-partial-withdrawal")
         {
             string? attemptDirectory = null;
             var reservationFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -189,10 +212,12 @@ internal static class Audio2FaceOfflineGuardianFixture
             try { await service.Execute("speech", request.Path, safety.Token); }
             catch (InvalidOperationException error) when (mode == "oversized-wav"
                 && error.Message.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)) { rejected = true; }
+            catch (InvalidOperationException error) when ((mode is "leased-withdrawal" or "leased-partial-withdrawal")
+                && error.Message.Contains("Host reference hash changed", StringComparison.Ordinal)) { rejected = true; }
             catch (OperationCanceledException) when (mode == "cancel-wav" && safety.IsCancellationRequested) { rejected = true; }
             await reservationFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
             var (closed, job) = ReadGuardian(root);
-            check(rejected && guardedOpens == 1 && guardedReads == (mode == "cancel-wav" ? 1 : 0)
+            check(rejected && guardedOpens == 1 && guardedReads == (mode is "cancel-wav" or "leased-partial-withdrawal" ? 1 : 0)
                 && closed.Id == job.Id && closed.Status == "failed" && closed.NativeRetired
                 && job.Process.ParentVerifiedWave == new GpuInputIdentity(source.Path, source.Sha256)
                 && job.Process.Inputs!.All(file => file.Path != source.Path && file.Path != unrelated.Path),
@@ -274,11 +299,11 @@ internal static class Audio2FaceOfflineGuardianFixture
     sealed class SourceGuardFixture(Func<SpeechNativeInput, Func<CancellationToken, Task>, CancellationToken,
         Task<Audio2FaceProjection>> launch) : IPerformanceSpeech
     {
-        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate,
+        public Task<Audio2FaceProjection> Generate(SpeechNativeInput input,
             Func<CancellationToken, Task> reserve, CancellationToken cancellation) => launch(input, reserve, cancellation);
     }
 
-    sealed class ObservedWave(Stream physical, Action read) : Stream
+    sealed class ObservedWave(Stream physical, Action read, int maximumRead = int.MaxValue) : Stream
     {
         public override bool CanRead => physical.CanRead;
         public override bool CanSeek => physical.CanSeek;
@@ -292,7 +317,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
         public override int Read(Span<byte> buffer)
         {
-            var count = physical.Read(buffer);
+            var count = physical.Read(buffer[..Math.Min(buffer.Length, maximumRead)]);
             read();
             return count;
         }

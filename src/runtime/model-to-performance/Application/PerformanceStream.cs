@@ -13,7 +13,7 @@ public sealed partial class PerformanceService
             return await StreamInferredSpeech(selection, request, requestId, cancellation);
         if (selection.Profile is not null)
             throw new InvalidOperationException("Select a declared local performance stream profile.");
-        var open = Registered<BufferedPerformanceOpen>(selection.Open, "input", 65_536);
+        var open = Registered<BufferedPerformanceOpen>(selection.Open, "input", 65_536, cancellation: cancellation);
         if (open.SchemaVersion != "bubo-buffered-live-open/v1" || !open.OptIn)
             throw new InvalidOperationException("The registered buffered request must opt into this prepared take.");
         cancellation.ThrowIfCancellationRequested();

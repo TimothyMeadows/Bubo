@@ -286,7 +286,7 @@ public sealed class HostExecutionContext
 
     /// <summary>Verify a previously admitted file with explicit byte bounds.</summary>
     public void VerifyBoundedReference(string path, string kind, string expected, long maximumBytes,
-        CancellationToken cancellation = default, long minimumBytes = 1)
+        CancellationToken cancellation = default, long minimumBytes = 1, Action? beforeBody = null)
     {
         cancellation.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
@@ -295,16 +295,24 @@ public sealed class HostExecutionContext
         var relative = ProjectRelative(Root, path);
         if (!references.TryGetValue(relative, out var reference) || reference.Kind != kind || reference.Sha256 != expected)
             throw Invalid("A matching registered host reference is required");
-        VerifyReference(reference, cancellation, maximumBytes, minimumBytes);
+        VerifyReference(reference, cancellation, maximumBytes, minimumBytes, beforeBody);
+    }
+
+    public string RegisteredReferenceKind(string path, string expected)
+    {
+        var relative = ProjectRelative(Root, path);
+        if (!references.TryGetValue(relative, out var reference) || reference.Sha256 != expected)
+            throw Invalid("A matching registered host reference is required");
+        return reference.Kind;
     }
 
     string VerifyReference(HostFileReference reference, CancellationToken cancellation,
-        long maximumBytes = long.MaxValue, long minimumBytes = 0)
+        long maximumBytes = long.MaxValue, long minimumBytes = 0, Action? beforeBody = null)
     {
         if (verification is not null && verification.DeferUntilAuthorized(reference))
             maximumBytes = Math.Min(maximumBytes, verification.DeferredMaximumBytes);
         return VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference", cancellation,
-            maximumBytes, minimumBytes, verification?.OpenFile);
+            maximumBytes, minimumBytes, verification?.OpenFile, beforeBody);
     }
 
     /// <summary>Open the registered bytes through the same file policy used for admission.</summary>
@@ -522,7 +530,7 @@ public sealed class HostExecutionContext
     }
 
     static string VerifyFile(string path, string expected, string label, CancellationToken cancellation = default,
-        long maximumBytes = long.MaxValue, long minimumBytes = 0, Func<string, Stream>? open = null)
+        long maximumBytes = long.MaxValue, long minimumBytes = 0, Func<string, Stream>? open = null, Action? beforeBody = null)
     {
         cancellation.ThrowIfCancellationRequested();
         CheckComponents(path, false);
@@ -532,13 +540,13 @@ public sealed class HostExecutionContext
         var length = stream.Length;
         if (length < minimumBytes || length > maximumBytes)
             throw Invalid(label + " size is outside its verified byte bounds");
-        var observed = HashFileSnapshot(stream, length, cancellation);
+        var observed = HashFileSnapshot(stream, length, cancellation, beforeBody);
         if (observed != expected)
             throw Invalid(label + " hash changed; refresh affected evidence explicitly");
         return observed;
     }
 
-    static string HashFileSnapshot(Stream stream, long length, CancellationToken cancellation)
+    static string HashFileSnapshot(Stream stream, long length, CancellationToken cancellation, Action? beforeBody)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var data = ArrayPool<byte>.Shared.Rent(65_536);
@@ -547,11 +555,16 @@ public sealed class HostExecutionContext
             for (var remaining = length; remaining > 0;)
             {
                 cancellation.ThrowIfCancellationRequested();
+                beforeBody?.Invoke();
+                cancellation.ThrowIfCancellationRequested();
                 var block = data.AsSpan(0, (int)Math.Min(data.Length, remaining));
-                stream.ReadExactly(block);
-                hash.AppendData(block);
-                remaining -= block.Length;
+                var count = stream.Read(block);
+                if (count == 0) throw new EndOfStreamException("Host reference ended before its recorded length");
+                hash.AppendData(block[..count]);
+                remaining -= count;
             }
+            cancellation.ThrowIfCancellationRequested();
+            beforeBody?.Invoke();
             cancellation.ThrowIfCancellationRequested();
             if (stream.ReadByte() != -1) throw Invalid("Host reference changed size during verification");
             cancellation.ThrowIfCancellationRequested();

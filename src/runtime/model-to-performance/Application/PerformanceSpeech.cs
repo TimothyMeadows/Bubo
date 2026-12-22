@@ -57,7 +57,7 @@ public sealed partial class PerformanceService
         {
             VerifyPlaybackAuthority(token);
             context.VerifyBoundedReference(selection.Wav.Path, "input", selection.Wav.Sha256, PcmWave.MaximumBytes,
-                token, minimumBytes: 44);
+                token, minimumBytes: 44, beforeBody: () => VerifyPlaybackAuthority(token));
             context.ValidateFresh(token);
             CheckRights(token);
         }

@@ -115,7 +115,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
                 throw new InvalidOperationException("The exact prepared face clock and decoded mono WAV interval differ.");
             context.ValidateFresh(cancellation);
             context.VerifyBoundedReference(request.Wav.Path, "input", request.Wav.Sha256, PcmWave.MaximumBytes,
-                cancellation, minimumBytes: 44);
+                cancellation, minimumBytes: 44, beforeBody: VerifyAdmission);
             cancellation.ThrowIfCancellationRequested();
             var remaining = admission.ExpiresAt - time.GetUtcNow();
             if (remaining <= TimeSpan.Zero)
@@ -340,13 +340,14 @@ public sealed class BufferedPerformanceTransport : IDisposable
         CancellationToken cancellation)
     {
         PerformanceJson.ValidateIdentity(reference);
+        PerformanceJson.RequireMetadataPath(reference.Path);
         cancellation.ThrowIfCancellationRequested();
         var bytes = new FileInfo(workspace.Resolve(reference.Path)).Length;
         if (bytes is < 1 || bytes > limit)
             throw new InvalidOperationException("The buffered live JSON packet exceeds its declared file bound.");
         memory.Reserve(bytes * 16, "registered JSON packet");
-        workspace.HostContext!.VerifyBoundedReference(reference.Path, kind, reference.Sha256, (int)bytes, cancellation);
-        return PerformanceJson.Load<T>(workspace, reference, (int)bytes, cancellation: cancellation).Value;
+        workspace.HostContext!.VerifyBoundedReference(reference.Path, kind, reference.Sha256, bytes, cancellation);
+        return PerformanceJson.LoadRegistered<T>(workspace, reference, kind, (int)bytes, cancellation: cancellation).Value;
     }
 
     sealed class WorkingMemory
