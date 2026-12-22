@@ -379,13 +379,13 @@ def provider_authority(root, case, selection, context, installation):
                 "Provider authority expired before protected media verification.")
         require(value.get("authorized") is True and value.get("task") == context["task"],
                 "Provider authority must cover the exact task and be authorized.")
-        return value
+        return value, expires
 
     speech = case == "speech"
     source = selection["wav" if speech else "source"]
     require_provider_reference(context, source, "input")
-    grant = authority(selection["authorization"], "consent" if case == "capture" else "rights")
-    terms = authority(selection["terms"], "rights")
+    grant, grant_expires = authority(selection["authorization"], "consent" if case == "capture" else "rights")
+    terms, terms_expire = authority(selection["terms"], "rights")
     scope = {"speech": "speech-analysis", "poses": "gnm-pose", "capture": "gnm-capture"}[case]
     require(grant.get("schemaVersion") == ("bubo-performance-input-authorization/v1" if speech else "bubo-gnm-source-authorization/v1")
             and grant.get("purpose") == WORKFLOW and grant.get("scope") == scope and grant.get("source") == source,
@@ -399,10 +399,12 @@ def provider_authority(root, case, selection, context, installation):
         require(terms.get("backend") == selection["backend"] == CASES[case][0]
                 and terms.get("sharedState") == context["roots"]["mediaState"],
                 "GNM terms differ from the exact backend and shared media state.")
+    require(datetime.now(timezone.utc) < min(grant_expires, terms_expire),
+            "Provider authority expired before protected media verification.")
     return grant
 
 
-def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None):
+def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None, check_claim=None):
     speech = case == "speech"
     require(not selection["installation"]["path"].lower().endswith(".wav"), "A WAV cannot be an installation descriptor.")
     if context is not None:
@@ -419,6 +421,13 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
 
     grant = verify_authority() if context is not None else None
     source = selection if speech else document(root, selection["source"], 1_048_576)[0]
+    if check_claim:
+        check_claim(source)
+    def verify_private_read():
+        if check_claim:
+            check_claim(source)
+        verify_authority()
+
     if grant is not None and not speech:
         capture = source.get("capture") or {}
         require(grant.get("original") == capture.get("original") and grant.get("performer") == capture.get("performer"),
@@ -445,7 +454,7 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         if rehash:
             try:
                 hash_file(file, ref["sha256"], bound, minimum=minimum,
-                          before_body=verify_authority if context is not None and private else None)
+                          before_body=verify_private_read if context is not None and private else None)
             except ValueError as error:
                 raise ValueError("Retained provider input failed verification: " + ref["path"] + ". " + str(error)) from error
     if snapshot:
@@ -571,24 +580,47 @@ def check_reserved_claim(root, name, expected_fields, retained_ref=None):
     return reference
 
 
-def check_provider(root, case, data, dispatch, build_id, expectations, inputs, retained_claim=None):
-    request, _, context, _ = dispatch
-    backend, kind = CASES[case]
-    require(data["operation"] == case and data["stage"] == "inferred-track" and data["qualified"] is False,
+def provider_attempt(case, data, context):
+    require(data.get("operation") == case and data.get("stage") == "inferred-track" and data.get("qualified") is False,
             "The provider output must be the exact unqualified native inference stage.")
-    track, track_ref = document(root, data["track"])
-    receipt, receipt_ref = document(root, data["evidence"], 2_097_152)
-    selection = request["speech" if case == "speech" else "gnm"]
-    installation, source = inputs
-    original = selection["wav"] if case == "speech" else (source.get("capture") or {}).get("original", selection["source"])
-    clock = source["clock"]
-    family, filename, schema = (
-        ("audio2face", "speech-track.json", "bubo-performance-speech/v1") if case == "speech"
-        else ("gnm", "track.json", "bubo-performance-gnm/v1"))
+    track_ref, receipt_ref = file_ref(data.get("track")), file_ref(data.get("evidence"))
+    family, filename = ("audio2face", "speech-track.json") if case == "speech" else ("gnm", "track.json")
     prefix = context["roots"]["state"] + "/" + family + "/attempts/"
     match = re.fullmatch(re.escape(prefix) + r"([a-f0-9]{32})/receipt\.json", receipt_ref["path"])
     require(match is not None and track_ref["path"] == prefix + match[1] + "/" + filename,
             "Canonical outputs must belong to the exact native-owned attempt.")
+    return prefix + match[1], track_ref, receipt_ref
+
+
+def provider_claim(root, case, attempt, dispatch, build_id, source, retained_claim=None):
+    request, _, context, _ = dispatch
+    speech = case == "speech"
+    backend = CASES[case][0]
+    selection = request["speech" if speech else "gnm"]
+    original = selection["wav"] if speech else (source.get("capture") or {}).get("original", selection["source"])
+    claim_source = {"wav": original} if speech else {
+        "backend": backend, "original": original, "source": selection["source"], "authorization": selection["authorization"]}
+    family = "audio2face" if speech else "gnm/" + backend
+    claim_name = (context["roots"]["mediaState"] + "/model-to-performance/" + family + "/" + file_ref(original)["sha256"]
+                  + "/claim-" + PurePosixPath(attempt).name + ".json")
+    return check_reserved_claim(root, claim_name, {
+        "attempt": attempt, "requestId": request["requestId"], "runtimeBuildSha256": build_id,
+        "task": context["task"], "installation": selection["installation"], "terms": selection["terms"], **claim_source
+    }, retained_claim)
+
+
+def check_provider(root, case, data, dispatch, build_id, expectations, inputs, retained_claim=None):
+    request, _, context, _ = dispatch
+    backend, kind = CASES[case]
+    attempt, track_ref, receipt_ref = provider_attempt(case, data, context)
+    selection = request["speech" if case == "speech" else "gnm"]
+    installation, source = inputs
+    claim_ref = provider_claim(root, case, attempt, dispatch, build_id, source, retained_claim)
+    track, _ = document(root, track_ref)
+    receipt, _ = document(root, receipt_ref, 2_097_152)
+    original = selection["wav"] if case == "speech" else (source.get("capture") or {}).get("original", selection["source"])
+    clock = source["clock"]
+    schema = "bubo-performance-speech/v1" if case == "speech" else "bubo-performance-gnm/v1"
     require(receipt["schemaVersion"] == schema and receipt["backend"] == backend and receipt["runtimeBuildSha256"] == build_id
             and receipt["track"] == track_ref and receipt["original"] == original and receipt["clock"] == clock
             and all(receipt[key] == selection[key] for key in ("installation", "authorization", "terms")),
@@ -601,11 +633,10 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
                 and receipt["filterDelay"] == "0" and receipt["resampler"] == "centered-hann-sinc-v1"
                 and receipt["timingQualification"] == "needs-reviewed-visible-event-measurement",
                 "The speech receipt lacks exact playable interval or callback evidence.")
-        callbacks, callback_ref = read_speech_callbacks(root, prefix + match[1], receipt)
+        callbacks, callback_ref = read_speech_callbacks(root, attempt, receipt)
         mapping, _ = document(root, selection["map"], 262_144)
         measured_ticks = callback_ticks(callbacks, receipt, mapping, track, clock, installation)
         worker_evidence["callbacks"] = callback_ref
-        claim_source = {"wav": original}
     else:
         require(receipt["operation"] == case and receipt["source"] == selection["source"]
                 and receipt["qualification"] == "needs-native-and-runtime-qualification", "The GNM receipt has invalid source ancestry.")
@@ -622,14 +653,6 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
             require(observed["capturesAudio"] is False and observed["preset"] == source["capture"]["preset"]
                     and observed["accelerator"] == source["capture"]["accelerator"],
                     "The GNM capture does not bind the selected local visual-only profile.")
-        claim_source = {"backend": backend, "original": original, "source": selection["source"], "authorization": selection["authorization"]}
-    claim_name = (context["roots"]["mediaState"] + "/model-to-performance/" + family
-                  + ("" if case == "speech" else "/" + backend) + "/" + original["sha256"]
-                  + "/claim-" + match[1] + ".json")
-    claim_ref = check_reserved_claim(root, claim_name, {
-        "attempt": prefix + match[1], "requestId": request["requestId"], "runtimeBuildSha256": build_id,
-        "task": context["task"], "installation": selection["installation"], "terms": selection["terms"], **claim_source
-    }, retained_claim)
     events = check_track(track, kind, clock, expectations["events"], measured_ticks)
     return {"track": track_ref, "receipt": receipt_ref, "claim": claim_ref, "matchedTrackEvents": list(events),
             "trackEventTicks": events, **worker_evidence}
@@ -766,14 +789,7 @@ def qualify(options, report):
         document(root, delivery[1], 65_536)
         document(root, delivery[3], 1_048_576)
 
-    try:
-        inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"], rehash=options.retained_report is not None,
-                                 context=delivery[2], check_dispatch=check_dispatch)
-    except FileNotFoundError as error:
-        raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
-    named_events(expectations["events"], clock_length(inputs[1]["clock"]), source=True)
-
-    retained_claim = None
+    retained_claim = check_claim = None
     if options.retained_report:
         retained, _ = document(root, {"path": options.retained_report, "sha256": options.retained_report_sha256})
         require(retained["schemaVersion"] == REPORT and retained["case"] == options.case
@@ -783,8 +799,20 @@ def qualify(options, report):
                 "A retained report must refer to an actual execution on this exact request and build.")
         envelope = retained["native"]["envelope"]
         retained_claim = file_ref(retained["native"]["claim"])
+        attempt, _, _ = provider_attempt(options.case, check_envelope(envelope, options.case, delivery), delivery[2])
+        def check_claim(source):
+            return provider_claim(root, options.case, attempt, delivery, build_id, source, retained_claim)
+
         native_state = "retained-evidence-checked"
-    else:
+
+    try:
+        inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"], rehash=options.retained_report is not None,
+                                 context=delivery[2], check_dispatch=check_dispatch, check_claim=check_claim)
+    except FileNotFoundError as error:
+        raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
+    named_events(expectations["events"], clock_length(inputs[1]["clock"]), source=True)
+
+    if not options.retained_report:
         envelope = dispatch_cli(binary, root, options.case, delivery)
         native_state = "executed"
     data = check_envelope(envelope, options.case, delivery)
@@ -1090,12 +1118,20 @@ class Fixtures(unittest.TestCase):
                               "events": [{"id": "closure", "channel": "jaw", "earliestTick": "0", "latestTick": "10",
                                           "minimumValue": .5, "maximumValue": 1}]})
             revision, catalogue, build = "a" * 40, "b" * 64, "c" * 64
+            attempt_id = "a" * 32
+            attempt = roots["state"] + "/audio2face/attempts/" + attempt_id
+            claim_path = roots["mediaState"] + "/model-to-performance/audio2face/" + selection["wav"]["sha256"] + "/claim-" + attempt_id + ".json"
+            claim = put(claim_path, {"attempt": attempt, "requestId": "retained-fixture", "runtimeBuildSha256": build,
+                "task": "fixture", "installation": selection["installation"], "terms": selection["terms"], "wav": selection["wav"]})
             envelope = {"schemaVersion": "bubo-execution-result/v1", "apiVersion": 2, "workflow": WORKFLOW,
                         "status": "succeeded", "operation": "speech", "requestId": "retained-fixture",
-                        "requestSha256": request["sha256"], "hostContextSha256": context["sha256"], "data": {"fixture": True}}
+                        "requestSha256": request["sha256"], "hostContextSha256": context["sha256"],
+                        "data": {"operation": "speech", "stage": "inferred-track", "qualified": False,
+                                 "track": {"path": attempt + "/speech-track.json", "sha256": "d" * 64},
+                                 "evidence": {"path": attempt + "/receipt.json", "sha256": "e" * 64}}}
             retained = put("retained.json", {"schemaVersion": REPORT, "case": "speech", "revision": revision,
                            "catalogueSha256": catalogue, "runtimeBuildSha256": build, "expectations": expectations,
-                           "native": {"status": "executed", "envelope": envelope, "claim": request}})
+                           "native": {"status": "executed", "envelope": envelope, "claim": claim}})
             binary = root / put("bundle/" + ("bubo.exe" if os.name == "nt" else "bubo"), b"fixture only")["path"]
             build_receipt = put("bundle/build-info.json", {"fixture": True})
             caps = {"performance": {"schemaVersions": {"request": "bubo-performance-request/v1"},
@@ -1116,6 +1152,28 @@ class Fixtures(unittest.TestCase):
                 self.assertEqual(report["native"]["status"], "retained-evidence-checked")
                 self.assertEqual(consumer.call_count, 1)
                 self.assertEqual(consumer.call_args.args[-2], (installation, selection))
+                wav_path = root / selection["wav"]["path"]
+                open_file = Path.open
+                def no_audio_open(file, *args, **kwargs):
+                    self.assertNotEqual(file, wav_path, "A missing or foreign claim must not open private speech audio.")
+                    return open_file(file, *args, **kwargs)
+
+                original_claim = (root / claim_path).read_bytes()
+                (root / claim_path).unlink()
+                with mock.patch.object(Path, "open", no_audio_open), self.assertRaisesRegex(NotRun, "claim-"):
+                    qualify(options, {})
+                foreign_claim = json.loads(original_claim)
+                foreign_claim["task"] = "other-task"
+                changed_claim = put(claim_path, foreign_claim)
+                result = json.loads((root / retained["path"]).read_bytes())
+                result["native"]["claim"] = changed_claim
+                mismatched = put("mismatched-claim-report.json", result)
+                altered_options = argparse.Namespace(**dict(vars(options), retained_report=mismatched["path"],
+                                                            retained_report_sha256=mismatched["sha256"]))
+                with mock.patch.object(Path, "open", no_audio_open), self.assertRaisesRegex(ValueError, "never reserved"):
+                    qualify(altered_options, {})
+                (root / claim_path).write_bytes(original_claim)
+                self.assertEqual(consumer.call_count, 1)
                 rogue = tool + "/native/unlisted-dependency.dll"
                 put(rogue, b"not declared in the retained installation")
                 with self.assertRaisesRegex(ValueError, "Unexpected entry in the retained provider inventory: " + rogue):
@@ -1177,10 +1235,93 @@ class Fixtures(unittest.TestCase):
             protected_context["references"][:2] = [dict(selection["authorization"], kind="consent"), dict(selection["terms"], kind="rights")]
             with mock.patch.object(Path, "open", watch_open), self.assertRaisesRegex(ValueError, "exact registered rights role"):
                 provider_inputs(root, "speech", selection, roots, rehash=True, context=protected_context)
+            grant_for_clock = put("changing-expiry.json", dict(grant, expiresAt="2030-01-01T00:00:00Z"))
+            protected_context["references"][:2] = [dict(grant_for_clock, kind="rights"), dict(selection["terms"], kind="rights")]
+            document_read = document
+            clock = datetime(2029, 1, 1, tzinfo=timezone.utc)
+            class Clock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return clock
+
+            def after_terms(*args):
+                nonlocal clock
+                result = document_read(*args)
+                if args[1] == selection["terms"]:
+                    clock = datetime(2031, 1, 1, tzinfo=timezone.utc)
+                return result
+
+            with mock.patch.object(Path, "open", watch_open), \
+                    mock.patch.object(sys.modules[__name__], "datetime", Clock), \
+                    mock.patch.object(sys.modules[__name__], "document", side_effect=after_terms), \
+                    self.assertRaisesRegex(ValueError, "authority expired"):
+                provider_inputs(root, "speech", dict(selection, authorization=grant_for_clock), roots, rehash=True, context=protected_context)
             outside = put("external.bin", b"outside the selected provider")
             selection["installation"] = put("installation.json", dict(installation, files=[dependency, outside]))
             with self.assertRaisesRegex(ValueError, "duplicate or out-of-root file: external.bin"):
                 provider_inputs(root, "speech", selection, roots, rehash=True)
+
+    def test_capture_reservation_guards_private_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def put(name, value):
+                raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(raw)
+                return {"path": name, "sha256": sha256(raw).hexdigest()}
+
+            roots = {"tools": ["tools"], "state": "state", "staging": "stage", "mediaState": "media"}
+            model = put("tools/gnm/model.bin", b"synthetic model")
+            private = {key: put(key + ".bin", key.encode()) for key in ("original", "rgb", "timeline")}
+            backend = CASES["capture"][0]
+            installation = put("installation.json", {"toolRoot": "tools/gnm", "modelId": "fixture", "files": [model]})
+            source = put("capture.json", {"capture": dict(private, performer="synthetic-actor")})
+            lifetime = {"task": "fixture", "authorized": True, "expiresAt": "2099-01-01T00:00:00Z"}
+            grant = put("consent.json", dict(lifetime, schemaVersion="bubo-gnm-source-authorization/v1", purpose=WORKFLOW,
+                scope="gnm-capture", performer="synthetic-actor", source=source, original=private["original"]))
+            terms = put("terms.json", dict(lifetime, schemaVersion="bubo-gnm-terms/v1", purpose="local-gnm-inference",
+                installation=installation, modelId="fixture", backend=backend, sharedState=roots["mediaState"], maximumAttempts=1))
+            chosen = {"backend": backend, "source": source, "installation": installation, "terms": terms, "authorization": grant}
+            context = {"task": "fixture", "roots": roots, "references": [dict(terms, kind="rights"), dict(grant, kind="consent"),
+                *(dict(ref, kind="input") for ref in (source, installation, *private.values()))]}
+            attempt_id = "a" * 32
+            attempt = roots["state"] + "/gnm/attempts/" + attempt_id
+            build, request_id = "c" * 64, "retained-capture"
+            dispatch = ({"requestId": request_id, "gnm": chosen}, None, context, None)
+            claim_path = (roots["mediaState"] + "/model-to-performance/gnm/" + backend + "/" + private["original"]["sha256"]
+                          + "/claim-" + attempt_id + ".json")
+            claim_fields = {"attempt": attempt, "requestId": request_id, "runtimeBuildSha256": build, "task": "fixture",
+                "installation": installation, "terms": terms, "source": source, "authorization": grant,
+                "original": private["original"], "backend": backend}
+            private_paths = {root / ref["path"] for ref in private.values()}
+            opened = set()
+            open_file = Path.open
+
+            def track_private_opens(file, *args, **kwargs):
+                if file in private_paths:
+                    opened.add(file)
+                return open_file(file, *args, **kwargs)
+
+            for scenario in ("missing", "foreign", "exact"):
+                with self.subTest(scenario=scenario), mock.patch.object(Path, "open", track_private_opens):
+                    claim = put(claim_path, dict(claim_fields, authorization=terms) if scenario == "foreign" else claim_fields)
+                    if scenario == "missing":
+                        (root / claim_path).unlink()
+
+                    def verify():
+                        return provider_inputs(root, "capture", chosen, roots, rehash=True, context=context,
+                            check_claim=lambda packet: provider_claim(root, "capture", attempt, dispatch, build, packet, claim))
+
+                    if scenario == "exact":
+                        verify()
+                        self.assertEqual(opened, private_paths)
+                    else:
+                        expected = (FileNotFoundError, "claim-") if scenario == "missing" else (ValueError, "never reserved")
+                        with self.assertRaisesRegex(*expected):
+                            verify()
+                        self.assertEqual(opened, set())
 
     def test_retained_claim_requires_original_bytes_and_selected_installation_and_terms(self):
         with tempfile.TemporaryDirectory() as directory:
