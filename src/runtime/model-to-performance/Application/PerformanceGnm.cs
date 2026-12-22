@@ -94,11 +94,13 @@ public sealed partial class PerformanceService
         var expectedRequest = new FileIdentity(attempt + "/worker-request.json", PerformanceJson.Hash(workerRequestBytes));
         var input = new GnmNativeInput(attempt, request.Operation, selection, installation,
             source with { Bindings = [.. source.Bindings] }, inputs.ToArray(), producer, workerRequestBytes);
+        FileIdentity? reserved = null;
         var result = await gnm.Generate(input, token =>
         {
             Fresh(token);
             using var ownership = workspace.Lock(claims + "/claim.lock");
             CurrentAuthority(token);
+            if (reserved is not null) throw new InvalidOperationException("This GNM attempt already has a reservation.");
             var allowance = claims + "/allowance.json";
             if (!File.Exists(workspace.Resolve(allowance)))
                 _ = PerformanceJson.Write(workspace, allowance, terms.MaximumAttempts);
@@ -107,7 +109,7 @@ public sealed partial class PerformanceService
                     .Take(Math.Min(initial, terms.MaximumAttempts)).Count() >= Math.Min(initial, terms.MaximumAttempts))
                 throw new InvalidOperationException("The immutable GNM attempt allowance for this source is exhausted.");
             CurrentAuthority(token);
-            _ = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
+            reserved = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
             {
                 task = context.TaskId, attempt, request.RequestId, backend, original, selection.Source,
                 selection.Installation, selection.Authorization, selection.Terms, runtimeBuildSha256 = buildSha256,
@@ -138,18 +140,21 @@ public sealed partial class PerformanceService
         Fresh();
         var canonical = PerformanceJson.Write(workspace, attempt + "/track.json", track);
         CurrentAuthority();
+        var claim = reserved ?? throw new InvalidOperationException("GNM output requires the original attempt reservation.");
+        _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
         var provisional = PerformanceJson.Write(workspace, attempt + "/receipt.pending.json", new
         {
             schemaVersion = "bubo-performance-gnm/v1", backend, operation = request.Operation, original, selection.Source,
             selection.Installation, selection.Authorization, selection.Terms, installation.ModelId, installation.SourceRevision,
-            runtimeBuildSha256 = buildSha256, source.Clock, track = canonical, observations = result.Evidence,
+            runtimeBuildSha256 = buildSha256, source.Clock, track = canonical, observations = result.Evidence, claim,
             producer = expectedProducer, workerRequest = result.WorkerRequest, workerTrack = result.Track,
             qualification = "needs-native-and-runtime-qualification"
         });
         CurrentAuthority();
+        _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
         var receipt = new FileIdentity(attempt + "/receipt.json", provisional.Sha256);
         File.Move(workspace.Resolve(provisional.Path), workspace.ResolveWrite(receipt.Path));
-        return new { operation = request.Operation, stage = "inferred-track", track = canonical, evidence = receipt, qualified = false };
+        return new { operation = request.Operation, stage = "inferred-track", track = canonical, evidence = receipt, claim, qualified = false };
     }
 
     GnmProducer ReadGnmProducer(string attempt, GnmRequest selection, GnmInstallation install, GnmSource source)

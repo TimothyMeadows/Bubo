@@ -783,9 +783,18 @@ def check_provider(root, case, data, dispatch, build_id, expectations, inputs, r
     attempt, track_ref, receipt_ref = provider_attempt(case, data, context)
     selection = request["speech" if case == "speech" else "gnm"]
     installation, source = inputs
-    claim_ref = provider_claim(root, case, attempt, dispatch, build_id, source, retained_claim, observe)
-    track, _ = document(root, track_ref, observe=observe)
     receipt, _ = document(root, receipt_ref, 2_097_152, observe=observe)
+    claim_identity = data.get("claim")
+    if retained_claim is None or claim_identity is not None or "claim" in receipt:
+        claim_identity = file_ref(claim_identity)
+        require(receipt.get("claim") == claim_identity and (retained_claim is None or retained_claim == claim_identity),
+                "Native evidence does not bind the original attempt reservation.")
+    else:
+        # Historical reports predate claim binding in the native envelope.
+        # Their already verified retained identity still has to match exactly.
+        claim_identity = retained_claim
+    claim_ref = provider_claim(root, case, attempt, dispatch, build_id, source, claim_identity, observe)
+    track, _ = document(root, track_ref, observe=observe)
     original = selection["wav"] if case == "speech" else (source.get("capture") or {}).get("original", selection["source"])
     clock = source["clock"]
     schema = "bubo-performance-speech/v1" if case == "speech" else "bubo-performance-gnm/v1"
@@ -1538,7 +1547,7 @@ class Fixtures(unittest.TestCase):
                 + b"\0\x03Jaw" + struct.pack("<qqf", 0, 200, .875))
             evidence = put(attempt + "/receipt.json", {"schemaVersion": "bubo-performance-speech/v1",
                 "backend": CASES["speech"][0], "runtimeBuildSha256": build, "track": track, "original": selection["wav"],
-                "model": installation["model"], "sdkRevision": installation["sdkRevision"], "filterDelay": "0",
+                "model": installation["model"], "sdkRevision": installation["sdkRevision"], "filterDelay": "0", "claim": claim,
                 "resampler": "centered-hann-sinc-v1", "timingQualification": "needs-reviewed-visible-event-measurement",
                 "callbacks": callbacks, "providerRate": 48_000, "frameRate": {"numerator": 60, "denominator": 1},
                 "frameCount": 1, "firstCallback": "0", "finalCallbackEnd": "200", "unmappedNames": [],
@@ -1547,7 +1556,7 @@ class Fixtures(unittest.TestCase):
                         "status": "succeeded", "operation": "speech", "requestId": "retained-fixture",
                         "requestSha256": request["sha256"], "hostContextSha256": context["sha256"],
                         "data": {"operation": "speech", "stage": "inferred-track", "qualified": False,
-                                 "track": track, "evidence": evidence}}
+                                 "track": track, "evidence": evidence, "claim": claim}}
             retained = put("retained.json", {"schemaVersion": REPORT, "case": "speech", "revision": revision,
                            "catalogueSha256": catalogue, "runtimeBuildSha256": build, "expectations": expectations,
                            "native": {"status": "executed", "envelope": envelope, "claim": claim}})
@@ -1789,8 +1798,8 @@ class Fixtures(unittest.TestCase):
                 render = put("observed-frame.bin", b"Synthetic frame evidence")
                 observation = {"schemaVersion": OBSERVED, "package": package, "track": track, "clip": "PerformanceFace",
                     "clock": selection["clock"], "observer": "Synthetic observation", "events": [{"id": "closure", "tick": "0"}]}
-                for change in ("unrelated timing failure", "changed GLB", "changed visual artifact", "private artifact",
-                               "private observation document", "fresh claim", "closing GLB", "closing visual artifact",
+                for change in ("unrelated timing failure", "fresh unrelated timing failure", "changed GLB", "changed visual artifact", "private artifact",
+                               "private observation document", "fresh claim", "claim changed before observation", "closing GLB", "closing visual artifact",
                                "closing extra member", "closing visual after timing failure"):
                     with self.subTest(later_stage=change):
                         observed = (selection["wav"] if change == "private observation document" else
@@ -1800,10 +1809,12 @@ class Fixtures(unittest.TestCase):
                         timing_argv = package_argv + ["--observations", observed["path"], "--observations-sha256", observed["sha256"]]
                         if check_timing:
                             timing_argv += ["--timing-request", timing_req["path"], "--timing-context", timing_ctx["path"]]
-                        if change == "fresh claim":
+                        fresh = change in ("fresh unrelated timing failure", "fresh claim", "claim changed before observation")
+                        if fresh:
                             retained_flag = timing_argv.index("--retained-report")
                             timing_argv = timing_argv[:retained_flag] + timing_argv[retained_flag + 4:]
                         changed = {"changed GLB": package_glb, "changed visual artifact": render, "fresh claim": claim,
+                                   "claim changed before observation": claim,
                                    "closing GLB": package_glb, "closing visual artifact": render,
                                    "closing visual after timing failure": render}.get(change)
                         changed_path = (root / changed["path"] if changed else
@@ -1826,6 +1837,8 @@ class Fixtures(unittest.TestCase):
                         def fixture_dispatch(_binary, _root, operation, _prepared):
                             launched.append(operation)
                             if operation == "speech":
+                                if change == "claim changed before observation":
+                                    changed_path.write_bytes(original + b" ")
                                 return envelope
                             if operation == "verify-package":
                                 if change == "fresh claim":
@@ -1849,14 +1862,17 @@ class Fixtures(unittest.TestCase):
                                 self.assertEqual(main(), 1)
                             final = json.loads(output.getvalue())
                             self.assertEqual(late_reads, [])
-                            native_ok = change != "fresh claim"
-                            self.assertEqual(final["native"]["status"], "retained-evidence-checked" if native_ok else "failed")
+                            native_ok = change not in ("fresh claim", "claim changed before observation")
+                            self.assertEqual(final["native"]["status"], ("executed" if fresh else "retained-evidence-checked")
+                                             if native_ok else "failed")
                             package_ok = native_ok and change not in ("changed GLB", "closing GLB", "closing extra member")
                             self.assertEqual(final["package"]["status"], "verified" if package_ok else "not-run")
-                            self.assertEqual(final["visible"]["status"], "supplied-evidence-checked" if change == "unrelated timing failure" else "not-run")
-                            self.assertIn("verify-package", launched)
-                            self.assertEqual("contact-timing" in launched, check_timing and not change.startswith("private"))
-                            self.assertEqual("speech" in launched, change == "fresh claim")
+                            self.assertEqual(final["visible"]["status"], "supplied-evidence-checked"
+                                             if change in ("unrelated timing failure", "fresh unrelated timing failure") else "not-run")
+                            self.assertEqual("verify-package" in launched, change != "claim changed before observation")
+                            self.assertEqual("contact-timing" in launched, check_timing and not change.startswith("private")
+                                             and change != "claim changed before observation")
+                            self.assertEqual("speech" in launched, fresh)
                             self.assertEqual(closing_mutations, [changed_path] if closing_change else [])
                         finally:
                             if changed_path and original is not None:
@@ -2215,6 +2231,41 @@ class Fixtures(unittest.TestCase):
                                 introduced.unlink()
                             else:
                                 file.write_bytes(baseline)
+
+            fresh = argparse.Namespace(**vars(options))
+            fresh.retained_report = fresh.retained_report_sha256 = None
+            receipt_path = root / receipt["path"]
+            fresh_receipt = put(receipt["path"], dict(json_object(receipt_path.read_bytes()), claim=claim))
+            fresh_envelope = dict(envelope, data=dict(envelope["data"], evidence=fresh_receipt, claim=claim))
+            claim_file = root / claim["path"]
+            claim_bytes = claim_file.read_bytes()
+            for changed in (False, True):
+                with self.subTest(fresh_capture_claim_changed_before_observation=changed):
+                    dispatches = []
+
+                    def fresh_capture(_binary, _root, operation, _dispatch):
+                        dispatches.append(operation)
+                        if changed:
+                            claim_file.write_bytes(claim_bytes + b" ")
+                        return fresh_envelope
+
+                    fresh_report = {}
+                    try:
+                        with mock.patch.object(sys, "platform", "win32"), \
+                                mock.patch.object(platform, "machine", return_value="x86_64"), \
+                                mock.patch.object(sys.modules[__name__], "check_runtime", return_value=(binary, caps, build)), \
+                                mock.patch.object(sys.modules[__name__], "dispatch_cli", side_effect=fresh_capture):
+                            if changed:
+                                with self.assertRaisesRegex(ValueError, "JSON artifact identity changed"):
+                                    qualify(fresh, fresh_report)
+                                self.assertNotIn("native", fresh_report)
+                            else:
+                                qualify(fresh, fresh_report)
+                                self.assertEqual(fresh_report["native"]["status"], "executed")
+                                self.assertEqual(fresh_report["native"]["claim"], claim)
+                        self.assertEqual(dispatches, ["capture"])
+                    finally:
+                        claim_file.write_bytes(claim_bytes)
 
     def test_retained_claim_requires_original_bytes_and_selected_installation_and_terms(self):
         with tempfile.TemporaryDirectory() as directory:

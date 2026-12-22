@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Bubo.Performance.Domain;
 
 namespace Bubo.Performance.Application;
@@ -7,7 +8,8 @@ public sealed partial class PerformanceService
     internal const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
     internal TimeProvider SpeechTime { get; init; } = TimeProvider.System;
     sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
-        Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority, Func<CancellationToken, Task> Reserve);
+        Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority,
+        Func<CancellationToken, Task> Reserve, Func<FileIdentity> VerifyClaim);
 
     async Task<object> GenerateSpeech(PerformanceRequest request, CancellationToken cancellation)
     {
@@ -16,18 +18,20 @@ public sealed partial class PerformanceService
         var input = admitted.Input;
         var projection = await speech.Generate(input, () => admitted.VerifyPlaybackAuthority(cancellation), admitted.Reserve, cancellation);
         admitted.Revalidate(cancellation);
+        var claim = admitted.VerifyClaim();
         var track = PerformanceJson.Write(workspace, input.Attempt + "/speech-track.json", projection.Track);
         var evidence = PerformanceJson.Write(workspace, input.Attempt + "/receipt.json", new
         {
             schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
             model = input.Installation.Model, sdkRevision = input.Installation.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
-            authorization = selection.Authorization, terms = selection.Terms,
+            authorization = selection.Authorization, terms = selection.Terms, claim,
             selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.Callbacks, projection.ProviderRate,
             projection.FrameCount, projection.FrameRate, firstCallback = new Tick(projection.FirstCallback),
             finalCallbackEnd = new Tick(projection.FinalCallbackEnd), projection.UnmappedNames, resampler = "centered-hann-sinc-v1",
             filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
         });
-        return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
+        _ = admitted.VerifyClaim();
+        return new { operation = "speech", stage = "inferred-track", track, evidence, claim, qualified = false };
     }
 
     AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation,
@@ -84,6 +88,7 @@ public sealed partial class PerformanceService
         var input = new SpeechNativeInput(attempt, install, selection.Installation, selection.Terms, selection.Wav,
             selection.Authorization, selection.Map, mapping, selection.Clock, selection.PlayableStart, selection.PlayableEnd,
             terms.MaximumAttempts) { LiveAdmission = liveAdmission };
+        FileIdentity? reserved = null;
         Task Reserve(CancellationToken token)
         {
             Fresh(token);
@@ -91,6 +96,7 @@ public sealed partial class PerformanceService
             Directory.CreateDirectory(workspace.ResolveWrite(claims));
             using var ownership = workspace.Lock(claims + "/claim.lock");
             token.ThrowIfCancellationRequested();
+            if (reserved is not null) throw new InvalidOperationException("This Audio2Face attempt already has a reservation.");
             var allowance = claims + "/allowance.json";
             if (!File.Exists(workspace.Resolve(allowance)))
                 _ = PerformanceJson.Write(workspace, allowance, input.MaximumAttempts);
@@ -99,15 +105,21 @@ public sealed partial class PerformanceService
                     .Take(Math.Min(original, input.MaximumAttempts)).Count() >= Math.Min(original, input.MaximumAttempts))
                 throw new InvalidOperationException("The immutable Audio2Face attempt allowance for this source is exhausted.");
             VerifyPlaybackAuthority(token);
-            _ = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
+            reserved = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
             {
                 task = context.TaskId, attempt, RequestId = requestId, selection.Wav, selection.Installation, selection.Terms,
                 runtimeBuildSha256 = buildSha256, reservedAt = DateTimeOffset.UtcNow
             });
             return Task.CompletedTask;
         }
+        FileIdentity VerifyClaim()
+        {
+            var claim = reserved ?? throw new InvalidOperationException("Audio2Face output requires the original attempt reservation.");
+            _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
+            return claim;
+        }
         return new AdmittedSpeech(input, grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt,
-            Fresh, VerifyPlaybackAuthority, Reserve);
+            Fresh, VerifyPlaybackAuthority, Reserve, VerifyClaim);
     }
 
     (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef,
