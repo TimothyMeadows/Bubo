@@ -11,6 +11,7 @@ internal static class BufferedPerformanceTests
 {
     public static void Run(Action<bool, string> check, Action<Action, string> reject, string? streamCli)
     {
+        InferredPerformanceTests.Run(check, reject);
         var root = Path.Combine(Environment.CurrentDirectory, ".bubo", "buffered-performance", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(root, "inputs"));
         var fixture = new Workspace(root);
