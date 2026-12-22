@@ -136,6 +136,7 @@ def main():
                     assert dispatch is not None, "A qualification handoff must bind the protected dispatch."
                     return result["data"], dispatch, guard
                 return result["data"]
+            return result
 
         if options.contact_handoff_only:
             qualified_contact_handoff(project, context, references, "contact-inputs", version + "-contact",

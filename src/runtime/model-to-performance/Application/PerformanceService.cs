@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Bubo.Host;
@@ -270,9 +271,15 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         if (!inventory.SequenceEqual(new[] { CurvesName, CompositionName }, StringComparer.Ordinal))
             throw new InvalidOperationException("Unexpected composition directory inventory.");
         var receipt = PerformanceJson.Load<CompositionReceipt>(workspace, directory + "/" + CompositionName, 65_536);
-        var identity = new FileIdentity(directory + "/" + CurvesName, PerformanceJson.Hash(PerformanceJson.Encode(curves)));
+        var expectedCurves = PerformanceJson.Encode(curves);
+        var identity = new FileIdentity(directory + "/" + CurvesName, PerformanceJson.Hash(expectedCurves));
         var expected = new CompositionReceipt(CompositionSchema, manifestRef, identity, curves.RigFingerprint, curves.Channels.Length);
-        if (receipt.Value != expected || workspace.HashProjectFile(identity.Path) != identity.Sha256)
+        if (receipt.Value != expected)
+            throw new InvalidOperationException("The saved performance composition differs from its exact current inputs.");
+        using var savedCurves = context.OpenWorkspaceFile(identity.Path);
+        if (savedCurves.Length != expectedCurves.LongLength
+            || Convert.ToHexStringLower(SHA256.HashData(savedCurves)) != identity.Sha256
+            || savedCurves.Position != savedCurves.Length)
             throw new InvalidOperationException("The saved performance composition differs from its exact current inputs.");
         return new { manifest = manifestRef, mode = manifest.Mode, stage = "composed", curves = identity, composition = receipt.Identity, valid = true };
     }

@@ -325,20 +325,25 @@ static HostExecutionContext LoadPerformanceQualificationContext(string root, str
     if (values is null || values.Length is < 1 or > 3 || values.Any(value => value is not { Length: 2 } || value[1] == 0))
         throw new InvalidOperationException("The qualification file exclusion scope is invalid.");
     var excluded = values.Select(value => (value[0], value[1])).ToHashSet();
-    Stream Open(string file)
+    void ExcludeProviderMedia(string _, Stream stream)
+    {
+        if (excluded.Contains(NativeFileCustody.PhysicalIdentity(stream)))
+            throw new IOException("Secondary qualification cannot read protected provider media.");
+    }
+    Stream OpenContext(string file)
     {
         var stream = NativeFileCustody.OpenSingleLinkInput(file);
         try
         {
-            if (excluded.Contains(NativeFileCustody.PhysicalIdentity(stream)))
-                throw new IOException("Secondary qualification cannot read protected provider media.");
+            ExcludeProviderMedia(file, stream);
             return stream;
         }
         catch { stream.Dispose(); throw; }
     }
-    var verification = new HostExecutionContext.ReferenceVerification(long.MaxValue, Open, static _ => false)
+    var verification = new HostExecutionContext.ReferenceVerification(long.MaxValue, NativeFileCustody.OpenSingleLinkInput, static _ => false)
     {
-        OpenContextFile = Open
+        OpenContextFile = OpenContext,
+        VerifyOpenedFile = ExcludeProviderMedia
     };
     return HostExecutionContext.Load(root, path, verification, default);
 }

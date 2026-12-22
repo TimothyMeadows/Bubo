@@ -23,7 +23,8 @@ public static class PerformanceAudioContext
         var audio = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
             file => IsWavePath(file) ? openWave(file) : openMetadata(file), IsPrivateWave)
         {
-            VerifyOpenedFile = guard.Verify
+            VerifyOpenedFile = guard.Verify,
+            OpenContextFile = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() ? guard.OpenChecked : null
         };
         return HostExecutionContext.Load(root, path, audio, cancellation, context =>
         {
@@ -127,12 +128,12 @@ public static class PerformanceAudioContext
         var privateWaves = NativeFileCustody.RegisteredPrivateWaves(context);
         var needsAliasCheck = privateWaves.Length > 0 && !context.HasReferenceOpenValidation<NativeFileCustody.WaveReferenceGuard>();
         if (!needsDeferral && !needsBounds && !needsAliasCheck) return context;
+        var guard = needsAliasCheck ? new NativeFileCustody.WaveReferenceGuard { PrivateWaves = privateWaves } : null;
         var verification = WaveVerification(openWave ?? OpenDefaultWave) with
         {
             MaximumVerifiedBytes = MetadataLimit,
-            VerifyOpenedFile = needsAliasCheck
-                ? new NativeFileCustody.WaveReferenceGuard { PrivateWaves = privateWaves }.Verify
-                : null
+            VerifyOpenedFile = guard is null ? null : guard.Verify,
+            OpenContextFile = guard is null ? null : guard.OpenChecked
         };
         return context.WithDeferredReferences(verification, cancellation);
     }

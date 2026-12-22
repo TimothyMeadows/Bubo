@@ -348,7 +348,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 if (stageControl)
                 {
                     var pass = nativeOpens - 1;
-                    return new ObservedWave(NativePerformanceDirectoryMover.OpenSingleLinkInput(file), () =>
+                    return new ObservedReference(file, () =>
                     {
                         stageReads[pass]++;
                         if (pass != 0) return;
@@ -358,7 +358,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                             else WithdrawAuthorization();
                         }
                         if (prepareExpiry) clockControl.UtcNow = expiry;
-                    }, prepareWithdrawal || prepareExpiry ? 32 : int.MaxValue, eof: () =>
+                    }, maximumRead: prepareWithdrawal || prepareExpiry ? 32 : int.MaxValue, observeAfterRead: true, eof: () =>
                     {
                         stageEof[pass]++;
                         if (leaseEof && pass == 1)
@@ -369,19 +369,18 @@ internal static class Audio2FaceOfflineGuardianFixture
                     });
                 }
             }
-            var physical = NativePerformanceDirectoryMover.OpenSingleLinkInput(file);
             if (!verifyingUnderGuardian && mode is not ("initial-withdrawal" or "initial-eof-withdrawal" or "wave-as-grant" or "wave-as-installation"))
-                return physical;
+                return NativePerformanceDirectoryMover.OpenSingleLinkInput(file);
             guardedOpens++;
             if (mode is "initial-withdrawal" or "leased-withdrawal") WithdrawAuthorization();
-            return new ObservedWave(physical, () =>
+            return new ObservedReference(file, () =>
             {
                 guardedReads++;
                 if (mode == "cancel-wav") safety.Cancel();
                 if (mode == "leased-partial-withdrawal") WithdrawAuthorization();
-            }, mode == "leased-partial-withdrawal" ? 32 : int.MaxValue,
-                () => { if (verifyingUnderGuardian) leasedFileClosed.TrySetResult(); },
-                () =>
+            }, maximumRead: mode == "leased-partial-withdrawal" ? 32 : int.MaxValue, observeAfterRead: true,
+                closed: () => { if (verifyingUnderGuardian) leasedFileClosed.TrySetResult(); },
+                eof: () =>
                 {
                     if (mode != "initial-eof-withdrawal") return;
                     initialEof++;
@@ -910,14 +909,17 @@ internal static class Audio2FaceOfflineGuardianFixture
     }
 
     sealed class ObservedReference(string path, Action? read = null, FileShare share = FileShare.Read,
-        Action? closed = null, Action? eof = null) : FileStream(path, FileMode.Open, FileAccess.Read, share)
+        Action? closed = null, Action? eof = null, int maximumRead = int.MaxValue, bool observeAfterRead = false)
+        : FileStream(path, FileMode.Open, FileAccess.Read, share)
     {
         bool reportedClosure;
 
         public override int Read(Span<byte> buffer)
         {
-            read?.Invoke();
-            return base.Read(buffer);
+            if (!observeAfterRead) read?.Invoke();
+            var count = base.Read(buffer[..Math.Min(buffer.Length, maximumRead)]);
+            if (observeAfterRead) read?.Invoke();
+            return count;
         }
 
         public override int ReadByte()

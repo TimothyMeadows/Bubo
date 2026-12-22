@@ -79,13 +79,7 @@ public static class NativeFileCustody
     {
         if (custody.IsRegisteredWave(path))
             throw new IOException("A private WAV cannot be read as an ordinary native dependency.");
-        var stream = OpenPhysicalReadFile(path);
-        try
-        {
-            custody.Verify(path, stream);
-            return stream;
-        }
-        catch { stream.Dispose(); throw; }
+        return custody.OpenChecked(path);
     }
 
     internal sealed class WaveReferenceGuard
@@ -106,6 +100,13 @@ public static class NativeFileCustody
 
         internal bool IsRegisteredWave(string path) => originals.ContainsKey(path);
         internal bool HasWaves => originals.Count != 0;
+
+        internal FileStream OpenChecked(string path)
+        {
+            var stream = OpenPhysicalReadFile(path);
+            try { Verify(path, stream); return stream; }
+            catch { stream.Dispose(); throw; }
+        }
 
         internal void Verify(string path, Stream opened)
         {

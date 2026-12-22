@@ -70,7 +70,16 @@ public sealed class HostExecutionContext
         // not trigger a generic scan before the operation establishes its selected roles.
         var scoped = (HostExecutionContext)MemberwiseClone();
         var existing = verification ?? new ReferenceVerification(long.MaxValue, File.OpenRead, static _ => false);
-        scoped.verification = existing with { VerifyOpenedFile = existing.VerifyOpenedFile + validate };
+        scoped.verification = existing with
+        {
+            VerifyOpenedFile = existing.VerifyOpenedFile + validate,
+            OpenContextFile = path =>
+            {
+                var stream = (existing.OpenContextFile ?? existing.OpenFile)(path);
+                try { validate(path, stream); return stream; }
+                catch { stream.Dispose(); throw; }
+            }
+        };
         return scoped;
     }
 
