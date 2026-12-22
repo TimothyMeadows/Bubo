@@ -19,6 +19,16 @@ function pose(actor) {
     actor.getObjectByName('Body').position.x];
 }
 
+function verifyAuthoredPose(actor, tick) {
+  const firstHalf = tick <= 12000;
+  const amount = (tick - (firstHalf ? 0 : 12000)) / 12000;
+  const interpolate = (start, end) => start + (end - start) * amount;
+  const wink = firstHalf ? interpolate(initialWink, 0.9) : interpolate(0.9, finalWink);
+  const bodyX = firstHalf ? interpolate(initialBodyX, 0.2) : interpolate(0.2, finalBodyX);
+  require(pose(actor).every((value, index) => Math.abs(value - [wink, wink, bodyX][index]) < 1e-6),
+    'The review cursor did not match the sampled face and body pose.');
+}
+
 try {
   const audioContext = new AudioContext({sampleRate: rate});
   const fixture = await makeReviewFixture({silent: true, float: true, extendedFloat: false});
@@ -71,8 +81,11 @@ try {
       const activeSeek = await preview.seek(3500);
       require(activeSeek.state === 'playing' && activeSeek.tick >= 3500 && activeSeek.tick < 4000,
         'Playing seek did not display the new audio position.');
+      verifyAuthoredPose(preview.actor, activeSeek.tick);
       const activeNormal = await preview.setSpeed(1);
+      verifyAuthoredPose(preview.actor, activeNormal.tick);
       const activeHalf = await preview.setSpeed(0.5);
+      verifyAuthoredPose(preview.actor, activeHalf.tick);
       require(activeNormal.state === 'playing' && activeHalf.state === 'playing'
         && activeNormal.tick >= activeSeek.tick && activeHalf.tick >= activeNormal.tick,
       'Changing playback speed moved the active preview cursor backward.');
@@ -96,6 +109,7 @@ try {
       await preview.setSpeed(1);
       const resumedAt = (await preview.play()).tick;
       require(resumedAt === paused, 'Resume changed the paused cursor.');
+      verifyAuthoredPose(preview.actor, resumedAt);
       const endDeadline = performance.now() + 4000;
       let firstResumed = null;
       let previousTick = resumedAt;

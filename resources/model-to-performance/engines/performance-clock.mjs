@@ -222,8 +222,7 @@ function bindClock({
         endPlayback(true);
         return;
       }
-      if (sample.state === 'scheduled') {
-        if (review) lastTime = range(tick(sample.tick, 'Playback position'), 0, length, 'Playback position');
+      if (sample.state === 'scheduled' && !review) {
         resetPose();
         return;
       }
