@@ -19,9 +19,25 @@ internal static class Audio2FaceOfflineGuardianFixture
     const string DigestVariable = "BUBO_AUDIO2FACE_PCM_SHA256";
     const string DeadlineFixture = "BUBO_TEST_GUARDIAN_FINAL_ADMISSION";
     const string FinalAdmissionMarker = "final-guardian-admission.txt";
+    const string RigLimitFixture = "BUBO_TEST_GUARDIAN_LIVE_RIG_LIMIT";
+    const string LiveRigFile = "inputs/live-rig.json";
+    const string RigReadMarker = "guardian-live-rig-observation.txt";
 
     internal static Task<int> ServeGuardian(string[] arguments)
     {
+        if (Environment.GetEnvironmentVariable(RigLimitFixture) == "1")
+        {
+            var rig = Path.GetFullPath(LiveRigFile);
+            var marker = Path.GetFullPath(State + "/" + RigReadMarker);
+            void Record(string observation) => File.AppendAllText(marker, observation + "\n");
+            return GpuGuardian.Serve(arguments, path =>
+            {
+                if (path != rig) return File.OpenRead(path);
+                var descriptor = new ObservedReference(path, read: () => Record("read"), eof: () => Record("eof"));
+                try { Record("opened:" + descriptor.Length); return descriptor; }
+                catch { descriptor.Dispose(); throw; }
+            }, TimeProvider.System);
+        }
         if (Environment.GetEnvironmentVariable(DeadlineFixture) != "1")
             return GpuGuardian.Serve(arguments);
 
@@ -113,7 +129,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 "guardian-dependency-alias", "guardian-dependency-distinct",
                 "public-loader", "public-loader-oversized", "deferred-noop-oversized", "context-default-validator",
                 "public-service", "public-service-hardlink",
-                "guardian-meta-installation", "guardian-meta-map", "guardian-meta-authorization", "guardian-meta-terms",
+                "guardian-meta-installation", "guardian-meta-map", "guardian-meta-authorization", "guardian-meta-terms", "guardian-meta-live-rig",
                 "native-wrong-installation", "native-wrong-map", "native-expired-grant", "native-expired-terms" })
                 await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
             if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
@@ -223,7 +239,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         var map = Json("inputs/map.json", mapping);
         var clock = new Clock(Rate, new Tick(2));
         var speechSelection = new SpeechRequest(source, authorization, installationRef, terms, map, clock, new Tick(0), new Tick(2));
-        var liveRig = Json("inputs/live-rig.json", new Rig("bubo-face-rig/v1", new string('e', 64),
+        var liveRig = Json(LiveRigFile, new Rig("bubo-face-rig/v1", new string('e', 64),
             [new("jaw", "articulation", new("shapeKeyWeight", "Face", "Jaw"), 0, 0, 1)]));
         var liveAdmission = Json("inputs/live-admission.json", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", TaskId,
             "model-to-performance-audio2face-live", true, expiry, speechSelection, liveRig));
@@ -264,6 +280,7 @@ internal static class Audio2FaceOfflineGuardianFixture
             "guardian-meta-map" => (map, 262_144),
             "guardian-meta-authorization" => (authorization, 65_536),
             "guardian-meta-terms" => (terms, 65_536),
+            "guardian-meta-live-rig" => (liveRig, 1_048_576),
             _ => ((FileIdentity?)null, 0)
         };
         var observeMetadataGrowth = false;
@@ -745,26 +762,64 @@ internal static class Audio2FaceOfflineGuardianFixture
         }
         if (metadataGrowth.Item1 is { } grownMetadata)
         {
+            var observeLiveRig = mode == "guardian-meta-live-rig";
+            if (observeLiveRig) input = input with { LiveAdmission = liveAdmission };
+            var admittedRig = input.LiveAdmission is { } admission
+                ? PerformanceAudioContext.ReadSpeechAdmissionRig(host, input, admission, safety.Token) : null;
             var scope = PerformanceAudioContext.EnsureWaveCustody(host, safety.Token, metadata:
-                PerformanceAudioContext.SpeechMetadataBounds(installationRef, map, authorization, terms));
+                PerformanceAudioContext.SpeechMetadataBounds(installationRef, map, authorization, terms, input.LiveAdmission,
+                    input.DispatchMetadata, admittedRig));
             var prepared = Prepare(attempt) with
             { Scope = scope, Runner = new HostNativeProcess(scope, new NativeProcess()) };
+            var rigPath = Path.Combine(root, LiveRigFile);
+            var originalRigLength = observeLiveRig ? new FileInfo(rigPath).Length : 0;
             var reserved = 0;
             bool rejected = false;
-            observeMetadataGrowth = true;
+            observeMetadataGrowth = !observeLiveRig;
+            var previousRigProbe = Environment.GetEnvironmentVariable(RigLimitFixture);
+            var guardError = observeLiveRig ? "GPU batch failed" : "GPU guardian refused ownership";
             try
             {
+                if (observeLiveRig) Environment.SetEnvironmentVariable(RigLimitFixture, "1");
                 await speech.LaunchOwned(input, prepared, result, incremental: false,
-                    _ => { reserved++; return Task.CompletedTask; }, safety.Token);
+                    token =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        reserved++;
+                        if (observeLiveRig)
+                        {
+                            // The real guardian has verified the registered rig under its lease.
+                            // Change its size before the child's final pre-start verification.
+                            using var grown = new FileStream(rigPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                            grown.SetLength(metadataGrowth.Item2 + 1L);
+                        }
+                        return Task.CompletedTask;
+                    }, safety.Token);
             }
             catch (InvalidOperationException error) when
-                (error.Message.Contains("GPU guardian refused ownership: Host reference size is outside its verified byte bounds", StringComparison.Ordinal))
+                (error.Message.Contains(guardError + ": Host reference size is outside its verified byte bounds", StringComparison.Ordinal))
             { rejected = true; }
+            finally
+            {
+                if (observeLiveRig) Environment.SetEnvironmentVariable(RigLimitFixture, previousRigProbe);
+            }
             var (closed, job) = ReadGuardian(root);
-            check(rejected && reserved == 0 && metadataEof == 3 && closed.NativeRetired && closed.Status == "failed"
+            check(rejected && (observeLiveRig ? reserved == 1 : reserved == 0 && metadataEof == 3)
+                && closed.NativeRetired && closed.Status == "failed"
                 && job.Process.ReferenceLimits!.Any(bound => bound.Path == grownMetadata.Path && bound.Sha256 == grownMetadata.Sha256
-                    && bound.MaximumBytes == metadataGrowth.Item2) && !File.Exists(workspace.Resolve(attempt + "/worker.log")),
-                "the real guardian enforces the parent's exact size ceiling at its initial context scan: " + mode);
+                    && bound.MaximumBytes == metadataGrowth.Item2) && !File.Exists(workspace.Resolve(attempt + "/worker.log"))
+                && !File.Exists(workspace.Resolve(attempt + "/" + Observation)),
+                "the real guardian enforces the parent's exact retained size ceiling: " + mode);
+            if (observeLiveRig)
+            {
+                var marker = Path.Combine(root, State, RigReadMarker);
+                var observations = File.ReadAllLines(marker);
+                var grownOpen = "opened:" + (metadataGrowth.Item2 + 1L);
+                check(admittedRig == liveRig && new FileInfo(rigPath).Length == metadataGrowth.Item2 + 1L
+                    && observations is [var first, "read", "eof", .., var last] && first == "opened:" + originalRigLength
+                    && last == grownOpen && observations.Count(item => item == grownOpen) == 1,
+                    "the guardian reads the admitted rig then rejects its oversized descriptor before any body or EOF read");
+            }
             return;
         }
         if (nativePublic)
