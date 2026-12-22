@@ -10,6 +10,7 @@
     { "$ref": "#/$defs/manifest" },
     { "$ref": "#/$defs/curves" },
     { "$ref": "#/$defs/calibrationPlan" },
+    { "$ref": "#/$defs/rigPreparationPlan" },
     { "$ref": "#/$defs/captureSelection" },
     { "$ref": "#/$defs/capturePreparationConsent" },
     { "$ref": "#/$defs/contactTimingAnnotations" },
@@ -344,7 +345,7 @@
       "properties": {
         "schemaVersion": { "const": "bubo-performance-request/v1" },
         "requestId": { "$ref": "#/$defs/id" },
-        "operation": { "enum": ["doctor", "setup", "provision", "init", "inspect", "status", "prepare-rig", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "contact-timing", "poses", "capture", "prepare-capture", "move-directory"] },
+        "operation": { "enum": ["doctor", "setup", "provision", "init", "inspect", "status", "prepare-rig", "prepare-rig-copy", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "stream", "contact-qa", "contact-timing", "poses", "capture", "prepare-capture", "move-directory"] },
         "recipe": { "$ref": "#/$defs/identity" },
         "output": { "$ref": "#/$defs/path" },
         "manifest": { "$ref": "#/$defs/identity" },
@@ -362,6 +363,7 @@
         "contactTiming": { "$ref": "#/$defs/contactTimingRequest" },
         "directoryMove": { "$ref": "#/$defs/directoryMove" },
         "calibration": { "$ref": "#/$defs/identity" },
+        "rigPreparation": { "$ref": "#/$defs/identity" },
         "gnm": { "$ref": "#/$defs/gnm" },
         "prepareCapture": { "$ref": "#/$defs/prepareCapture" },
         "registration": { "$ref": "#/$defs/registration" }
@@ -373,19 +375,23 @@
           "else": { "not": { "anyOf": [{ "required": ["recipe"] }, { "required": ["output"] }, { "required": ["parentManifest"] }] } }
         },
         {
-          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "provision", "init", "speech", "stream", "poses", "capture", "prepare-capture", "move-directory"] } } },
+          "if": { "properties": { "operation": { "enum": ["doctor", "setup", "provision", "init", "speech", "stream", "poses", "capture", "prepare-capture", "prepare-rig-copy", "move-directory"] } } },
           "then": { "not": { "required": ["manifest"] } },
           "else": { "required": ["manifest"] }
         },
         {
-          "if": { "properties": { "operation": { "enum": ["prepare-rig", "bake"] } } },
+          "if": { "properties": { "operation": { "enum": ["prepare-rig", "prepare-rig-copy", "bake"] } } },
           "then": { "required": ["source", "blender", "authorization"] },
           "else": { "not": { "anyOf": [{ "required": ["source"] }, { "required": ["blender"] }, { "required": ["authorization"] }] } }
         },
         {
-          "if": { "properties": { "operation": { "const": "bake" } } },
+          "if": { "properties": { "operation": { "enum": ["bake", "prepare-rig-copy"] } } },
           "then": { "required": ["rigReview"] },
-          "else": { "not": { "anyOf": [{ "required": ["bodyClip"] }, { "required": ["rigReview"] }, { "required": ["audio"] }] } }
+          "else": { "not": { "required": ["rigReview"] } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "bake" } } },
+          "else": { "not": { "anyOf": [{ "required": ["bodyClip"] }, { "required": ["audio"] }] } }
         },
         {
           "if": { "properties": { "operation": { "const": "speech" } } },
@@ -424,6 +430,11 @@
           "if": { "properties": { "operation": { "const": "calibrate" } } },
           "then": { "required": ["calibration"] },
           "else": { "not": { "required": ["calibration"] } }
+        },
+        {
+          "if": { "properties": { "operation": { "const": "prepare-rig-copy" } } },
+          "then": { "required": ["rigPreparation"] },
+          "else": { "not": { "required": ["rigPreparation"] } }
         },
         {
           "if": { "properties": { "operation": { "enum": ["poses", "capture"] } } },
@@ -490,6 +501,23 @@
         }
       }
     },
+    "rigPreparationPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "source", "rigFingerprint", "mesh", "armature", "modifier", "bone", "mask", "vertexCount"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-rig-preparation/v1" },
+        "source": { "$ref": "#/$defs/identity" },
+        "rigFingerprint": { "$ref": "#/$defs/sha256" },
+        "mesh": { "$ref": "#/$defs/rigPreparationName" },
+        "armature": { "$ref": "#/$defs/rigPreparationName" },
+        "modifier": { "$ref": "#/$defs/rigPreparationName" },
+        "bone": { "$ref": "#/$defs/rigPreparationName" },
+        "mask": { "$ref": "#/$defs/rigPreparationName" },
+        "vertexCount": { "type": "integer", "minimum": 3, "maximum": 16384 }
+      }
+    },
+    "rigPreparationName": { "type": "string", "minLength": 1, "maxLength": 63 },
     "calibrationPlan": {
       "type": "object",
       "additionalProperties": false,

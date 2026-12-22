@@ -15,6 +15,7 @@ public sealed record PerformanceRequest(string SchemaVersion, string RequestId, 
 {
     public PrepareCaptureRequest? PrepareCapture { get; init; }
     public ContactTimingRequest? ContactTiming { get; init; }
+    public FileIdentity? RigPreparation { get; init; }
 }
 
 public sealed record ContactTimingRequest(FileIdentity Report, FileIdentity Probes, FileIdentity Annotations);
@@ -37,7 +38,7 @@ public sealed record PerformanceExecution<T>(string RequestId, string RequestSha
 internal static partial class PerformanceRequests
 {
     internal static readonly string[] Operations = ["doctor", "setup", "provision", "init", "inspect", "status",
-        "prepare-rig", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "poses", "capture",
+        "prepare-rig", "prepare-rig-copy", "calibrate", "compose", "bake", "export", "validate", "verify-package", "speech", "poses", "capture",
         "prepare-capture", "stream", "contact-qa", "contact-timing", "move-directory"];
 
     [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}\\z", RegexOptions.CultureInvariant)]
@@ -63,13 +64,15 @@ internal static partial class PerformanceRequests
             throw new InvalidOperationException("Performance request schema, operation or request identity differs.");
         var init = operation == "init";
         var gnm = operation is "poses" or "capture";
-        var stage = !init && !gnm && operation is not ("doctor" or "setup" or "provision" or "speech" or "prepare-capture" or "stream" or "move-directory");
-        var native = operation is "prepare-rig" or "bake";
+        var rigCopy = operation == "prepare-rig-copy";
+        var stage = !init && !gnm && !rigCopy && operation is not ("doctor" or "setup" or "provision" or "speech" or "prepare-capture" or "stream" or "move-directory");
+        var native = operation is "prepare-rig" or "bake" || rigCopy;
         var bake = operation == "bake";
         if (stage != (request.Manifest is not null) || init != (request.Recipe is not null)
             || init != (request.Output is not null) || !init && request.ParentManifest is not null
             || native != (request.Source is not null) || native != (request.Blender is not null)
-            || native != (request.Authorization is not null) || bake != (request.RigReview is not null)
+            || native != (request.Authorization is not null) || (bake || rigCopy) != (request.RigReview is not null)
+            || rigCopy != (request.RigPreparation is not null)
             || !bake && (request.BodyClip is not null || request.Audio is not null)
             || request.BakeReceipt is not null && operation is not ("bake" or "export" or "verify-package" or "validate" or "status" or "contact-qa" or "contact-timing")
             || request.BakeReceipt is null && operation is ("export" or "verify-package" or "contact-qa" or "contact-timing")

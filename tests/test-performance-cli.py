@@ -40,8 +40,9 @@ def main():
     assert capability["apiVersions"] == [2] and "media" in capability["workflows"]
     assert {backend["id"] for backend in capability["performance"]["backends"]} == {"audio2face-3d-regression", "gnm-head", "gnm-prediction"}
     assert not any(backend[key] for backend in capability["performance"]["backends"] for key in ("qualified", "installed", "verified", "smokeTested"))
-    assert {"compose", "speech", "poses", "capture", "contact-timing"} <= set(capability["performance"]["operations"])
+    assert {"compose", "speech", "poses", "capture", "contact-timing", "prepare-rig-copy"} <= set(capability["performance"]["operations"])
     assert capability["performance"]["schemaVersions"]["contactTiming"] == "bubo-performance-contact-timing/v1"
+    assert capability["performance"]["schemaVersions"]["rigPreparation"] == "bubo-performance-rig-preparation/v1"
     assert run("capabilities", "--api-version", "1", expected="Explicit --api-version 2")["apiVersion"] == 2
 
     parent = ROOT / ".bubo/performance-cli"
@@ -124,6 +125,8 @@ def main():
         invoke("poses", gnm=gnm, speech=no_local, expected="operation-inapplicable fields")
         invoke("setup", gnm=gnm, expected="operation-inapplicable fields")
         invoke("setup", gnm=None, expected="no explicitly null fields")
+        invoke("prepare-rig-copy", expected="operation-inapplicable fields")
+        invoke("setup", rigPreparation=recipe, expected="operation-inapplicable fields")
         invoke("setup", stream=None, expected="no explicitly null fields")
         invoke("capture", gnm=gnm, extra=("--execute",), expected="Unknown or inapplicable option")
         gnm_producer_admission(project, context, policy, clock, admit, save, invoke)
@@ -265,6 +268,7 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
                        "operation": "inspect", "root": str(project), "input": source, "outputDir": prefix + "/calibration"})
     execute("blender/performance.py", "--job", project / calibration["path"])
     inspection = json.loads((project / prefix / "calibration/inspection.json").read_bytes())
+    native_rig_copy(blender, project, context, admit, save, ref, invoke, execute, source, prefix)
     rig = admit(save(prefix + "/rig.json", {
         "schemaVersion": "bubo-face-rig/v1", "rigFingerprint": inspection["rigFingerprint"],
         "channels": [
@@ -509,6 +513,128 @@ def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_b
            expected="same contact transition and physical probe pair")
     assert sorted(timing_root.iterdir()) == accepted
     print("PASS: reversed endpoint names and different thresholds cannot count one calibrated lip pair twenty times.")
+
+
+def native_rig_copy(blender, project, context, admit, save, ref, invoke, execute, original, prefix):
+    fixture = ROOT / "tests/performance-rig-copy-fixture.py"
+    source_path = prefix + "/unbound-insert.blend"
+    execute(fixture, "make", project / original["path"], project / source_path)
+    source = admit(ref(source_path))
+    inspect_job = {"schemaVersion": "bubo-performance-blender-job/v1", "operation": "inspect", "root": str(project),
+                   "input": source, "outputDir": prefix + "/inspect-insert"}
+    execute("blender/performance.py", "--job", project / save(prefix + "/inspect-insert.json", inspect_job)["path"])
+    before = json.loads((project / prefix / "inspect-insert/inspection.json").read_bytes())
+    plan = {"schemaVersion": "bubo-performance-rig-preparation/v1", "source": source, "rigFingerprint": before["rigFingerprint"],
+            "mesh": "FixtureLowerTeeth", "armature": "SmithRig", "modifier": "ApprovedSkin", "bone": "Jaw",
+            "mask": "ReviewedInsert", "vertexCount": 3}
+    expires = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    grant = {"schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture", "purpose": "model-to-performance",
+             "scope": "rig-authoring", "source": source, "authorized": True, "expiresAt": expires}
+    rights = admit(save(prefix + "/insert-rights.json", grant), "rights")
+
+    def request(name, value, source_ref=source, authorization=rights):
+        specification = admit(save(prefix + f"/{name}-plan.json", value))
+        fingerprint = specification["sha256"]
+        review = {"kind": "rig-preparation", "human": False, "decision": "approved", "reviewer": "fixture-independent",
+                  "fingerprint": fingerprint, "reason": "Synthetic rig preparation fixture for the protected CLI.",
+                  "modelReview": {"schemaVersion": "hephaera-model-review/v1", "subject": "rig-preparation/" + fingerprint,
+                                  "summary": "Synthetic fixture.", "reviewer": {"id": "fixture-independent", "mode": "higher-effort",
+                                  "model": "fixture", "effort": "high"}, "workers": [{"id": "fixture-author", "model": "fixture",
+                                                                                       "effort": "medium"}], "verdict": "pass", "findings": []}}
+        reviewed = admit(save(prefix + f"/{name}-review.json", review), "review")
+        return {"source": source_ref, "blender": str(blender), "authorization": authorization, "rigPreparation": specification, "rigReview": reviewed}
+
+    original_staging = context["roots"]["staging"]
+    context["roots"]["staging"] = "rig-copy-staging"
+    try:
+        native = request("approved", plan)
+        wrong_review = request("other", {**plan, "mask": "UnreviewedMask"})["rigReview"]
+        invoke("prepare-rig-copy", **{**native, "rigReview": wrong_review}, expected="approve the exact rig preparation recipe")
+        assert not (project / "rig-copy-staging").exists()
+        assert not (project / context["roots"]["state"] / "manifest.json").exists()
+        result = invoke("prepare-rig-copy", **native)
+        assert result["stage"] == "rig-copy-verified" and result["rigFingerprint"] != before["rigFingerprint"]
+        for key in ("candidate", "inspection", "verification", "evidence"):
+            assert ref(result[key]["path"]) == result[key]
+        evidence = json.loads((project / result["evidence"]["path"]).read_bytes())
+        assert evidence["source"] == source and evidence["review"] == native["rigReview"] and evidence["plan"] == native["rigPreparation"]
+        assert evidence["hostContext"] == ref("context.json")
+        verification = json.loads((project / result["verification"]["path"]).read_bytes())
+        assert verification["freshImport"] and verification["vertices"] == 3
+        assert verification["maxRestError"] < .00001 and verification["maxPoseError"] < .00001 and verification["maxPoseTravel"] > .001
+        execute(fixture, "check", project / source_path, project / result["candidate"]["path"])
+        assert ref(source_path) == source and ref(original["path"]) == original
+        assert not (project / context["roots"]["state"] / "manifest.json").exists()
+
+        def check_failure(script, arguments, error):
+            failed = subprocess.run([str(blender), "--background", "--factory-startup", "--disable-autoexec", "--offline-mode",
+                                     "--python-exit-code", "1", "--python", str(script), "--", *map(str, arguments)],
+                                    cwd=project, capture_output=True, timeout=120)
+            assert failed.returncode and error in failed.stderr + failed.stdout, failed.stderr + failed.stdout
+
+        keep_historical_identity = ("tamper-edge", "tamper-nla", "tamper-group", "tamper-mode", "tamper-key-mute",
+                                    "tamper-key-pin", "tamper-slot", "tamper-equipment-render", "tamper-equipment-weights")
+        for mutation in ("tamper-action", "tamper-rotation", *keep_historical_identity):
+            tampered_path = prefix + f"/{mutation}.blend"
+            execute(fixture, mutation, project / result["candidate"]["path"], project / tampered_path)
+            tampered = ref(tampered_path)
+            if mutation in keep_historical_identity:
+                probe_job = {**inspect_job, "input": tampered, "outputDir": prefix + f"/{mutation}-legacy-inspection"}
+                execute("blender/performance.py", "--job", project / save(prefix + f"/{mutation}-legacy.json", probe_job)["path"])
+                historical = json.loads((project / probe_job["outputDir"] / "inspection.json").read_bytes())
+                assert historical["rigFingerprint"] == result["rigFingerprint"], mutation
+            tampered_job = {**inspect_job, "operation": "verify-rig-copy", "outputDir": prefix + f"/{mutation}-verification",
+                            "candidate": tampered, "rigPreparation": native["rigPreparation"]}
+            job = save(prefix + f"/{mutation}.json", tampered_job)
+            check_failure(ROOT / "resources/model-to-performance/blender/performance.py", ["--job", project / job["path"]],
+                          b"action and marker inventory")
+            assert not (project / tampered_job["outputDir"] / "verification.json").exists()
+            if mutation in ("tamper-rotation", "tamper-group"):
+                check_failure(fixture, ["check-rotation", project / source_path, project / tampered_path], b"Hammer world matrix changed")
+            if mutation == "tamper-mode":
+                check_failure(fixture, ["check", project / source_path, project / tampered_path], b"Rotation probe world matrix changed")
+            if mutation in ("tamper-key-mute", "tamper-key-pin"):
+                check_failure(fixture, ["check", project / source_path, project / tampered_path], b"Evaluated shape-key playback changed")
+            if mutation == "tamper-slot":
+                execute(fixture, "check-slots", project / source_path, project / tampered_path)
+                check_failure(fixture, ["check", project / source_path, project / tampered_path], b"Named slot playback changed")
+        def reject_native(arguments, message):
+            staging = project / "rig-copy-staging"
+            previous = set(staging.glob("rig-copy-*"))
+            invoke("prepare-rig-copy", **arguments, expected="Native")
+            [attempt] = set(staging.glob("rig-copy-*")) - previous
+            assert message in (attempt / "prepare-rig-copy.log").read_text(encoding="utf-8")
+            assert not (attempt / "completed.json").exists()
+
+        reject_native(request("unresolved", {**plan, "mask": "UnreviewedMask"}), "authored mask is missing")
+        conflicting_path = prefix + "/already-bound.blend"
+        (project / conflicting_path).write_bytes((project / result["candidate"]["path"]).read_bytes())
+        conflicting = admit(ref(conflicting_path))
+        conflicting_rights = admit(save(prefix + "/already-bound-rights.json", {**grant, "source": conflicting}), "rights")
+        reject_native(request("already-bound", {**plan, "source": conflicting, "rigFingerprint": result["rigFingerprint"]},
+                              conflicting, conflicting_rights), "deform binding already exists")
+        incompatible_sources = {
+            "constrain-head": "each of its ancestors must be unconstrained",
+            "parent-vertex-equipment": "cannot own vertex-parented attachments",
+            "segment-jaw": "requires a single-segment deform bone",
+            "mesh-driver": "cannot preserve mesh or armature datablock animation or drivers",
+            "armature-driver": "cannot preserve mesh or armature datablock animation or drivers",
+        }
+        for mutation, message in incompatible_sources.items():
+            path = prefix + f"/{mutation}-source.blend"
+            execute(fixture, mutation, project / source_path, project / path)
+            changed = admit(ref(path))
+            inspect_changed = {**inspect_job, "input": changed, "outputDir": prefix + f"/inspect-{mutation}"}
+            execute("blender/performance.py", "--job", project / save(prefix + f"/inspect-{mutation}.json", inspect_changed)["path"])
+            fingerprint = json.loads((project / inspect_changed["outputDir"] / "inspection.json").read_bytes())["rigFingerprint"]
+            current_rights = admit(save(prefix + f"/{mutation}-rights.json", {**grant, "source": changed}), "rights")
+            reject_native(request(mutation, {**plan, "source": changed, "rigFingerprint": fingerprint}, changed, current_rights), message)
+        assert len(list((project / "rig-copy-staging").glob("*/completed.json"))) == 1
+        print("PASS: protected editable rig copy binds a three-vertex insert to the jaw, preserves the original and hammer action, and rejects changed ancestry.")
+        print(f"Rig-copy fixture measurements in Blender units: rest error {verification['maxRestError']:.9g}, "
+              f"pose error {verification['maxPoseError']:.9g}, pose travel {verification['maxPoseTravel']:.9g}.")
+    finally:
+        context["roots"]["staging"] = original_staging
 
 
 if __name__ == "__main__":

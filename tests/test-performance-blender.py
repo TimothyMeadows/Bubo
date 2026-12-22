@@ -23,6 +23,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from performance_glb import (CLIP, axis_quaternion, compare_keyframes, encoded_times, quaternion_product, read_glb,
                              verify, write_glb)
+from rig_preparation import maximum_distance
 
 
 def fixture_curves(rig):
@@ -46,6 +47,16 @@ def fixture_curves(rig):
 
 
 class PortableVerification(unittest.TestCase):
+    def test_rig_copy_rejects_nonfinite_vertices_and_distances_after_a_finite_pair(self):
+        origin = [(0, 0, 0), (0, 0, 0)]
+        for invalid in ([(1, 0, 0), (float("nan"), 0, 0)], [(1, 0, 0), (float("inf"), 0, 0)]):
+            with self.assertRaisesRegex(ValueError, "nonfinite coordinates"):
+                maximum_distance(origin, invalid)
+            with self.assertRaisesRegex(ValueError, "nonfinite coordinates"):
+                maximum_distance(invalid, origin)
+        with self.assertRaisesRegex(ValueError, "nonfinite distance"):
+            maximum_distance([(1, 0, 0), (1e308, 0, 0)], [(0, 0, 0), (-1e308, 0, 0)])
+
     def setUp(self):
         self.curves = fixture_curves("0" * 64)
         self.curves["channels"] = [self.curves["channels"][0]]
