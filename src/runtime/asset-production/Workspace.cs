@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Bubo.Host;
@@ -59,7 +60,33 @@ public class Workspace(string root, HostExecutionContext? hostContext = null) : 
         }
         return Hash(absolutePath);
     }
-    public string HashProjectFile(string path) => Hash(Resolve(path));
+    public virtual string HashProjectFile(string path) => Hash(Resolve(path));
+    internal virtual (string Sha256, NativeFileCustody.FileStamp Stamp) HashClosedToolFile(
+        string path, long maximumBytes, CancellationToken cancellation)
+    {
+        using var stream = NativeFileCustody.OpenPhysicalReadFile(Resolve(path));
+        var stamp = NativeFileCustody.ReadFileStamp(stream.SafeFileHandle);
+        if (stamp.Size > maximumBytes)
+            throw new InvalidOperationException("The installed tool closure differs from its exact inventory or size bound.");
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(65_536);
+        try
+        {
+            for (long remaining = stamp.Size; remaining > 0;)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var count = stream.Read(buffer, 0, (int)Math.Min(remaining, buffer.Length));
+                if (count == 0) throw new InvalidOperationException("The installed tool member changed while hashing.");
+                hash.AppendData(buffer, 0, count);
+                remaining -= count;
+            }
+            cancellation.ThrowIfCancellationRequested();
+            if (NativeFileCustody.ReadFileStamp(stream.SafeFileHandle) != stamp)
+                throw new InvalidOperationException("The installed tool member changed while hashing.");
+            return (Convert.ToHexStringLower(hash.GetHashAndReset()), stamp);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
     public static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true, PropertyNameCaseInsensitive = true };
     public void Save<T>(string path, T value)
     {

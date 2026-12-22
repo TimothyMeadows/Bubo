@@ -3,11 +3,27 @@ using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
 
 if (args is ["gpu-guardian", "run", ..])
-    return await Audio2FaceOfflineGuardianFixture.ServeGuardian(args[2..]);
+    return await GnmDispatchFixtures.ServeClosureGuardian(args[2..]);
 if (Audio2FaceOfflineGuardianFixture.IsWorker)
     return Audio2FaceOfflineGuardianFixture.Worker(args);
 if (args is ["--gnm-process-fixture", var processMarker])
     return await GnmOwnedProcessFixture.Worker(processMarker);
+if (args is ["--gnm-closed-tool-fixture", var closedToolMarker])
+{
+    File.WriteAllText(closedToolMarker, "launched");
+    return 0;
+}
+if (args is ["-I", "-B", "-S", _, "3.12.1", _, _, _, var gnmRequest, var gnmTrack, var gnmEvidence, var gnmRequestSha]
+    && Path.GetFileName(gnmRequest) == "worker-request.json" && Path.GetFileName(gnmTrack) == "worker-track.json"
+    && Path.GetFileName(gnmEvidence) == "worker-evidence.json"
+    && (Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(gnmRequest))) == "production-owner"
+        || gnmRequest.Replace('\\', '/').Contains("/tasks/" + GnmDispatchFixtures.ReservedClosureTask + "/performance-inference/gnm/attempts/", StringComparison.Ordinal))
+    && Workspace.Hash(gnmRequest) == gnmRequestSha)
+{
+    File.WriteAllText(gnmTrack, "{\"fixture\":\"native owned\"}");
+    File.WriteAllText(gnmEvidence, "{}");
+    return 0;
+}
 if (args is ["--capture-process-fixture", var captureScenario])
     return await PreparedCaptureProcessFixtures.Worker(captureScenario);
 if (args is ["--gnm-child-fixture"])

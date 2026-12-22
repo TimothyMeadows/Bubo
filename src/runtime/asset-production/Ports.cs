@@ -45,6 +45,9 @@ public sealed record GpuProcessSpec(string Executable,string[] Arguments,string 
     public DateTimeOffset? AuthorityExpiresAt { get; init; }
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
     public GpuReferenceLimit[]? ReferenceLimits { get; init; }
+    // A registered interpreter must see the exact closed tree at native launch.
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+    public string? ClosedToolRoot { get; init; }
 }
 public sealed record GpuInputIdentity(string Path,string Sha256);
 public sealed record GpuReferenceLimit(string Path,string Kind,string Sha256,long MaximumBytes);

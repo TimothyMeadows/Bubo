@@ -93,11 +93,16 @@ public sealed partial class PerformanceService
         var workerRequestBytes = GnmProtectedRequest.Encode(workspace, request.Operation, source, producer);
         var expectedRequest = new FileIdentity(attempt + "/worker-request.json", PerformanceJson.Hash(workerRequestBytes));
         var input = new GnmNativeInput(attempt, request.Operation, selection, installation,
-            source with { Bindings = [.. source.Bindings] }, inputs.ToArray(), producer, workerRequestBytes);
+            source with { Bindings = [.. source.Bindings] }, inputs.ToArray(), producer, workerRequestBytes, expires);
         FileIdentity? reserved = null;
         var result = await gnm.Generate(input, token =>
         {
-            Fresh(token);
+            // The guardian verifies the complete context and installation on
+            // both sides of this short reservation handshake.
+            CurrentAuthority(token);
+            context.VerifyBoundedReference(selection.Authorization.Path, poses ? "rights" : "consent",
+                selection.Authorization.Sha256, 65_536, token);
+            context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, token);
             using var ownership = workspace.Lock(claims + "/claim.lock");
             CurrentAuthority(token);
             if (reserved is not null) throw new InvalidOperationException("This GNM attempt already has a reservation.");
