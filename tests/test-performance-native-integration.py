@@ -91,6 +91,9 @@ def require(condition, message):
         raise ValueError(message)
 
 
+QUALIFICATION_ERRORS = (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError, subprocess.SubprocessError)
+
+
 def digest(value, size=64):
     require(isinstance(value, str) and re.fullmatch("[0-9a-f]{" + str(size) + "}", value),
             "Expected an exact lowercase hexadecimal digest or revision.")
@@ -268,6 +271,24 @@ def prepare_dispatch(root, operation, request_path, context_path):
     return request, reference, context, context_ref
 
 
+def prepare_secondary_dispatch(root, operation, request_path, context_path, private_media):
+    protected_digests = {file_ref(ref)["sha256"] for ref in private_media}
+    protected_files = {path_stamp(project_path(root, ref["path"]))[:2] for ref in private_media}
+
+    def check(path, expected=None):
+        require(expected not in protected_digests and path_stamp(path)[:2] not in protected_files,
+                "A secondary qualification dispatch cannot include private provider media.")
+
+    for name in (request_path, context_path):
+        check(project_path(root, name))
+    dispatch = prepare_dispatch(root, operation, request_path, context_path)
+    for ref in dispatch[2]["references"]:
+        check(project_path(root, ref["path"]), digest(ref["sha256"]))
+    for tool in dispatch[2].get("tools", []):
+        check(Path(tool["path"]), digest(tool["sha256"]))
+    return dispatch
+
+
 def check_envelope(envelope, operation, dispatch):
     request, reference, _, context = dispatch
     expected = {"schemaVersion": "bubo-execution-result/v1", "apiVersion": 2, "workflow": WORKFLOW,
@@ -352,10 +373,12 @@ def check_track(track, kind, clock, expected_events, measured_ticks=None):
     return verified
 
 
-def tool_inventory(root, tool, inventory, roots, speech):
-    def key(name):
-        return "/".join(os.path.normcase(part) for part in project_parts(name))
+def inventory_key(name):
+    return "/".join(os.path.normcase(part) for part in project_parts(name))
 
+
+def tool_inventory(root, tool, inventory, roots, speech):
+    key = inventory_key
     def within(child, parent):
         return child == parent or child.startswith(parent + "/")
 
@@ -480,7 +503,7 @@ def provider_authority(root, case, selection, context, installation):
 
 
 def provider_inputs(root, case, selection, roots, *, rehash, context=None, check_dispatch=None, check_claim=None,
-                    retained_references=()):
+                    retained_references=(), authenticated=()):
     speech = case == "speech"
     require(not selection["installation"]["path"].lower().endswith(".wav"), "A WAV cannot be an installation descriptor.")
     if context is not None:
@@ -489,7 +512,7 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
                 "The installation descriptor and protected provider source need distinct paths.")
     if check_dispatch:
         check_dispatch()
-    tracked = {}
+    tracked = dict(authenticated)
 
     def track(name, identity):
         require(tracked.setdefault(name, identity) == identity,
@@ -502,7 +525,7 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         return provider_authority(root, case, selection, context, installation)
 
     grant, _ = verify_authority() if context is not None else (None, None)
-    source = selection if speech else document(root, selection["source"], 1_048_576)[0]
+    source = selection if speech else document(root, selection["source"], 1_048_576, observe=track)[0]
     def verify_private_read():
         if check_claim:
             check_claim(source)
@@ -562,6 +585,9 @@ def provider_inputs(root, case, selection, roots, *, rehash, context=None, check
         for item in typed:
             name = file_ref(item)["path"]
             track(name, path_stamp(project_path(root, name)))
+        for item in inventory:
+            name = file_ref(item)["path"]
+            track(name, before[inventory_key(name)])
 
     def recheck_references():
         for name, expected in tracked.items():
@@ -906,7 +932,12 @@ def qualify(options, report):
     if performance["schemaVersions"]["request"] != "bubo-performance-request/v1" or not available:
         raise NotRun("The pinned runtime does not advertise the selected native provider.")
     delivery = prepare_dispatch(root, options.case, options.request, options.context)
-    expectations, expectations_ref = document(root, options.expectations, 65_536)
+    authenticated = {}
+
+    def observe_authentication(name, identity):
+        authenticated[name] = identity
+
+    expectations, expectations_ref = document(root, options.expectations, 65_536, observe=observe_authentication)
     require(expectations["schemaVersion"] == EXPECTED and expectations["case"] == options.case
             and expectations["request"] == delivery[1] and expectations_ref not in (delivery[1], delivery[3]),
             "Supply separate independent expectations for the exact registered native request.")
@@ -923,7 +954,8 @@ def qualify(options, report):
     retained_claim = check_claim = None
     retained_references = ()
     if options.retained_report:
-        retained, retained_ref = document(root, {"path": options.retained_report, "sha256": options.retained_report_sha256})
+        retained, retained_ref = document(root, {"path": options.retained_report, "sha256": options.retained_report_sha256},
+                                         observe=observe_authentication)
         retained_references = (retained_ref, delivery[1], delivery[3], expectations_ref, *policies)
         require(retained["schemaVersion"] == REPORT and retained["case"] == options.case
                 and retained["runtimeBuildSha256"] == build_id and retained["revision"] == options.revision
@@ -941,7 +973,7 @@ def qualify(options, report):
     try:
         inputs, recheck_retained_inputs = provider_inputs(root, options.case, selection, delivery[2]["roots"],
             rehash=options.retained_report is not None, context=delivery[2], check_dispatch=check_dispatch, check_claim=check_claim,
-            retained_references=retained_references)
+            retained_references=retained_references, authenticated=authenticated.items())
     except FileNotFoundError as error:
         raise NotRun("A selected local provider, model, terms, authority or fixture input is unavailable: " + str(error.filename)) from error
     named_events(expectations["events"], clock_length(inputs[1]["clock"]), source=True)
@@ -961,15 +993,28 @@ def qualify(options, report):
             recheck_retained_inputs()
         else:
             check_dispatch()
+        for name, identity in authenticated.items():
+            require(path_stamp(project_path(root, name)) == identity,
+                    "Retained provider reference changed during qualification: " + name)
         for name, identity in consumed.items():
             require(path_stamp(project_path(root, name)) == identity, "Retained provider output changed during qualification: " + name)
 
     artifacts = check_provider(root, options.case, data, delivery, build_id, expectations, inputs, retained_claim, observe=observe_output)
-    close_evidence()
+    def report_native():
+        close_evidence()
+        report.update(revision=options.revision, catalogueSha256=options.catalogue, runtimeBuildSha256=build_id,
+                      expectations=expectations_ref, native={"status": native_state, "envelope": envelope, **artifacts})
 
+    if not options.package_request:
+        report_native()
+        return
+
+    close_evidence()
     accepted = {}
-    if options.package_request:
-        package_dispatch = prepare_dispatch(root, "verify-package", options.package_request, options.package_context)
+    captured = inputs[1].get("capture", {}) if options.case == "capture" else {}
+    private_media = [selection["wav"]] if speech else [captured[key] for key in ("original", "rgb", "timeline")] if captured else []
+    try:
+        package_dispatch = prepare_secondary_dispatch(root, "verify-package", options.package_request, options.package_context, private_media)
         baked = dispatch_cli(binary, root, "verify-package", package_dispatch)
         package, package_ref = check_package(root, baked["data"], package_dispatch, artifacts["track"], build_id)
         accepted["package"] = {"status": "verified", "reference": package_ref, "bakeReceipt": baked["data"]["bakeReceipt"]}
@@ -980,13 +1025,16 @@ def qualify(options, report):
             events = check_visible(root, observed, package, package_ref, artifacts["track"], expectations["visibleEvents"])
             accepted["visible"] = {"status": "supplied-evidence-checked", "reference": observed_ref, "matchedEvents": events}
         if options.timing_request:
-            timing_dispatch = prepare_dispatch(root, "contact-timing", options.timing_request, options.timing_context)
+            timing_dispatch = prepare_secondary_dispatch(root, "contact-timing", options.timing_request, options.timing_context, private_media)
             timing = dispatch_cli(binary, root, "contact-timing", timing_dispatch)
             contact = check_contact(root, timing["data"], timing_dispatch, package_ref, package, expectations["visibleEvents"])
             accepted["contactTiming"] = {"status": "measured", **contact}
-        close_evidence()
-    report.update(revision=options.revision, catalogueSha256=options.catalogue, runtimeBuildSha256=build_id,
-                  expectations=expectations_ref, native={"status": native_state, "envelope": envelope, **artifacts}, **accepted)
+    except QUALIFICATION_ERRORS:
+        report_native()
+        report.update(accepted)
+        raise
+    report_native()
+    report.update(accepted)
 
 
 def arguments():
@@ -1427,7 +1475,7 @@ class Fixtures(unittest.TestCase):
                 (root / rogue).unlink()
 
                 physical_inventory = tool_inventory
-                for ref in (selection["installation"], media, style):
+                for ref in (selection["installation"], media, style, expectations):
                     with self.subTest(changed_during_first_inventory=ref["path"]):
                         victim = root / ref["path"]
                         former = victim.read_bytes()
@@ -1492,9 +1540,10 @@ class Fixtures(unittest.TestCase):
                             else:
                                 victim.write_bytes(former)
 
-                for changed in ("installation", "authorization", "wav", "map", "claim", "media-policy"):
+                for changed in ("installation", "authorization", "wav", "map", "claim", "media-policy", "dependency", "track", "receipt", "callbacks"):
                     with self.subTest(changed_during_closing_inventory=changed):
-                        refs = {**selection, "claim": claim, "media-policy": media}
+                        refs = {**selection, "claim": claim, "media-policy": media, "dependency": dependency,
+                                "track": track, "receipt": evidence, "callbacks": callbacks}
                         victim = root / refs[changed]["path"]
                         former = victim.read_bytes()
                         times = victim.stat()
@@ -1523,7 +1572,7 @@ class Fixtures(unittest.TestCase):
                         try:
                             with mock.patch.object(sys.modules[__name__], "read_speech_callbacks", side_effect=observe_packet), \
                                     mock.patch.object(sys.modules[__name__], "tool_inventory", side_effect=observe_inventory), \
-                                    self.assertRaisesRegex(ValueError, "Retained provider reference changed during qualification"):
+                                    self.assertRaisesRegex(ValueError, "Retained provider (reference|output) changed during qualification"):
                                 qualify(options, denied)
                             self.assertEqual(consumed, [callbacks])
                             self.assertEqual(changed_after_scan, [victim])
@@ -1531,13 +1580,31 @@ class Fixtures(unittest.TestCase):
                         finally:
                             victim.write_bytes(former)
 
+                recipe = put("baked/recipe.json", {"sources": [{"track": track}]})
+                manifest = put("baked/manifest.json", {"recipe": recipe, "runtimeBuildSha256": build})
+                gltf = b'{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[]}]}'
+                gltf += b" " * (-len(gltf) % 4)
+                visual = struct.pack("<4sII I4s", b"glTF", 2, len(gltf) + 20, len(gltf), b"JSON") + gltf
+                authored_glb = put("baked/authoring/performance.glb", visual)
+                authored_bindings = put("baked/authoring/bindings.json", {"fixture": "actual exact package bytes"})
+                package_glb = put("baked/portable/performance.glb", (root / authored_glb["path"]).read_bytes())
+                package_bindings = put("baked/portable/bindings.json", (root / authored_bindings["path"]).read_bytes())
+                verification = put("baked/verification.json", {"schemaVersion": "bubo-performance-blender-verification/v1",
+                    "freshImport": True, "glb": authored_glb, "bindings": authored_bindings})
+                package = put("baked/portable/package.json", {"schemaVersion": "hephaera-performance-package/v1",
+                    "glb": dict(package_glb, path="performance.glb", bytes=len(visual)),
+                    "bindings": dict(package_bindings, path="bindings.json", bytes=(root / package_bindings["path"]).stat().st_size)})
+                bake = put("baked/bake-receipt.json", {"manifest": manifest, "verification": verification, "package": package,
+                    "authoredGlb": authored_glb, "authoredBindings": authored_bindings})
                 package_request = put("package-request.json", {"schemaVersion": "bubo-performance-request/v1",
-                    "requestId": "verify-fixture", "operation": "verify-package"})
+                    "requestId": "verify-fixture", "operation": "verify-package", "manifest": manifest, "bakeReceipt": bake})
                 package_context = put("package-context.json", {"schemaVersion": "bubo-host-context/v1",
-                    "projectRoot": str(root), "references": [dict(package_request, kind="input")]})
-                package = put("baked/package.json", {"fixture": "separate nativePackage validation seam"})
+                    "projectRoot": str(root), "references": [dict(ref, kind="input") for ref in (package_request, manifest, bake)]})
+                verified_data = {"stage": "baked", "valid": True, "manifest": manifest, "bakeReceipt": bake,
+                                 "verification": verification, "package": package}
                 package_argv = argv + ["--package-request", package_request["path"], "--package-context", package_context["path"]]
-                for changed in (None, selection["wav"], callbacks, track):
+                package_reader = check_package
+                for changed in (None, selection["wav"], callbacks, track, package_glb):
                     with self.subTest(changed_during_package_handoff=changed):
                         victim = root / changed["path"] if changed else None
                         former = victim.read_bytes() if victim else None
@@ -1546,13 +1613,16 @@ class Fixtures(unittest.TestCase):
 
                         def handoff(_root, _data, _dispatch, exact_track, _build):
                             self.assertEqual(exact_track, track)
-                            if victim:
+                            if changed == package_glb:
                                 victim.write_bytes(former + b" ")
                             handed_off.append(exact_track)
-                            return {}, package
+                            accepted_package = package_reader(_root, _data, _dispatch, exact_track, _build)
+                            if victim and changed != package_glb:
+                                victim.write_bytes(former + b" ")
+                            return accepted_package
 
                         def watch_late_reads(file, *args, **kwargs):
-                            if handed_off and victim and file == wav_path and "r" in args[0]:
+                            if handed_off and victim and file == wav_path and "r" in kwargs.get("mode", args[0] if args else "r"):
                                 closed_on.append(file)
                             return open_file(file, *args, **kwargs)
 
@@ -1560,13 +1630,16 @@ class Fixtures(unittest.TestCase):
                         try:
                             with mock.patch.object(sys, "argv", package_argv), redirect_stdout(output), \
                                     mock.patch.object(Path, "open", watch_late_reads), \
-                                    mock.patch.object(sys.modules[__name__], "dispatch_cli", return_value={"data": {"bakeReceipt": package}}), \
+                                    mock.patch.object(sys.modules[__name__], "dispatch_cli", return_value={"data": verified_data}), \
                                     mock.patch.object(sys.modules[__name__], "check_package", side_effect=handoff):
                                 self.assertEqual(main(), int(victim is not None))
                             final = json.loads(output.getvalue())
                             self.assertEqual(handed_off, [track])
                             self.assertEqual(closed_on, [])
-                            self.assertEqual(final["native"]["status"], "failed" if victim else "retained-evidence-checked")
+                            native_invalid = victim is not None and changed != package_glb
+                            self.assertEqual(final["native"]["status"], "failed" if native_invalid else "retained-evidence-checked")
+                            if native_invalid:
+                                self.assertEqual(final["native"], {"status": "failed"})
                             self.assertEqual(final["package"]["status"], "not-run" if victim else "verified")
                         finally:
                             if victim:
@@ -1871,7 +1944,8 @@ class Fixtures(unittest.TestCase):
                             file.write_bytes(baseline)
 
                 physical_inventory = tool_inventory
-                for ref in (source, context_ref, private["rgb"], private["timeline"], claim, media):
+                for ref in (source, context_ref, private["rgb"], private["timeline"], claim, media, model, track, receipt,
+                            worker_track, worker_request, observations):
                     with self.subTest(changed_after_capture_closing_inventory=ref["path"]):
                         file = root / ref["path"]
                         baseline = file.read_bytes()
@@ -1907,7 +1981,7 @@ class Fixtures(unittest.TestCase):
                             with mock.patch.object(Path, "open", observe_late_media), \
                                     mock.patch.object(sys.modules[__name__], "document", side_effect=observe_worker_request), \
                                     mock.patch.object(sys.modules[__name__], "tool_inventory", side_effect=observe_inventory), \
-                                    self.assertRaisesRegex(ValueError, "Retained provider reference changed during qualification"):
+                                    self.assertRaisesRegex(ValueError, "Retained provider (reference|output) changed during qualification"):
                                 qualify(options, denied)
                             self.assertEqual(consumed, [worker_request])
                             self.assertEqual(closing, [(file, times.st_mtime_ns)])
@@ -1964,9 +2038,12 @@ def main():
             raise NotRun("Select --case speech, poses or capture. No native provider was run.")
         qualify(options, report)
     except NotRun as error:
-        report["native"] = {"status": "not-run", "reason": str(error)}
+        if report["native"]["status"] == "not-run":
+            report["native"] = {"status": "not-run", "reason": str(error)}
+        else:
+            report["failure"] = str(error)
         status = 77
-    except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError, subprocess.SubprocessError) as error:
+    except QUALIFICATION_ERRORS as error:
         report["failure"] = str(error)
         if report["native"]["status"] == "not-run":
             report["native"] = {"status": "failed"}

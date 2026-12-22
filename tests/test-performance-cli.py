@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
@@ -104,7 +105,7 @@ def main():
             "permissions": {"promotion": False, "provisioning": False},
         }
 
-        def invoke(operation, *, expected=None, extra=(), raw=None, **kwargs):
+        def invoke(operation, *, expected=None, extra=(), raw=None, private_media=(), **kwargs):
             identity = save("inputs/request.json", dict(schemaVersion="bubo-performance-request/v1",
                                                         operation=operation, requestId="fixture-" + operation, **kwargs))
             if raw is not None:
@@ -112,6 +113,9 @@ def main():
                 identity = ref(identity["path"])
             admit(identity)
             host = save("context.json", dict(context, references=list(references.values())))
+            if private_media:
+                prepare_secondary = runpy.run_path(str(ROOT / "tests/test-performance-native-integration.py"))["prepare_secondary_dispatch"]
+                prepare_secondary(project, operation, identity["path"], host["path"], private_media)
             result = run("model-to-performance", operation, "--api-version", "2", "--root", str(project),
                          "--host-context", host["path"], "--request", identity["path"], *extra, expected=expected)
             if not expected:
@@ -545,6 +549,20 @@ def native_fixture(blender, project, context, references, admit, save, ref, invo
     invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle", expected="exact original bake receipt")
     assert baked == invoke("bake", **args, rigReview=accepted, bodyClip="ForgeIdle", bakeReceipt=saved_bake)
     assert baked == invoke("export", **exact_bake) == invoke("verify-package", **exact_bake) == invoke("validate", **exact_bake)
+    private = project / prefix / "synthetic-provider.wav"
+    payload = b"\0\0" * 2
+    private.write_bytes(struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(payload), b"WAVE", b"fmt ", 16,
+                                    1, 1, 24000, 48000, 2, 16, b"data", len(payload)) + payload)
+    private_ref = admit(ref(private.relative_to(project).as_posix()))
+    try:
+        invoke("verify-package", **exact_bake, private_media=(private_ref,))
+    except ValueError as error:
+        assert str(error) == "A secondary qualification dispatch cannot include private provider media."
+    else:
+        raise AssertionError("A protected provider WAV reached the native package verifier.")
+    references.pop(private_ref["path"])
+    assert invoke("verify-package", **exact_bake, private_media=(private_ref,)) == baked
+    print("PASS: the qualification handoff removes the overlapping synthetic WAV before the real native package verification.")
     composition = project / (state + "/composition")
     rig_receipt = project / prepared["rigReceipt"]["path"]
     closure = (composition / "curves.json", composition / "receipt.json", rig_receipt)
