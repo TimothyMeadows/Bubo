@@ -145,27 +145,6 @@ void retire_failed(Bundle& bundle) {
     bundle.reset(); // Retire SDK owners while callback and source memory still exist.
 }
 
-void write_results(const std::filesystem::path& path, const PcmAudio& audio, std::uint32_t numerator,
-    std::uint32_t denominator, const std::vector<NamedWeight>& names, const std::vector<Frame>& frames) {
-    require(!std::filesystem::exists(path), "Result destination must be fresh");
-    auto pending = path;
-    pending += ".pending";
-    require(!std::filesystem::exists(pending), "Interrupted output already exists");
-    std::ofstream output(pending, std::ios::binary);
-    output.exceptions(std::ios::failbit | std::ios::badbit);
-    output.write("BUBOA2F1", 8);
-    write(output, audio.rate);
-    write(output, numerator);
-    write(output, denominator);
-    write(output, static_cast<std::uint32_t>(audio.samples.size()));
-    write(output, static_cast<std::uint32_t>(names.size()));
-    write(output, static_cast<std::uint32_t>(frames.size()));
-    write_names(output, names);
-    for (const auto& frame : frames) write_frame(output, frame);
-    output.close();
-    std::filesystem::rename(pending, path);
-}
-
 void run_offline(const char* model, const char* pcm, const char* result, std::optional<std::string_view> expected) {
     const auto audio = read_audio(pcm, expected);
     Collector collector;
@@ -197,7 +176,8 @@ void run_offline(const char* model, const char* pcm, const char* result, std::op
         check(executor.Wait(0), "Drain host callbacks");
         check(bundle->GetCudaStream().Synchronize(), "Drain CUDA stream");
         require(!collector.failed && collector.frames.size() == frameCount, "Missing or invalid blendshape callback results");
-        write_results(result, audio, session.numerator, session.denominator, session.names, collector.frames);
+        write_offline_packet(result, audio.rate, static_cast<std::uint32_t>(audio.samples.size()),
+            session.numerator, session.denominator, session.names, collector.frames);
     } catch (...) {
         retire_failed(bundle);
         throw;

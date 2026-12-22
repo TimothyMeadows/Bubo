@@ -10,9 +10,10 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <ostream>
 #include <span>
-#include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -30,7 +31,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #else
-#error "Audio2Face stream packet publication requires Windows or Linux"
+#error "Audio2Face packet publication requires Windows or Linux"
 #endif
 
 namespace bubo_audio2face {
@@ -82,7 +83,7 @@ inline std::FILE* create_pending(const std::filesystem::path& path) {
     const auto descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 #endif
     if (descriptor == -1)
-        throw std::system_error(errno, std::generic_category(), "Unable to exclusively create pending streaming packet");
+        throw std::system_error(errno, std::generic_category(), "Unable to exclusively create pending Audio2Face packet");
 #ifdef _WIN32
     if (auto* file = _fdopen(descriptor, "wb")) return file;
     const auto error = errno;
@@ -92,36 +93,70 @@ inline std::FILE* create_pending(const std::filesystem::path& path) {
     const auto error = errno;
     ::close(descriptor);
 #endif
-    throw std::system_error(error, std::generic_category(), "Unable to own pending streaming packet");
+    throw std::system_error(error, std::generic_category(), "Unable to own pending Audio2Face packet");
 }
 
 inline void publish_closed(const std::filesystem::path& pending, const std::filesystem::path& path) {
 #ifdef _WIN32
     if (!::MoveFileExW(pending.c_str(), path.c_str(), 0))
         throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
-            "Unable to publish closed streaming packet without replacement");
+            "Unable to publish closed Audio2Face packet without replacement");
 #else
     if (::syscall(SYS_renameat2, AT_FDCWD, pending.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE) != 0)
         throw std::system_error(errno, std::generic_category(),
-            "Unable to publish closed streaming packet without replacement");
+            "Unable to publish closed Audio2Face packet without replacement");
 #endif
 }
+
+// Keep the offline take on the same buffered descriptor from exclusive creation until close.
+class PacketBuffer final : public std::streambuf {
+public:
+    explicit PacketBuffer(std::FILE* file) : file_(file) {}
+
+private:
+    std::streamsize xsputn(const char* bytes, std::streamsize length) override {
+        return static_cast<std::streamsize>(std::fwrite(bytes, 1, static_cast<std::size_t>(length), file_));
+    }
+
+    int_type overflow(int_type character) override {
+        if (traits_type::eq_int_type(character, traits_type::eof())) return traits_type::not_eof(character);
+        return std::fputc(traits_type::to_char_type(character), file_) == EOF ? traits_type::eof() : character;
+    }
+
+    int sync() override { return std::fflush(file_); }
+    std::FILE* file_;
+};
 
 template <typename WritePacket> void publish(const std::filesystem::path& path, WritePacket writePacket) {
     auto pending = path;
     pending += ".pending";
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file(create_pending(pending), std::fclose);
-    std::ostringstream output(std::ios::binary);
-    output.exceptions(std::ios::failbit | std::ios::badbit);
-    writePacket(output);
-    const auto bytes = output.view();
-    if (std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size())
-        throw std::system_error(errno, std::generic_category(), "Unable to write pending streaming packet");
+    {
+        PacketBuffer buffer(file.get());
+        std::ostream output(&buffer);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        writePacket(output);
+    }
     if (std::fclose(file.release()) != 0)
-        throw std::system_error(errno, std::generic_category(), "Unable to close pending streaming packet");
+        throw std::system_error(errno, std::generic_category(), "Unable to close pending Audio2Face packet");
     publish_closed(pending, path);
 }
 } // namespace stream_packet_files
+
+inline void write_offline_packet(const std::filesystem::path& path, std::uint32_t rate, std::uint32_t samples,
+    std::uint32_t numerator, std::uint32_t denominator, std::span<const NamedWeight> names, std::span<const Frame> frames) {
+    stream_packet_files::publish(path, [&](std::ostream& output) {
+        output.write("BUBOA2F1", 8);
+        write(output, rate);
+        write(output, numerator);
+        write(output, denominator);
+        write(output, samples);
+        write(output, static_cast<std::uint32_t>(names.size()));
+        write(output, static_cast<std::uint32_t>(frames.size()));
+        write_names(output, names);
+        for (const auto& frame : frames) write_frame(output, frame);
+    });
+}
 
 // The caller owns the parent attempt. This writer exclusively creates its result directory,
 // publishes only closed packets, and leaves incomplete files available for diagnosis.

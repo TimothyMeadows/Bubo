@@ -23,7 +23,7 @@ void expect_bytes(const std::filesystem::path& path, const std::string& expected
     std::ifstream input(path, std::ios::binary);
     require(static_cast<bool>(input), "Expected published packet");
     const std::string bytes {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    require(bytes == expected, "Streaming packet bytes do not match the private protocol");
+    require(bytes == expected, "Audio2Face packet bytes do not match the private protocol");
 }
 
 void expect_packet(const std::filesystem::path& path, const std::string& expected) {
@@ -42,33 +42,34 @@ template<typename Action> void reject(Action action, std::string_view expected =
     throw std::runtime_error("Unexpectedly accepted invalid streaming operation");
 }
 
+void write_fixture_bytes(const std::filesystem::path& file, const std::string& bytes) {
+    std::ofstream output(file, std::ios::binary);
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output.write(bytes.data(), bytes.size());
+    output.close();
+}
+
 void test_publish_collisions(const std::filesystem::path& root) {
     const auto path = root / "collision.bin";
     const auto pending = root / "collision.bin.pending";
-    const auto sentinel = [](const std::filesystem::path& file, const std::string& bytes) {
-        std::ofstream output(file, std::ios::binary);
-        output.exceptions(std::ios::failbit | std::ios::badbit);
-        output.write(bytes.data(), bytes.size());
-        output.close();
-    };
     reject([&] {
         stream_packet_files::publish(path, [&](std::ostream& output) {
             require(std::filesystem::is_regular_file(pending) && !std::filesystem::exists(path),
                 "Collision must happen after exclusive pending creation and before the final name exists");
-            sentinel(path, "competing closed packet");
+            write_fixture_bytes(path, "competing closed packet");
             output << "late work";
         });
-    }, "Unable to publish closed streaming packet without replacement");
+    }, "Unable to publish closed Audio2Face packet without replacement");
     expect_bytes(path, "competing closed packet");
     expect_bytes(pending, "late work");
 
     const auto second = root / "already-pending.bin";
     const auto secondPending = root / "already-pending.bin.pending";
-    sentinel(secondPending, "other writer's pending packet");
+    write_fixture_bytes(secondPending, "other writer's pending packet");
     bool encoded = false;
     reject([&] {
         stream_packet_files::publish(second, [&](std::ostream&) { encoded = true; });
-    }, "Unable to exclusively create pending streaming packet");
+    }, "Unable to exclusively create pending Audio2Face packet");
     require(!encoded && !std::filesystem::exists(second), "A pending collision must stop before encoding");
     expect_bytes(secondPending, "other writer's pending packet");
 }
@@ -85,6 +86,39 @@ std::string expected_batch(std::uint32_t sequence, std::uint32_t accepted, std::
         append_le(bytes, 0xbe800000u); // -0.25
     }
     return bytes;
+}
+
+void test_offline_packet(const std::filesystem::path& root) {
+    constexpr std::uint32_t rate = 8000, samples = 400;
+    const std::array names {NamedWeight{0, "mouth"}, NamedWeight{1, "tip\xc3\xa9"}};
+    const std::array frames {Frame{-133, 0, {.5f, -.25f}}, Frame{0, 133, {.5f, -.25f}},
+        Frame{133, 266, {.5f, -.25f}}, Frame{266, 400, {.5f, -.25f}}};
+    std::string expected = "BUBOA2F1";
+    for (const auto word : {rate, 60u, 1u, samples, 2u, 4u}) append_le(expected, word);
+    expected.append("\0\5mouth\1\5tip\xc3\xa9", 14);
+    constexpr std::size_t batchHeader = 20;
+    expected.append(expected_batch(0, samples, frames).substr(batchHeader));
+    const auto run = [&](const std::filesystem::path& path) {
+        write_offline_packet(path, rate, samples, 60, 1, names, frames);
+    };
+
+    const auto regular = root / "offline.bin";
+    run(regular);
+    expect_packet(regular, expected);
+
+    const auto foreignFinal = root / "offline-existing-final.bin";
+    const auto retained = root / "offline-existing-final.bin.pending";
+    write_fixture_bytes(foreignFinal, "another writer's final offline packet");
+    reject([&] { run(foreignFinal); }, "Unable to publish closed Audio2Face packet without replacement");
+    expect_bytes(foreignFinal, "another writer's final offline packet");
+    expect_bytes(retained, expected);
+
+    const auto absentFinal = root / "offline-existing-pending.bin";
+    const auto foreignPending = root / "offline-existing-pending.bin.pending";
+    write_fixture_bytes(foreignPending, "another writer's pending offline packet");
+    reject([&] { run(absentFinal); }, "Unable to exclusively create pending Audio2Face packet");
+    require(!std::filesystem::exists(absentFinal), "An offline pending collision published a final packet");
+    expect_bytes(foreignPending, "another writer's pending offline packet");
 }
 
 void test_packets(const std::filesystem::path& root) {
@@ -157,8 +191,9 @@ int main(int argc, char** argv) {
         const std::filesystem::path root(argv[1]);
         require(std::filesystem::create_directory(root), "Test output must be fresh");
         test_publish_collisions(root);
+        test_offline_packet(root);
         test_packets(root);
-        std::cout << "Audio2Face stream packet tests passed without an SDK or models.\n";
+        std::cout << "Audio2Face offline and streaming packet tests passed without an SDK or models.\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
