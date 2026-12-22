@@ -95,10 +95,11 @@ def main():
                            "width": 4, "height": 8, "timebase": timebase, "origin": "0", "offset": "0",
                            "clock": clock, "mirrored": False, "frames": [rows[2], rows[0], rows[1]]}
         selection = write("input/selection.json", selection_value)
+        future = datetime.now(timezone.utc) + timedelta(minutes=15)
         consent = {"schemaVersion": "bubo-performance-capture-preparation-consent/v1", "task": "fixture",
                    "purpose": "model-to-performance", "scope": "prepare-gnm-capture", "original": clip,
                    "selection": selection, "performer": "synthetic-selection", "decoderSha256": binary_hash,
-                   "expiresAt": (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat(), "authorized": True}
+                   "expiresAt": future.astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat(), "authorized": True}
         if validate_schema is not None:
             validate_schema(selection_value)
             validate_schema(consent)
@@ -135,6 +136,16 @@ def main():
         run, rejected = invoke("wrong-decoder", dict(consent, decoderSha256="0" * 64))
         assert run.returncode and "consent must authorize" in rejected["error"], rejected
         assert not (root / state / "attempts").exists()
+        for case, expiry in (("offset-free", future.replace(tzinfo=None).isoformat()), ("date-only", future.date().isoformat())):
+            run, rejected = invoke(case, dict(consent, expiresAt=expiry))
+            assert run.returncode and "explicit UTC designator or numeric offset" in rejected["error"], rejected
+            assert not (root / state / "attempts").exists(), "Ambiguous consent expiry reached decoder reservation"
+        expired = datetime.now(timezone.utc) - timedelta(minutes=1)
+        for offset in (0, -8):
+            expiry = expired.astimezone(timezone(timedelta(hours=offset))).isoformat()
+            run, rejected = invoke(f"expired-{abs(offset)}", dict(consent, expiresAt=expiry))
+            assert run.returncode and "consent expired" in rejected["error"], rejected
+            assert not (root / state / "attempts").exists(), "Expired consent reached decoder reservation"
         for fields in (("frames", 2, "roi"), ("videoStream",), ("mirrored",), ("timebase",),
                        ("timebase", "numerator"), ("timebase", "denominator"), ("origin",), ("offset",),
                        ("clock",), ("clock", "rate"), ("clock", "length")):

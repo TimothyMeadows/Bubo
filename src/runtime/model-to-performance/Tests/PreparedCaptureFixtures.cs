@@ -17,6 +17,7 @@ internal static class PreparedCaptureFixtures
             && requestType.GetMethod("Deconstruct", originalConstructor.GetParameters()
                 .Select(parameter => parameter.ParameterType.MakeByRefType()).ToArray()) is not null,
             "prepare-capture preserves the original performance request constructor and deconstruction");
+        CheckConsentExpiry(check, reject);
         var baseRoot = Path.GetFullPath(".bubo/test-temp");
         Directory.CreateDirectory(baseRoot);
         var root = Path.Combine(baseRoot, "prepared-capture-" + Guid.NewGuid().ToString("N"));
@@ -105,6 +106,30 @@ internal static class PreparedCaptureFixtures
         {
             if (Path.GetDirectoryName(Path.GetFullPath(root)) == baseRoot) Directory.Delete(root, recursive: true);
         }
+    }
+
+    static void CheckConsentExpiry(Action<bool, string> check, Action<Action, string> reject)
+    {
+        var digest = new string('a', 64);
+        CapturePreparationAuthorization Decode(string expiresAt) => PerformanceJson.Decode<CapturePreparationAuthorization>(
+            PerformanceJson.Encode(new
+            {
+                schemaVersion = PerformanceService.CaptureConsentSchema, task = "fixture", purpose = "model-to-performance",
+                scope = "prepare-gnm-capture", original = new FileIdentity("input/clip.mov", digest),
+                selection = new FileIdentity("input/selection.json", digest), performer = "synthetic", decoderSha256 = digest,
+                expiresAt, authorized = true
+            }));
+
+        foreach (var invalid in new[] { "2026-12-21", "2026-12-21T22:00:00", "2026-12-21T22:00:00.125", "2026-12-21T22:00Z" })
+            reject(() => Decode(invalid), "capture consent rejects an expiry missing a clock component or explicit offset");
+
+        var utc = Decode("2026-12-21T22:00:00.125Z");
+        var east = Decode("2026-12-22T03:30:00.125+05:30");
+        var west = Decode("2026-12-21T14:00:00.125-08:00");
+        check(utc.ExpiresAt == east.ExpiresAt && utc.ExpiresAt == west.ExpiresAt,
+            "capture consent normalizes explicit UTC, positive and negative offsets to the same instant");
+        check(PerformanceJson.Decode<CapturePreparationAuthorization>(PerformanceJson.Encode(east)).ExpiresAt == utc.ExpiresAt,
+            "a typed capture consent expiry round trip preserves its authorized instant");
     }
 
     static void CompletionOwnership(string root, Action<bool, string> check)

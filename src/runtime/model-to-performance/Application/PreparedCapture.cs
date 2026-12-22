@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
@@ -12,7 +13,26 @@ namespace Bubo.Performance.Application;
 public sealed record PrepareCaptureRequest(FileIdentity Original, FileIdentity Selection, FileIdentity Authorization, string Ffmpeg);
 
 internal sealed record CapturePreparationAuthorization(string SchemaVersion, string Task, string Purpose, string Scope,
-    FileIdentity Original, FileIdentity Selection, string Performer, string DecoderSha256, DateTimeOffset ExpiresAt, bool Authorized);
+    FileIdentity Original, FileIdentity Selection, string Performer, string DecoderSha256,
+    [property: JsonConverter(typeof(CaptureConsentExpiryConverter))] DateTimeOffset ExpiresAt, bool Authorized);
+
+internal sealed class CaptureConsentExpiryConverter : JsonConverter<DateTimeOffset>
+{
+    public override DateTimeOffset Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var timestamp = reader.TokenType == JsonTokenType.String ? reader.GetString() : null;
+        // System.Text.Json accepts offset-free values as local time. A consent grant must identify one instant.
+        var hasZone = timestamp?.EndsWith('Z') == true
+            || timestamp is { Length: >= 25 } && (timestamp[^6] is '+' or '-') && timestamp[^3] == ':';
+        if (timestamp is not { Length: >= 20 } || timestamp[10] != 'T' || timestamp[16] != ':'
+            || !hasZone || !reader.TryGetDateTimeOffset(out var expiry))
+            throw new JsonException("Capture consent expiry requires an explicit UTC designator or numeric offset.");
+        return expiry;
+    }
+
+    public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value);
+}
 
 internal sealed record CaptureTimeBase(int Numerator, int Denominator);
 internal sealed record CapturePreparationFrame(Tick Pts, string Shot,
