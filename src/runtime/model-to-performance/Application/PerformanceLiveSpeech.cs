@@ -57,7 +57,7 @@ public sealed partial class PerformanceService
             TimeProvider? time, CancellationToken token)
         {
             endpointRegistration = token.Register(retirement.Cancel);
-            var admitted = AdmitLiveSpeech(exactOpen, requestId, retirement.Token);
+            var admitted = AdmitLiveSpeech(request, exactOpen, requestId, retirement.Token);
             verifyReservation = required => required ? admitted.Speech.VerifyClaim() : admitted.Speech.VerifyIssuedClaim();
             var input = admitted.Speech.Input with { LaunchDeadline = admitted.ExpiresAt };
             workerAttempt = input.Attempt;
@@ -170,7 +170,7 @@ public sealed partial class PerformanceService
             open.Ticket, progress, evidence = evidence!, qualified = false };
     }
 
-    AdmittedLiveSpeech AdmitLiveSpeech(FileIdentity openReference, string requestId, CancellationToken cancellation)
+    AdmittedLiveSpeech AdmitLiveSpeech(FileIdentity requestReference, FileIdentity openReference, string requestId, CancellationToken cancellation)
     {
         var open = Registered<Audio2FaceLiveOpen>(openReference, "input", 65_536, cancellation: cancellation);
         if (open.SchemaVersion != Audio2FaceLiveSchema || !open.OptIn)
@@ -192,7 +192,8 @@ public sealed partial class PerformanceService
             if (admission.ExpiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
         }
-        var admitted = AdmitSpeech(open.Speech, requestId, cancellation, VerifyLiveDecision, open.Admission);
+        var dispatch = new SpeechDispatchMetadata(requestReference, openReference, open.Rig);
+        var admitted = AdmitSpeech(open.Speech, requestId, dispatch, cancellation, VerifyLiveDecision, open.Admission);
         var rig = Registered<Rig>(open.Rig, "input", 1_048_576, cancellation: cancellation);
         var rigChannels = Mixer.ValidateRig(rig);
         var bindings = admitted.Input.Mapping.Bindings.OrderBy(binding => binding.Channel, StringComparer.Ordinal).ToArray();

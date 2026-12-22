@@ -8,7 +8,7 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 internal static class SpeechMetadataCapFixtures
 {
     const string HostPath = "inputs/context.json";
-    static readonly string[] Roles = ["installation", "map", "authorization", "terms"];
+    static readonly string[] CommonRoles = ["dispatch", "installation", "map", "authorization", "terms"];
 
     internal static async Task Run(Action<bool, string> check, string? cli)
     {
@@ -23,7 +23,8 @@ internal static class SpeechMetadataCapFixtures
                 Stream Observe(string path) => path == selected ? new ObservedMetadata(path, () => reads++) : File.OpenRead(path);
                 var current = PerformanceAudioContext.Load(valid.Root, HostPath, operation, valid.Dispatch.Path,
                     _ => throw new InvalidOperationException("A metadata check may never open the protected WAV."), Observe, default);
-                foreach (var role in Roles)
+                var roles = operation == "stream" ? CommonRoles.Concat(["open", "live", "rig"]) : CommonRoles;
+                foreach (var role in roles)
                 {
                     var item = valid.Metadata[role];
                     selected = Path.GetFullPath(item.Identity.Path, valid.Root);
@@ -197,19 +198,19 @@ internal static class SpeechMetadataCapFixtures
         var speech = new SpeechRequest(wav, authorization, installation, terms, map, new Clock(16_000, new Tick(20)), new Tick(0), new Tick(20));
         FileIdentity dispatch;
         if (operation == "speech")
-            dispatch = Save("dispatch", "input", new PerformanceRequest("bubo-performance-request/v1", task, operation, Speech: speech));
+            dispatch = Save("dispatch", "input", new PerformanceRequest("bubo-performance-request/v1", task, operation, Speech: speech), 65_536);
         else
         {
             var rig = Save("rig", "input", new Rig("bubo-face-rig/v1", new string('b', 64),
-                [new("jaw", "articulation", new("shapeKeyWeight", "Face", "Jaw"), 0, 0, 1)]));
+                [new("jaw", "articulation", new("shapeKeyWeight", "Face", "Jaw"), 0, 0, 1)]), 1_048_576);
             var admission = Save("live", "rights", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", task,
-                "model-to-performance-audio2face-live", true, expires, speech, rig));
+                "model-to-performance-audio2face-live", true, expires, speech, rig), 65_536);
             var limits = new LivePerformanceLimits(16_000, 1, 64, 4, 4, 2, 2, 1, 2, 40,
                 TimeSpan.FromSeconds(10), LiveUnderrun.HoldThenRelease);
             var open = Save("open", "input", new Audio2FaceLiveOpen("bubo-audio2face-live-open/v1", true,
-                new(Guid.NewGuid(), 1), speech, rig, admission, limits));
+                new(Guid.NewGuid(), 1), speech, rig, admission, limits), 65_536);
             dispatch = Save("dispatch", "input", new PerformanceRequest("bubo-performance-request/v1", task, operation,
-                Stream: new BufferedStreamRequest(true, open, BufferedPerformancePipe.CreateEndpoint()) { Profile = "audio2face-3d-regression" }));
+                Stream: new BufferedStreamRequest(true, open, BufferedPerformancePipe.CreateEndpoint()) { Profile = "audio2face-3d-regression" }), 65_536);
         }
         File.WriteAllBytes(Path.GetFullPath(HostPath, root), PerformanceJson.Encode(new
         {

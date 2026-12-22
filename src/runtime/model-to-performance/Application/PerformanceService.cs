@@ -154,7 +154,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             "setup" or "provision" when request.Value.Registration is not null =>
                 RegisterInstallation(request.Value, request.Identity, execute, cancellation),
             "doctor" or "setup" => Diagnostics(operation),
-            "speech" => await GenerateSpeech(request.Value, cancellation),
+            "speech" => await GenerateSpeech(request.Value, request.Identity, cancellation),
             "poses" or "capture" => await GenerateGnm(request.Value, cancellation),
             "prepare-capture" => await PrepareCapture(request.Value, request.Identity, cancellation),
             "prepare-rig-copy" => await PrepareRigCopy(request.Value, request.Identity, cancellation),

@@ -394,7 +394,7 @@ internal static class GnmDispatchFixtures
     static async Task TestReceiptPublication(string root, Action<bool, string> check)
     {
         foreach (var (scenario, seed) in new[] { ("complete-receipt", "280"), (ProviderReceiptFixture.Incomplete, "281"),
-            (ProviderReceiptFixture.UnavailableClaim, "282") })
+            (ProviderReceiptFixture.UnavailableClaim, "282"), (ProviderReceiptFixture.ClaimChangesOnReceiptRead, "283") })
         {
             var source = Write(root, "inputs/gnm-" + scenario + ".json",
                 new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = seed }));
@@ -409,28 +409,32 @@ internal static class GnmDispatchFixtures
             }
             PerformanceExecution<object>? output = null;
             var refused = false;
+            var changedClaim = scenario == ProviderReceiptFixture.ClaimChangesOnReceiptRead;
             try { output = await Dispatch(root, "gnm-" + scenario, source, worker, openFile: Open); }
             catch (InvalidOperationException error) when (scenario == ProviderReceiptFixture.Incomplete
                 && error.Message.Contains("Performance input byte budget exceeded", StringComparison.Ordinal)) { refused = true; }
+            catch (InvalidOperationException error) when (changedClaim
+                && error.Message.Contains("Performance reference digest changed:", StringComparison.Ordinal)) { refused = true; }
             catch (IOException error) when (scenario == ProviderReceiptFixture.UnavailableClaim
                 && error.Message == ProviderReceiptFixture.ClaimFailure) { refused = true; }
             var attempt = AttemptDirectory()!;
             var published = Path.Combine(attempt, "receipt.json");
             var charges = ClaimFiles(root, "gnm-head", source);
             check(worker.Launches == 1 && receiptFixture.PendingReads == 1 && originalClaim is not null && charges.Length == 1
-                && Workspace.Hash(charges[0]) == originalClaim, "GNM reads the staged receipt and preserves the exact charge: " + scenario);
+                && (Workspace.Hash(charges[0]) != originalClaim) == changedClaim,
+                "GNM reads the staged receipt and retains its charged attempt: " + scenario);
             if (output is not null && scenario == "complete-receipt")
             {
                 using var payload = JsonDocument.Parse(JsonSerializer.SerializeToUtf8Bytes(output.Data, Workspace.Json));
                 var evidence = payload.RootElement.GetProperty("evidence").Deserialize<FileIdentity>(Workspace.Json)!;
-                check(receiptFixture.PublishedReads == 1 && receiptFixture.PublishedClaimReads == 1
+                check(receiptFixture.PublishedReads == 1 && receiptFixture.PublishedClaimReads == 2
                     && Workspace.Hash(published) == evidence.Sha256 && payload.RootElement.EnumerateObject().Count() == 5,
                     "GNM verifies the final receipt and charge before returning the existing host result");
             }
             else
             {
                 check(refused && output is null && !File.Exists(published) && File.Exists(Path.Combine(attempt, "receipt.pending.json"))
-                    && receiptFixture.PublishedClaimReads == (scenario == ProviderReceiptFixture.UnavailableClaim ? 1 : 0),
+                    && receiptFixture.PublishedClaimReads == (changedClaim ? 2 : scenario == ProviderReceiptFixture.UnavailableClaim ? 1 : 0),
                     "GNM keeps incomplete publication private and preserves the original validation failure: " + scenario);
             }
         }

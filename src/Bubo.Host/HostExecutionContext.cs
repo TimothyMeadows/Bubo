@@ -669,7 +669,7 @@ public sealed class HostExecutionContext
     {
         var open = verification?.OpenContextFile;
         using var stream = open is null ? File.OpenRead(path) : open(path);
-        if (open is not null) verification!.VerifyOpenedFile?.Invoke(path, stream);
+        verification?.VerifyOpenedFile?.Invoke(path, stream);
         var initialLength = stream.Length;
         if (initialLength is < 2 or > MaximumContextBytes)
             throw Invalid("Host context is missing or exceeds the 8 MiB JSON bound");

@@ -12,11 +12,14 @@ public sealed record SpeechInstallation(string SchemaVersion, string SdkRevision
 public sealed record SpeechTerms(string SchemaVersion, string Task, string Purpose, FileIdentity Installation,
     string ModelId, DateTimeOffset ExpiresAt, bool Authorized, int MaximumAttempts);
 
+public sealed record SpeechDispatchMetadata(FileIdentity Request, FileIdentity? LiveOpen = null, FileIdentity? LiveRig = null);
+
 public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Installation, FileIdentity InstallationRef,
     FileIdentity Terms, FileIdentity Wav, FileIdentity Authorization, FileIdentity Map, Audio2FaceMap Mapping,
     Clock Clock, Tick PlayableStart, Tick PlayableEnd, int MaximumAttempts)
 {
     public FileIdentity? LiveAdmission { get; init; }
+    public SpeechDispatchMetadata? DispatchMetadata { get; init; }
     public DateTimeOffset? LaunchDeadline { get; init; }
 
     public SpeechNativeInput BindRegisteredSelection(Workspace workspace, CancellationToken cancellation)

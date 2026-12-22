@@ -15,10 +15,10 @@ public sealed partial class PerformanceService
             ?? throw new InvalidOperationException("Audio2Face output requires the original attempt reservation.");
     }
 
-    async Task<object> GenerateSpeech(PerformanceRequest request, CancellationToken cancellation)
+    async Task<object> GenerateSpeech(PerformanceRequest request, FileIdentity requestReference, CancellationToken cancellation)
     {
         var selection = request.Speech!;
-        var admitted = AdmitSpeech(selection, request.RequestId, cancellation);
+        var admitted = AdmitSpeech(selection, request.RequestId, new SpeechDispatchMetadata(requestReference), cancellation);
         var input = admitted.Input;
         var projection = await speech.Generate(input, () => admitted.VerifyPlaybackAuthority(cancellation), admitted.Reserve, cancellation);
         admitted.Revalidate(cancellation);
@@ -54,6 +54,7 @@ public sealed partial class PerformanceService
         {
             verifyAuthorityAndClaim();
             _ = PerformanceJson.Load<JsonObject>(workspace, published, maximumReceiptBytes, cancellation: cancellation);
+            verifyAuthorityAndClaim();
             return published;
         }
         catch (Exception failure)
@@ -73,7 +74,7 @@ public sealed partial class PerformanceService
         }
     }
 
-    AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation,
+    AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, SpeechDispatchMetadata dispatch, CancellationToken cancellation,
         Action<CancellationToken>? verifyAdditionalAuthority = null, FileIdentity? liveAdmission = null)
     {
         PerformanceAudioContext.RequireLocalSpeechContext(context);
@@ -89,7 +90,8 @@ public sealed partial class PerformanceService
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144, cancellation: cancellation);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
         var audioContext = PerformanceAudioContext.EnsureWaveCustody(context, cancellation, metadata:
-            PerformanceAudioContext.SpeechMetadataBounds(selection.Installation, selection.Map, selection.Authorization, selection.Terms, liveAdmission));
+            PerformanceAudioContext.SpeechMetadataBounds(selection.Installation, selection.Map, selection.Authorization,
+                selection.Terms, liveAdmission, dispatch));
         void CheckRights(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -126,11 +128,13 @@ public sealed partial class PerformanceService
         var claims = context.MediaStateRoot + "/model-to-performance/audio2face/" + selection.Wav.Sha256;
         var input = new SpeechNativeInput(attempt, install, selection.Installation, selection.Terms, selection.Wav,
             selection.Authorization, selection.Map, mapping, selection.Clock, selection.PlayableStart, selection.PlayableEnd,
-            terms.MaximumAttempts) { LiveAdmission = liveAdmission };
+            terms.MaximumAttempts) { LiveAdmission = liveAdmission, DispatchMetadata = dispatch };
         var reservationWrite = new object();
         FileIdentity? reserved = null;
-        Task Reserve(CancellationToken token)
+        Task Reserve(CancellationToken providerCancellation)
         {
+            using var reservationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation, providerCancellation);
+            var token = reservationCancellation.Token;
             Fresh(token);
             token.ThrowIfCancellationRequested();
             Directory.CreateDirectory(workspace.ResolveWrite(claims));

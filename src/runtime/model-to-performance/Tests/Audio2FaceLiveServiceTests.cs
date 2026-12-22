@@ -29,7 +29,7 @@ internal static class Audio2FaceLiveServiceTests
         {
             await RawEndpoint(check);
             foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large",
-                "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "cancel-reservation",
+                "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "rig-too-large", "cancel-reservation",
                 "claim-closure", "claim-cancel", "claim-publication", "disconnect-unopened", "disconnect", "claim-disconnect", "interruption",
                 "backpressure-outcome-write", "interruption-outcome-write" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
@@ -48,6 +48,8 @@ internal static class Audio2FaceLiveServiceTests
         var readWaves = 0;
         Action? afterWaveRead = null;
         string? liveAdmission = null;
+        string? liveRig = null;
+        var readRig = 0;
         var time = new AuthorityClock(DateTimeOffset.UtcNow);
         var speechExpiry = time.GetUtcNow().AddMinutes(1);
         var finalDecisionRead = false;
@@ -63,10 +65,17 @@ internal static class Audio2FaceLiveServiceTests
             }, scenario == "live-grant-after-byte" ? 1 : int.MaxValue);
             if (scenario == "live-grant-at-open") WithdrawLiveAdmission();
             return stream;
-        }, openMetadata: path => scenario == "speech-expiry-during-live-check" && openedWaves != 0 && path == liveAdmission
-            ? new ObservedWave(path, () => { finalDecisionRead = true; time.UtcNow = speechExpiry; }) : File.OpenRead(path),
+        }, openMetadata: path =>
+        {
+            if (scenario == "speech-expiry-during-live-check" && openedWaves != 0 && path == liveAdmission)
+                return new ObservedWave(path, () => { finalDecisionRead = true; time.UtcNow = speechExpiry; });
+            if (scenario == "rig-too-large" && path == liveRig)
+                return new ObservedWave(path, () => readRig++);
+            return File.OpenRead(path);
+        },
             sourceExpiry: speechExpiry);
         liveAdmission = fixture.Workspace.Resolve(fixture.Admission.Path);
+        liveRig = fixture.Workspace.Resolve("inputs/rig.json");
         check(openedWaves == 0 && readWaves == 0, "host context loading defers protected WAV bodies until exact authorization");
         if (scenario == "wave-too-large")
         {
@@ -129,7 +138,7 @@ internal static class Audio2FaceLiveServiceTests
             }
 
             if (scenario is "open" or "scope" or "wave-too-large" or "live-grant-at-open" or "live-grant-after-byte"
-                or "speech-expiry-during-live-check")
+                or "speech-expiry-during-live-check" or "rig-too-large")
             {
                 var response = await client.Send("open", request: scenario == "open" ? fixture.AlternateOpen : fixture.Open);
                 var expected = scenario switch
@@ -146,7 +155,7 @@ internal static class Audio2FaceLiveServiceTests
                     && outcome.GetProperty("terminal").GetString() == "failed"
                     && (!outcome.TryGetProperty("workerAttempt", out var attempt) || attempt.ValueKind == JsonValueKind.Null)
                     && Claims(fixture.Workspace) == 0 && readWaves == (scenario == "live-grant-after-byte" ? 1 : 0)
-                    && openedWaves == (scenario is "open" or "scope" ? 0 : 1)
+                    && openedWaves == (scenario is "open" or "scope" or "rig-too-large" ? 0 : 1) && readRig == 0
                     && (scenario != "speech-expiry-during-live-check" || finalDecisionRead),
                     "rejected " + scenario + " closes the pipe without starting inference or consuming an allowance");
                 return;
@@ -683,8 +692,15 @@ internal static class Audio2FaceLiveServiceTests
         var terms = Save("terms", "rights", new SpeechTerms("bubo-audio2face-terms/v1", TaskId,
             "local-audio2face-inference", installation, "test-model", expiry, true, 1));
         var map = Save("map", "input", new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "JawOpen", "jaw", .1, .5)]));
-        var rig = Save("rig", "input", new Rig("bubo-face-rig/v1", RigFingerprint,
+        var rigBytes = PerformanceJson.Encode(new Rig("bubo-face-rig/v1", RigFingerprint,
             [new("jaw", "articulation", new("shapeKeyWeight", "Face", "Jaw"), .1, 0, 1)]));
+        if (scenario == "rig-too-large")
+        {
+            var originalLength = rigBytes.Length;
+            Array.Resize(ref rigBytes, 1_048_577);
+            rigBytes.AsSpan(originalLength).Fill((byte)' ');
+        }
+        var rig = SaveBytes("inputs/rig.json", "input", rigBytes);
         var speech = new SpeechRequest(wav, authorization, installation, terms, map, Clock, new(Trim), new(Trim + Duration));
         var admission = Save("admission", "rights", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", TaskId,
             "model-to-performance-audio2face-live", true, expiry, speech, rig));

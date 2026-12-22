@@ -101,7 +101,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 
     HostExecutionContext ScopeSpeech(SpeechNativeInput input, CancellationToken cancellation) =>
         PerformanceAudioContext.EnsureWaveCustody(host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput,
-            PerformanceAudioContext.SpeechMetadataBounds(input.InstallationRef, input.Map, input.Authorization, input.Terms, input.LiveAdmission));
+            PerformanceAudioContext.SpeechMetadataBounds(input.InstallationRef, input.Map, input.Authorization, input.Terms,
+                input.LiveAdmission, input.DispatchMetadata));
 
     PreparedSpeech Prepare(NativeSpeechAdmission admission, bool keepPlayableAudio, CancellationToken cancellation)
     {

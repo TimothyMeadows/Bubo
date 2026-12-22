@@ -109,8 +109,10 @@ internal static class Audio2FaceOfflineGuardianFixture
                 "public-speech-request-descriptor", "public-speech-decode-ceiling",
                 "public-speech-reservation", "public-speech-reservation-mutated",
                 "public-speech-reservation-incomplete-receipt", "public-speech-reservation-unavailable-claim",
+                "public-speech-reservation-claim-changes-on-receipt-read", "public-speech-reservation-canceled",
                 "guardian-dependency-alias", "guardian-dependency-distinct",
-                "public-loader", "public-loader-oversized", "deferred-noop-oversized", "public-service", "public-service-hardlink",
+                "public-loader", "public-loader-oversized", "deferred-noop-oversized", "context-default-validator",
+                "public-service", "public-service-hardlink",
                 "guardian-meta-installation", "guardian-meta-map", "guardian-meta-authorization", "guardian-meta-terms",
                 "native-wrong-installation", "native-wrong-map", "native-expired-grant", "native-expired-terms" })
                 await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
@@ -399,6 +401,32 @@ internal static class Audio2FaceOfflineGuardianFixture
                 if (decodeArmed && file == observedMetadataPath) decodeObserverCalls++;
             } : null
         };
+        if (mode == "context-default-validator")
+        {
+            var contextFile = Path.GetFullPath(context.Path, root);
+            var opens = 0;
+            var openedBeforeRead = true;
+            var guarded = verification with { VerifyOpenedFile = (file, descriptor) =>
+            {
+                if (file != contextFile) return;
+                opens++;
+                openedBeforeRead &= descriptor.Position == 0;
+            } };
+            var direct = HostExecutionContext.Load(root, context.Path, guarded, safety.Token);
+            var validatedOnLoad = opens > 0;
+            var before = opens;
+            direct.VerifyContextIdentity(safety.Token);
+            var validatedOnRecheck = opens > before;
+            before = opens;
+            var deferred = direct.WithDeferredReferences(new HostExecutionContext.ReferenceVerification(
+                PcmWave.MaximumBytes, File.OpenRead, static _ => false), safety.Token);
+            var validatedOnDeferral = opens > before;
+            before = opens;
+            deferred.VerifyContextIdentity(safety.Token);
+            check(openedBeforeRead && validatedOnLoad && validatedOnRecheck && validatedOnDeferral && opens > before,
+                "the default context opener invokes the held-descriptor validator before body reads on load and deferred reopens");
+            return;
+        }
         var usePublicLoader = publicGenerate || mode is "public-loader" or "public-loader-oversized" or "public-service" or "public-service-hardlink";
         var host = usePublicLoader ? HostExecutionContext.Load(root, context.Path)
             : HostExecutionContext.Load(root, context.Path, verification, safety.Token);
@@ -531,9 +559,13 @@ internal static class Audio2FaceOfflineGuardianFixture
             var claims = workspace.Resolve("media/model-to-performance/audio2face/" + source.Sha256);
             string? attemptRoot = null;
             FileIdentity? originalClaim = null;
+            using var requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(safety.Token);
+            var enteredWorker = false;
             var reservationWorker = new SourceGuardFixture(async (speechInput, reserve, token) =>
             {
-                await reserve(token);
+                enteredWorker = true;
+                if (receiptScenario == "canceled") requestCancellation.Cancel();
+                await reserve(receiptScenario == "canceled" ? CancellationToken.None : token);
                 attemptRoot = workspace.ResolveWrite(speechInput.Attempt);
                 receiptAttempt = attemptRoot;
                 Directory.CreateDirectory(attemptRoot);
@@ -546,7 +578,15 @@ internal static class Audio2FaceOfflineGuardianFixture
                     { Callbacks = callbacks };
             });
             var service = new PerformanceService(workspace, host, new string('a', 64), null!, reservationWorker);
-            if (mutate)
+            if (receiptScenario == "canceled")
+            {
+                var canceled = false;
+                try { _ = await service.Execute("speech", request.Path, requestCancellation.Token); }
+                catch (OperationCanceledException) when (requestCancellation.IsCancellationRequested) { canceled = true; }
+                check(canceled && enteredWorker && !Directory.Exists(claims) && attemptRoot is null,
+                    "a worker's independent cancellation token cannot charge a canceled speech execution");
+            }
+            else if (mutate)
             {
                 var refused = false;
                 try { _ = await service.Execute("speech", request.Path, safety.Token); }
@@ -561,17 +601,21 @@ internal static class Audio2FaceOfflineGuardianFixture
                     && !File.Exists(Path.Combine(attemptRoot, "receipt.json")),
                     "speech refuses a changed post-reservation claim after worker completion and preserves the charged attempt");
             }
-            else if (receiptScenario is ProviderReceiptFixture.Incomplete or ProviderReceiptFixture.UnavailableClaim)
+            else if (receiptScenario is ProviderReceiptFixture.Incomplete or ProviderReceiptFixture.UnavailableClaim
+                or ProviderReceiptFixture.ClaimChangesOnReceiptRead)
             {
                 var refused = false;
+                var changedClaim = receiptScenario == ProviderReceiptFixture.ClaimChangesOnReceiptRead;
                 try { _ = await service.Execute("speech", request.Path, safety.Token); }
                 catch (InvalidOperationException error) when (receiptScenario == ProviderReceiptFixture.Incomplete
                     && error.Message.Contains("Performance input byte budget exceeded", StringComparison.Ordinal)) { refused = true; }
+                catch (InvalidOperationException error) when (changedClaim && originalClaim is not null
+                    && error.Message.Contains("Performance reference digest changed: " + originalClaim.Path, StringComparison.Ordinal)) { refused = true; }
                 catch (IOException error) when (receiptScenario == ProviderReceiptFixture.UnavailableClaim
                     && error.Message == ProviderReceiptFixture.ClaimFailure) { refused = true; }
                 check(refused && originalClaim is not null && attemptRoot is not null && receiptFixture.PendingReads == 1
-                    && receiptFixture.PublishedClaimReads == (receiptScenario == ProviderReceiptFixture.UnavailableClaim ? 1 : 0)
-                    && Directory.GetFiles(claims, "claim-*.json").Length == 1 && Identity(originalClaim.Path) == originalClaim
+                    && receiptFixture.PublishedClaimReads == (changedClaim ? 2 : receiptScenario == ProviderReceiptFixture.UnavailableClaim ? 1 : 0)
+                    && Directory.GetFiles(claims, "claim-*.json").Length == 1 && (Identity(originalClaim.Path) != originalClaim) == changedClaim
                     && File.Exists(Path.Combine(attemptRoot, "receipt.pending.json"))
                     && !File.Exists(Path.Combine(attemptRoot, "receipt.json")),
                     "speech refuses an incomplete receipt or unavailable published reservation and retains the exact charged attempt: " + receiptScenario);
@@ -585,7 +629,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 var retained = receipt.RootElement.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json);
                 check(originalClaim is not null && originalClaim == retained && Identity(originalClaim.Path) == retained
                     && Identity(evidence.Path) == evidence && payload.RootElement.EnumerateObject().Count() == 5
-                    && receiptFixture.PendingReads == 1 && receiptFixture.PublishedReads == 1 && receiptFixture.PublishedClaimReads == 1,
+                    && receiptFixture.PendingReads == 1 && receiptFixture.PublishedReads == 1 && receiptFixture.PublishedClaimReads == 2,
                     "speech binds the original reservation inside the exact receipt and keeps the five-field host result");
             }
             return;

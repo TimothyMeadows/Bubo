@@ -142,12 +142,23 @@ public static class PerformanceAudioContext
         ? NativeFileCustody.OpenSingleLinkInput(file) : File.OpenRead(file);
 
     public static IReadOnlyDictionary<FileIdentity, long> SpeechMetadataBounds(FileIdentity installation, FileIdentity map,
-        FileIdentity authorization, FileIdentity terms, FileIdentity? liveAdmission = null)
+        FileIdentity authorization, FileIdentity terms, FileIdentity? liveAdmission = null,
+        SpeechDispatchMetadata? dispatch = null)
     {
-        var bounds = SpeechReferences(installation, map, authorization, terms).GroupBy(entry => entry.Reference)
-            .ToDictionary(entries => entries.Key, entries => entries.Min(entry => entry.Limit));
-        if (liveAdmission is not null) bounds[liveAdmission] = MetadataMaximum;
+        var bounds = new Dictionary<FileIdentity, long>();
+        foreach (var (reference, _, limit) in SpeechReferences(installation, map, authorization, terms))
+            Bound(reference, limit);
+        Bound(liveAdmission, MetadataMaximum);
+        Bound(dispatch?.Request, MetadataMaximum);
+        Bound(dispatch?.LiveOpen, MetadataMaximum);
+        Bound(dispatch?.LiveRig, InstallationMaximum);
         return bounds;
+
+        void Bound(FileIdentity? reference, long limit)
+        {
+            if (reference is not null)
+                bounds[reference] = Math.Min(limit, bounds.GetValueOrDefault(reference, long.MaxValue));
+        }
     }
 
     static IEnumerable<(FileIdentity Reference, string Kind, long Limit)> SpeechReferences(FileIdentity installation,
