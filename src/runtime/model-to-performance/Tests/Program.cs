@@ -168,6 +168,11 @@ using var pcmPacket = new MemoryStream();
 Audio2FaceTrack.WritePcm(pcmPacket, 16_000, downsample);
 Check(pcmPacket.Length == 16 + 4 * downsample.Length && pcmPacket.ToArray().AsSpan(0, 8).SequenceEqual("BUBOPCM1"u8),
     "bounded worker PCM packet has the expected little-endian wire format");
+var longOfflineAudio = new DecodedWave(16_000, 1, 1_600_000, new float[1_600_000]);
+Reject(() => PcmWave.Resample(longOfflineAudio, 48_000, default, 16 * 1024 * 1024),
+    "offline upsampling rejects a combined PCM allocation above the host budget before allocating its output");
+Reject(() => PcmWave.Resample(longOfflineAudio, 16_000, default, 8 * 1024 * 1024),
+    "same-rate offline copying also reserves the original PCM and its derived copy");
 
 var speechMap = new Audio2FaceMap("bubo-audio2face-map/v1", [
     new("skin", "jawOpen", "jaw", 0),

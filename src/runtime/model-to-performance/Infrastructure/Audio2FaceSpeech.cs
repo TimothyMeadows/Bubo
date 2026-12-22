@@ -16,6 +16,9 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     internal sealed record PreparedSpeech(HostNativeProcess Runner, FileIdentity[] Closure, string Directory,
         FileIdentity Pcm, int ProviderSampleCount, DecodedWave? PlayableAudio);
 
+    public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+        CancellationToken cancellation) => Generate(input, () => input.RevalidateAuthority(workspace, cancellation), reserve, cancellation);
+
     public async Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation)
     {
@@ -96,7 +99,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             if (!decoded.Samples.Any(sample => Math.Abs(sample) > 0.00001f))
                 throw new InvalidOperationException("The selected speech take is silent.");
             revalidate();
-            var pcm = PcmWave.Resample(decoded, install.SamplingRate, cancellation);
+            var pcm = PcmWave.Resample(decoded, install.SamplingRate, cancellation, host.MaxPrivateBytes);
             try
             {
                 revalidate();

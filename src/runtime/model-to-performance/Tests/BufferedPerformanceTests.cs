@@ -46,7 +46,7 @@ internal static class BufferedPerformanceTests
 
         (Workspace Workspace, FileIdentity Request, FileIdentity? Launch) Prepare(BufferedPerformanceOpen selection,
             bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null, int timeoutSeconds = 30,
-            Func<string, Stream>? openWave = null, FileIdentity? otherInput = null)
+            Func<string, Stream>? openWave = null, FileIdentity? otherInput = null, Func<string, Stream>? openMetadata = null)
         {
             var requestRef = Save("inputs/open.json", selection);
             var refs = new List<object>
@@ -82,7 +82,7 @@ internal static class BufferedPerformanceTests
             });
             var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
                 file => file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
-                    ? openWave?.Invoke(file) ?? OpenFixtureWave(file) : File.OpenRead(file),
+                    ? openWave?.Invoke(file) ?? OpenFixtureWave(file) : openMetadata?.Invoke(file) ?? File.OpenRead(file),
                 reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
             var workspace = new Workspace(root, HostExecutionContext.Load(root, contextPath, verification, default));
             return (workspace, requestRef, launch);
@@ -143,6 +143,55 @@ internal static class BufferedPerformanceTests
             check(waveOpens == 1, "prepared playback uses the protected physical opener before snapshot decoding");
         }
         finally { File.WriteAllBytes(fixture.Resolve(wav.Path), WriteWave(exactPcm, channels: 1)); }
+
+        var admissionBytes = File.ReadAllBytes(fixture.Resolve(approval.Path));
+        var protectedReads = 0;
+        var revokedInOpener = Prepare(request, openWave: file =>
+        {
+            File.WriteAllText(fixture.Resolve(approval.Path), "{}");
+            return new ObservedFile(file, () => protectedReads++);
+        });
+        try
+        {
+            reject(() => BufferedPerformanceTransport.Open(revokedInOpener.Workspace, revokedInOpener.Request, clock),
+                "prepared playback rechecks admission after the WAV descriptor opens");
+            check(protectedReads == 0, "withdrawal at physical WAV open permits no audio body reads");
+        }
+        finally { File.WriteAllBytes(fixture.Resolve(approval.Path), admissionBytes); }
+
+        var faceBytes = File.ReadAllBytes(fixture.Resolve(face.Path));
+        var metadataReads = 0;
+        var oversizedFace = Prepare(request, openMetadata: file => file == fixture.Resolve(face.Path)
+            ? new ObservedFile(file, () => metadataReads++) : File.OpenRead(file));
+        metadataReads = 0;
+        try
+        {
+            using (var file = File.OpenWrite(fixture.Resolve(face.Path))) file.SetLength(16 * 1024 * 1024 + 1);
+            reject(() => BufferedPerformanceTransport.Open(oversizedFace.Workspace, oversizedFace.Request, clock),
+                "the prepared face take's own byte bound applies before hashing a replacement");
+            check(metadataReads == 0, "an oversized replacement cannot produce a single metadata body read");
+        }
+        finally { File.WriteAllBytes(fixture.Resolve(face.Path), faceBytes); }
+
+        using (var stopMetadata = new CancellationTokenSource())
+        {
+            var paddedFacePath = fixture.Resolve("inputs/padded-face.json");
+            File.WriteAllBytes(paddedFacePath, faceBytes.Concat(Enumerable.Repeat((byte)' ', 256 * 1024)).ToArray());
+            var paddedFace = new FileIdentity("inputs/padded-face.json", fixture.HashProjectFile("inputs/padded-face.json"));
+            var paddedAdmission = Save("inputs/padded-admission.json", Admit(wav, paddedFace));
+            var armCancellation = false;
+            var readAttempts = 0;
+            var cancellableFace = Prepare(request with { Face = paddedFace, Admission = paddedAdmission }, openMetadata: file =>
+                file == paddedFacePath ? new ObservedFile(file, () => { if (armCancellation) { readAttempts++; stopMetadata.Cancel(); } }) : File.OpenRead(file));
+            armCancellation = true;
+            try
+            {
+                using var unused = BufferedPerformanceTransport.Open(cancellableFace.Workspace, cancellableFace.Request, clock, stopMetadata.Token);
+                check(false, "prepared face metadata verification must observe the session token");
+            }
+            catch (OperationCanceledException)
+            { check(readAttempts == 1, "prepared metadata hashing stops after its first canceled body read"); }
+        }
 
         var invalidWave = WriteWave(exactPcm, channels: 1);
         invalidWave[0] = 0;
@@ -261,6 +310,16 @@ internal static class BufferedPerformanceTests
 
     static Stream OpenFixtureWave(string file) => OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
         ? NativePerformanceDirectoryMover.OpenSingleLinkInput(file) : File.OpenRead(file);
+
+    sealed class ObservedFile(string path, Action read) : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+    {
+        public override int Read(Span<byte> buffer)
+        {
+            var count = base.Read(buffer);
+            read();
+            return count;
+        }
+    }
 
     static async Task OutcomeCheck(Workspace workspace, FileIdentity open, FileIdentity launch,
         BufferedPerformanceTicket ticket, string endpoint, string behavior, Action<bool, string> check)

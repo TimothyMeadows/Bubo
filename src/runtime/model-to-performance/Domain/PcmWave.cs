@@ -140,16 +140,22 @@ public static class PcmWave
     }
 
     /// <summary>Centered Hann-windowed sinc evaluation at absolute sample positions.</summary>
-    public static float[] Resample(DecodedWave audio, int outputRate, CancellationToken cancellation = default)
+    public static float[] Resample(DecodedWave audio, int outputRate, CancellationToken cancellation = default) =>
+        Resample(audio, outputRate, cancellation, null);
+
+    public static float[] Resample(DecodedWave audio, int outputRate, CancellationToken cancellation, long? workingBudget)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (outputRate is < 8000 or > 96000 || audio.Rate is < 8000 or > 96000
             || audio.Samples.Length == 0 || audio.Samples.Length > audio.Rate * MaximumSeconds)
             throw new InvalidOperationException("PCM conversion exceeds the supported clocks or duration.");
+        var count = checked((int)(((long)audio.Samples.Length * outputRate + audio.Rate - 1) / audio.Rate));
+        if (workingBudget is long limit && (audio.Samples.LongLength + count) * sizeof(float) > limit)
+            throw new InvalidOperationException("Decoded and resampled PCM exceed the declared memory budget.");
         if (audio.Rate == outputRate) return (float[])audio.Samples.Clone();
         var ratio = (double)outputRate / audio.Rate;
         var cutoff = Math.Min(1.0, ratio);
         var radius = (int)Math.Ceiling(16 / cutoff);
-        var count = checked((int)(((long)audio.Samples.Length * outputRate + audio.Rate - 1) / audio.Rate));
         var output = new float[count];
         for (var index = 0; index < count; ++index)
         {

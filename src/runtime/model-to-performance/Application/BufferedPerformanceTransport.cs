@@ -71,20 +71,20 @@ public sealed class BufferedPerformanceTransport : IDisposable
         time ??= TimeProvider.System;
         cancellation.ThrowIfCancellationRequested();
         var memory = new WorkingMemory(context.MaxPrivateBytes);
-        var request = ReadRegistered<BufferedPerformanceOpen>(workspace, requestRef, "input", 65_536, memory);
+        var request = ReadRegistered<BufferedPerformanceOpen>(workspace, requestRef, "input", 65_536, memory, cancellation);
         if (request.SchemaVersion != "bubo-buffered-live-open/v1" || !request.OptIn
             || request.Ticket.Session == Guid.Empty || request.Ticket.Generation < 1
             || request.Limits.AudioChannels != 1 || request.PlayableStart.Value < 0
             || request.PlayableEnd.Value <= request.PlayableStart.Value)
             throw new InvalidOperationException("Select an explicit buffered live session with an exact mono playable interval.");
-        var admission = ReadRegistered<BufferedPerformanceAdmission>(workspace, request.Admission, "rights", 65_536, memory);
+        var admission = ReadRegistered<BufferedPerformanceAdmission>(workspace, request.Admission, "rights", 65_536, memory, cancellation);
         if (admission.SchemaVersion != "bubo-buffered-live-admission/v1" || admission.Task != context.TaskId
             || admission.Purpose != Purpose || !admission.Authorized || admission.ExpiresAt <= time.GetUtcNow()
             || admission.Wav != request.Wav || admission.Face != request.Face
             || admission.PlayableStart != request.PlayableStart || admission.PlayableEnd != request.PlayableEnd)
             throw new InvalidOperationException("Buffered playback is missing a current decision for the exact prepared take and PCM interval.");
 
-        var take = ReadRegistered<BufferedFaceTake>(workspace, request.Face, "input", 16 * 1024 * 1024, memory);
+        var take = ReadRegistered<BufferedFaceTake>(workspace, request.Face, "input", 16 * 1024 * 1024, memory, cancellation);
         var length = request.PlayableEnd.Value - request.PlayableStart.Value;
         PerformanceLiveSession.ValidateProfile(request.Ticket.Session, request.Ticket.Generation, request.Limits, take.Neutral);
         CheckTake(take, request.Limits, length);
@@ -103,6 +103,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
         }
         VerifyAdmission();
         using var stream = context.OpenRegisteredReference(request.Wav.Path, "input", request.Wav.Sha256, cancellation);
+        VerifyAdmission();
         if (stream.Length is < 44 or > PcmWave.MaximumBytes)
             throw new InvalidOperationException("The private buffered WAV exceeds its byte bounds.");
         long? decodeBudget = context.MaxPrivateBytes is null ? null : memory.Remaining + length * sizeof(float);
@@ -335,16 +336,17 @@ public sealed class BufferedPerformanceTransport : IDisposable
 
     static bool Normalized(float value) => float.IsFinite(value) && value is >= -1 and <= 1;
 
-    static T ReadRegistered<T>(Workspace workspace, FileIdentity reference, string kind, int limit, WorkingMemory memory)
+    static T ReadRegistered<T>(Workspace workspace, FileIdentity reference, string kind, int limit, WorkingMemory memory,
+        CancellationToken cancellation)
     {
         PerformanceJson.ValidateIdentity(reference);
-        if (workspace.HostContext!.HashReference(reference.Path, kind) != reference.Sha256)
-            throw new InvalidOperationException("A buffered live identity differs from its exact registered host reference.");
+        cancellation.ThrowIfCancellationRequested();
         var bytes = new FileInfo(workspace.Resolve(reference.Path)).Length;
         if (bytes is < 1 || bytes > limit)
             throw new InvalidOperationException("The buffered live JSON packet exceeds its declared file bound.");
         memory.Reserve(bytes * 16, "registered JSON packet");
-        return PerformanceJson.Load<T>(workspace, reference, (int)bytes).Value;
+        workspace.HostContext!.VerifyBoundedReference(reference.Path, kind, reference.Sha256, (int)bytes, cancellation);
+        return PerformanceJson.Load<T>(workspace, reference, (int)bytes, cancellation: cancellation).Value;
     }
 
     sealed class WorkingMemory

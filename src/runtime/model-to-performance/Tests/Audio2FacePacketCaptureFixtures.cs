@@ -10,6 +10,7 @@ static class Audio2FacePacketCaptureFixtures
 
     internal static async Task Run(Action<bool, string> check)
     {
+        await VerifyLegacySpeechPort(check);
         if (!PerformanceDirectoryMove.NativePlatformSupported) return;
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-packets-");
         try
@@ -79,6 +80,35 @@ static class Audio2FacePacketCaptureFixtures
             await Reject(() => attempt.VerifyClosed(2, default), "retained physical Audio2Face packet directory", check);
         }
         finally { root.Delete(recursive: true); }
+    }
+
+    static async Task VerifyLegacySpeechPort(Action<bool, string> check)
+    {
+        var file = new FileIdentity("inputs/fixture.json", new string('a', 64));
+        var installation = new SpeechInstallation("bubo-audio2face-installation/v1", "fixture", "win-x64", "regression", "fixture",
+            "tools/face", file, file, [file], 16_000);
+        var clock = new Clock(16_000, new Tick(1));
+        var input = new SpeechNativeInput("state/fixture", installation, file, file, file, file, file,
+            new Audio2FaceMap("bubo-audio2face-map/v1", []), clock, new Tick(0), new Tick(1), 1);
+        var events = new List<string>();
+        IPerformanceSpeech worker = new LegacySpeechWorker(events);
+        Func<SpeechNativeInput, Func<CancellationToken, Task>, CancellationToken, Task<Audio2FaceProjection>> existing = worker.Generate;
+        Task Reserve(CancellationToken _) { events.Add("reserve"); return Task.CompletedTask; }
+        _ = await existing(input, Reserve, default);
+        _ = await worker.Generate(input, () => events.Add("authority"), Reserve, default);
+        check(events.SequenceEqual(["worker", "reserve", "authority", "worker", "reserve"]),
+            "a legacy speech implementation and three-argument method group remain usable with the guarded overload");
+    }
+
+    sealed class LegacySpeechWorker(List<string> events) : IPerformanceSpeech
+    {
+        public async Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
+            CancellationToken cancellation)
+        {
+            events.Add("worker");
+            await reserve(cancellation);
+            return new Audio2FaceProjection(new Track("bubo-face-track/v1", "speech", input.Clock, []), 0, new FrameRate(60, 1), 16_000, 0, 0, []);
+        }
     }
 
     static void VerifyOfflineCallbackBoundaries(Action<bool, string> check)
