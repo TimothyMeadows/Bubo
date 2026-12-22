@@ -6,6 +6,7 @@ public static partial class Mixer
     public const string RecipeV2 = "bubo-performance-recipe/v2";
     public const string ResidualSchema = "bubo-performance-expression-residual/v1";
     public const int MaximumResidualRules = 32;
+    const double MinimumClosureSpan = .001;
     const double MaximumResidualInterpolationError = .00025;
 
     static void ValidateResidualProfile(Recipe recipe)
@@ -42,6 +43,10 @@ public static partial class Mixer
             if (!speech.Channels.TryGetValue(rule.ClosureChannel, out var closureTrack)
                 || rule.ClosureThreshold <= closure.Neutral || rule.ClosureThreshold > MapWeight(closure, closureTrack, 1))
                 throw new InvalidOperationException("The declared speech closure signal must support the selected threshold above calibrated neutral.");
+            // Avoid turning the float precision of the delivered weight into a
+            // large discontinuity in the residual mask near calibrated neutral.
+            if (rule.ClosureThreshold - closure.Neutral < MinimumClosureSpan)
+                throw new InvalidOperationException("The speech closure threshold must be at least 0.001 above calibrated neutral.");
             if (!sources.TryGetValue(rule.ExpressionSource, out var expression)
                 || !expression.Channels.TryGetValue(rule.Channel, out var expressionTrack))
                 throw new InvalidOperationException("The selected source must explicitly contain the expression residual channel.");

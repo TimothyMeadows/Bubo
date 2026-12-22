@@ -156,6 +156,34 @@ internal static class ExpressionResidualTests
             && Enumerable.Range(0, 401).All(tick => Math.Abs(Interpolated(fractionalRetime, "smile-left", tick)
                 - FractionalExpectation(tick)) <= .00025),
             "fractionally retimed source overrides preserve every rendered sample around both neighboring intervals");
+
+        const double tooClose = .5000000000000003;
+        var nearNeutralRig = zeroSmile with { Channels = [zeroSmile.Channels[0], zeroSmile.Channels[1],
+            zeroSmile.Channels[2] with { Neutral = .5 }, zeroSmile.Channels[3]] };
+        var redundantExpression = authored with { Clock = shortClock, Channels = [Channel("smile-left", 0, (0, 1), (251, 1), (400, 1))] };
+        var steadyExpression = redundantExpression with { Channels = [Channel("smile-left", 0, (0, 1), (400, 1))] };
+        Track CalibratedClosure(double peak) => shortSpeech with { Channels = [Channel("lip-seal", .5, (0, .5), (300, peak), (400, peak))] };
+        Recipe CalibratedRecipe(double threshold) => Configure(rule with { MaximumResidual = 1, ClosureThreshold = threshold })
+            with { Clock = shortClock };
+        foreach (var expression in new[] { steadyExpression, redundantExpression })
+        {
+            var narrowCalibrationRejected = false;
+            try { Mixer.Compose(CalibratedRecipe(tooClose), nearNeutralRig, [new(CalibratedClosure(tooClose), null), new(expression, null)]); }
+            catch (InvalidOperationException error) when (error.Message.Contains("at least 0.001 above calibrated neutral"))
+            { narrowCalibrationRejected = true; }
+            check(narrowCalibrationRejected, "equivalent expression tracks reject the same sub-precision closure calibration");
+        }
+        const double calibratedThreshold = .501;
+        var sampledSteady = Mixer.Compose(CalibratedRecipe(calibratedThreshold), nearNeutralRig,
+            [new(CalibratedClosure(calibratedThreshold), null), new(steadyExpression, null)]);
+        var sampledRedundant = Mixer.Compose(CalibratedRecipe(calibratedThreshold), nearNeutralRig,
+            [new(CalibratedClosure(calibratedThreshold), null), new(redundantExpression, null)]);
+        check(Enumerable.Range(0, 401).All(tick =>
+        {
+            var expected = 1 - Math.Min(tick / 300d, 1);
+            return Math.Abs(Interpolated(sampledSteady, "smile-left", tick) - expected) <= .00025
+                && Math.Abs(Interpolated(sampledRedundant, "smile-left", tick) - expected) <= .00025;
+        }), "equivalent expression tracks near the usable closure boundary preserve every master sample");
         var prior = Mixer.Compose(hybrid with { SchemaVersion = Mixer.RecipeV1, ExpressionResidual = null }, rig,
             [new(speech, null), new(capture, map)]);
         check(Keys(dubbed, "jaw").SequenceEqual(Keys(prior, "jaw")) && AtValue(dubbed, "jaw", 1200, .3)
