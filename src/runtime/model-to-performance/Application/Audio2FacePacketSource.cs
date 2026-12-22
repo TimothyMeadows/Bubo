@@ -83,7 +83,9 @@ internal sealed class Audio2FacePacketSource : IIncrementalFaceSource
                         ?? throw new InvalidOperationException("The Audio2Face worker exited without completing its stream.");
                     using var completion = new MemoryStream(end, writable: false);
                     var completed = decoder.Complete(completion);
-                    if (completed.CoveredMasterEnd != input.Clock.Length)
+                    // Clock conversion can round a short provider interval up to the endpoint.
+                    if (completed.FinalCallbackEnd < completed.InputSampleCount
+                        || completed.CoveredMasterEnd != input.Clock.Length)
                         throw new InvalidOperationException("The Audio2Face worker did not prove coverage to the approved playable endpoint.");
                     var terminal = completed.TerminalFrame is { } frame ? ToFrame(frame) : null;
                     await updates.Writer.WriteAsync(new(input.Clock.Length, terminal, completed.CoveredMasterEnd), cancellation);

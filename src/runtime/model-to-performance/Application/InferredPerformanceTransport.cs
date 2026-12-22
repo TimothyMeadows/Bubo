@@ -187,15 +187,17 @@ internal sealed class InferredPerformanceTransport : ILocalPerformanceTransport
                     if (played.Value < presented || played.Value > handed)
                         throw new InvalidOperationException("Inferred playback must present a monotone position of its own delivered audio.");
                     Pump();
-                    if (Current(active))
+                    while (Current(active))
                     {
+                        var availableThrough = lastQueuedFace;
                         var result = session.Present(ticket.Session, ticket.Generation, played.Value, pose);
-                        if (result != LivePoseResult.Stale)
-                        {
-                            presented = played.Value;
-                            Pump();
-                            if (Current(active)) return result;
-                        }
+                        if (result == LivePoseResult.Stale) break;
+                        presented = played.Value;
+                        Pump();
+                        // A cursor jump frees slots for older callbacks. Evaluate
+                        // again while that refill brings the requested pose closer.
+                        if (Current(active) && (availableThrough >= played.Value || availableThrough == lastQueuedFace))
+                            return result;
                     }
                 }
                 neutral.AsSpan().CopyTo(pose);

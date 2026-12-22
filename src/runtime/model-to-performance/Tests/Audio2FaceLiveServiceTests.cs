@@ -26,7 +26,8 @@ internal static class Audio2FaceLiveServiceTests
         var root = Directory.CreateDirectory(Path.Combine(".bubo", "live-service", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large", "cancel-reservation" })
+            await RawEndpoint(check);
+            foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large", "cancel-reservation" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
@@ -135,11 +136,14 @@ internal static class Audio2FaceLiveServiceTests
             check(Status(await client.Require("push-audio", sequence: 0, position: 0, frames: Block)) == "accepted",
                 "current actor queues the first block");
             var first = await client.ReadAudio();
-            var atStart = await client.Require("present", position: 0);
-            var firstObserved = await client.Require("present", position: 401);
-            check(first.SequenceEqual(Playable[..Block]) && Pose(atStart, "Applied", .15f)
-                && Pose(firstObserved, "Applied", .3f),
-                "the pipe plays the exact trimmed PCM and maps callback samples at master ticks across the negative preroll");
+            if (scenario != "refill")
+            {
+                var atStart = await client.Require("present", position: 0);
+                var firstObserved = await client.Require("present", position: 401);
+                check(first.SequenceEqual(Playable[..Block]) && Pose(atStart, "Applied", .15f)
+                    && Pose(firstObserved, "Applied", .3f),
+                    "the pipe plays the exact trimmed PCM and maps callback samples at master ticks across the negative preroll");
+            }
 
             if (scenario == "cancel")
             {
@@ -215,14 +219,25 @@ internal static class Audio2FaceLiveServiceTests
             }
 
             var second = await client.ReadAudio();
+            var midTwo = default(JsonElement);
+            if (scenario == "refill")
+            {
+                midTwo = await client.Require("present", position: 1200);
+                check(first.Length + second.Length == 1600 && Pose(midTwo, "Applied", .35f),
+                    "the first presentation drains the three-slot queue and delivers the measured tick 1200 pose without an interim underrun");
+            }
             var third = await client.ReadAudio();
-            var midOne = await client.Require("present", position: 800);
-            var midTwo = await client.Require("present", position: 1200);
+            if (scenario != "refill")
+            {
+                var midOne = await client.Require("present", position: 800);
+                check(Pose(midOne, "Applied", .5f), "the normal playback cursor presents the measured tick 800 pose");
+                midTwo = await client.Require("present", position: 1200);
+            }
             var midThree = await client.Require("present", position: 1601);
             var last = await client.Require("present", position: 2000);
             var end = await client.Require("present", position: Duration);
             check(first.Concat(second).Concat(third).SequenceEqual(Playable)
-                && Pose(midOne, "Applied", .5f) && Pose(midTwo, "Applied", .35f)
+                && Pose(midTwo, "Applied", .35f)
                 && Pose(midThree, "Applied", .25f) && Pose(last, "Applied", .2f)
                 && Pose(end, "Ended", .1f),
                 "every selected PCM sample and all provider face keys survive the pipe, with a neutral pose at the verified end");
@@ -236,6 +251,109 @@ internal static class Audio2FaceLiveServiceTests
             timeout.Cancel();
             try { await serving; }
             catch when (serving.IsCompleted) { }
+        }
+    }
+
+    static async Task RawEndpoint(Action<bool, string> check)
+    {
+        const int masterRate = 16_000, providerRate = 48_000, masterSamples = 1_600, providerSamples = 4_800, block = 400;
+        var clock = new Clock(masterRate, new Tick(masterSamples));
+        var map = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "JawOpen", "jaw", .1)]);
+        var fixtureFile = new FileIdentity("synthetic", Build);
+        var installation = new SpeechInstallation("bubo-audio2face-installation/v1", "fixture", "fixture", "regression", "fixture",
+            "fixture", fixtureFile, fixtureFile, [], providerRate);
+        var input = new SpeechNativeInput("fixture", installation, fixtureFile, fixtureFile, fixtureFile, fixtureFile, fixtureFile,
+            map, clock, new(0), clock.Length, 1);
+        var limits = new LivePerformanceLimits(masterRate, 1, masterSamples, block, 16, 100, 200, 1, 2, masterSamples,
+            TimeSpan.FromSeconds(10), LiveUnderrun.HoldThenRelease);
+        foreach (var finalSample in new[] { providerSamples - 1, providerSamples })
+        {
+            using var retirement = new CancellationTokenSource();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var publishEnd = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var samples = Enumerable.Repeat(.25f, masterSamples).ToArray();
+            var header = Bytes(writer =>
+            {
+                writer.Write("BUBOAFS1"u8);
+                writer.Write(providerRate);
+                writer.Write(60);
+                writer.Write(1);
+                writer.Write(providerSamples);
+                writer.Write(1);
+                writer.Write((byte)0);
+                writer.Write((byte)7);
+                writer.Write("JawOpen"u8);
+            });
+            var callbacks = Bytes(writer =>
+            {
+                writer.Write("BUBOAFB1"u8);
+                writer.Write(0);
+                writer.Write(providerSamples);
+                writer.Write(6);
+                for (var index = 0; index < 6; index++)
+                {
+                    writer.Write(index * 800L);
+                    writer.Write(index == 5 ? (long)finalSample : (index + 1) * 800L);
+                    writer.Write(.25f);
+                }
+            });
+            var complete = Bytes(writer =>
+            {
+                writer.Write("BUBOAFC1"u8);
+                writer.Write(1);
+                writer.Write(6);
+                writer.Write(providerSamples);
+            });
+            async Task<byte[]?> Read(Audio2FacePacketKind kind, int sequence, CancellationToken token)
+            {
+                if (kind == Audio2FacePacketKind.Open) return header;
+                if (kind == Audio2FacePacketKind.Frames) return sequence == 0 ? callbacks : null;
+                await publishEnd.Task.WaitAsync(token);
+                return complete;
+            }
+            var worker = new Audio2FaceLiveWorker(new DecodedWave(masterRate, 1, masterSamples, samples), providerSamples,
+                "fixture", Task.CompletedTask, Read, (batches, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (batches != 1) throw new InvalidOperationException("The fixture returned a different packet count.");
+                    return Task.CompletedTask;
+                });
+            var source = new Audio2FacePacketSource(worker, input, ["jaw"], [.1f], 16, retirement);
+            using var live = new InferredPerformanceTransport(Ticket, clock, RigFingerprint, ["jaw"], [.1f], samples, limits,
+                DateTimeOffset.UtcNow.AddSeconds(5), source);
+            for (var start = 0; start < masterSamples; start += block)
+                _ = live.PushAudio(Ticket, start / block, new Tick(start), block);
+            _ = live.Flush(Ticket);
+            var audio = new float[block];
+            var delivered = 0;
+            for (var index = 0; index < 4; index++) delivered += live.ReadForPlayback(Ticket, audio);
+            check(delivered == masterSamples - 1 && live.ReadForPlayback(Ticket, audio) == 0,
+                "the last mastered PCM sample remains withheld until raw provider EOF is checked");
+            check(Timeline.Convert(finalSample, providerRate, masterRate) == masterSamples,
+                "4799 and 4800 provider samples round to the same 1600-tick playback endpoint");
+
+            publishEnd.TrySetResult();
+            if (finalSample < providerSamples)
+            {
+                await Reject(source.Completion, "approved playable endpoint", timeout.Token);
+                try
+                {
+                    _ = live.ReadForPlayback(Ticket, audio);
+                    check(false, "a shortened provider stream cannot make its final PCM sample available");
+                }
+                catch (IOException)
+                {
+                    check(live.Progress().HandedToPlayback == new Tick(masterSamples - 1) && !live.Close(Ticket),
+                        "one provider sample short retires playback without delivering its final PCM or closing successfully");
+                }
+            }
+            else
+            {
+                await source.Completion.WaitAsync(timeout.Token);
+                check(live.ReadForPlayback(Ticket, audio) == 1 && audio[0] == .25f
+                    && live.Present(Ticket, clock.Length, new float[1]) == LivePoseResult.Ended && live.Close(Ticket),
+                    "an exactly covered raw EOF releases the final PCM sample and closes at its approved endpoint");
+            }
         }
     }
 
@@ -376,7 +494,7 @@ internal static class Audio2FaceLiveServiceTests
         var speech = new SpeechRequest(wav, authorization, installation, terms, map, Clock, new(Trim), new(Trim + Duration));
         var admission = Save("admission", "rights", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", TaskId,
             "model-to-performance-audio2face-live", true, expiry, speech, rig));
-        var narrowQueue = scenario == "backpressure";
+        var narrowQueue = scenario is "backpressure" or "refill";
         if (narrowQueue)
         {
             var parent = Directory.CreateDirectory(workspace.Resolve("state/audio2face/live"));
