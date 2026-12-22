@@ -222,11 +222,19 @@ function waveInfo(...children) {
   }
   return bytes;
 }
+function withoutWaveFact(bytes, factOffset) {
+  const changed = new Uint8Array(bytes.length - 12);
+  changed.set(bytes.subarray(0, factOffset));
+  changed.set(bytes.subarray(factOffset + 12), factOffset);
+  new DataView(changed.buffer).setUint32(4, changed.length - 8, true);
+  return changed;
+}
 const au = new Uint8Array(24 + decodedFrames * 2);
 const auHeader = new DataView(au.buffer);
 [0x2e736e64, 24, decodedFrames * 2, 3, rate, 1].forEach((value, index) => auHeader.setUint32(index * 4, value));
 const pcmWave = localAudio.bytes;
 const voicedFloat = fixtureWave(decodedFrames, {float: true});
+const compactFloat = fixtureWave(decodedFrames, {float: true, extendedFloat: false});
 const infoName = waveChunk('INAM', new Uint8Array([65, 66, 0]));
 const shortInfo = waveChunk('INAM', new Uint8Array(4)).subarray(0, 8);
 const nestedAudio = waveChunk('LIST', new TextEncoder().encode('wavl'));
@@ -237,6 +245,9 @@ for (const [bytes, error] of [
   [fixtureWave(decodedFrames * 2, {sampleRate: rate * 2}), /native sample rate/],
   [fixtureWave(decodedFrames + 1), /native frame count/],
   [au, /RIFF\/WAVE/],
+  [withoutWaveFact(voicedFloat, 38), /float WAV needs a fact/],
+  [withoutWaveFact(compactFloat, 36), /float WAV needs a fact/],
+  [revisedWave(voicedFloat, view => view.setUint16(36, 1, true)), /RIFF\/WAVE/],
   [revisedWave(voicedFloat, view => view.setUint32(46, decodedFrames - 1, true)), /fact frame count/],
   [appendWaveChunk(voicedFloat, 'fact', voicedFloat.subarray(46, 50)), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'fact', new Uint8Array(2)), /RIFF\/WAVE/],
@@ -261,11 +272,13 @@ for (const [bytes, error] of [
   assert.equal(invalidWave.calls.decodes, 0, 'An invalid approved source cannot reach the browser decoder.');
 }
 const floatWithInfo = appendWaveChunk(voicedFloat, 'LIST', waveInfo(infoName));
-const floatDecode = controlledAudioContext(floatWithInfo);
-const floatPreview = await openThreePerformanceReview({...options, audioContext: floatDecode.audioContext,
-  localAudio: exactLocalBytes(floatWithInfo)});
-assert.equal(floatDecode.calls.decodes, 1);
-await floatPreview.dispose();
+for (const bytes of [compactFloat, floatWithInfo]) {
+  const floatDecode = controlledAudioContext(bytes);
+  const floatPreview = await openThreePerformanceReview({...options, audioContext: floatDecode.audioContext,
+    localAudio: exactLocalBytes(bytes)});
+  assert.equal(floatDecode.calls.decodes, 1);
+  await floatPreview.dispose();
+}
 const wrongChannels = controlledAudioContext();
 const decodeMono = wrongChannels.audioContext.decodeAudioData;
 wrongChannels.audioContext.decodeAudioData = raw => ({...decodeMono(raw), numberOfChannels: 2});
@@ -279,8 +292,20 @@ await assert.rejects(openThreePerformanceReview({...options, diagnostics: {packa
 await assert.rejects(openThreePerformanceReview({...options, cameras: {...cameras, gameplay: cameras['close-up']}}), /distinct/);
 const outsidePicture = 'blob:https://review.example/98ec9bbf-818d-49bb-9417-84b1cee60d0b';
 class UnopenedLoader {
-  constructor() { assert.fail('An authored external GLB URI reached the loader.'); }
+  constructor() { assert.fail('An inadmissible preview reached the loader.'); }
 }
+for (const [field, value] of [
+  ['sha256', [localAudio.approval.sha256]], ['sha256', localAudio.approval.sha256 + '\n'],
+  ['assetId', [approvedAudio.assetId]], ['assetId', approvedAudio.assetId + '\n'],
+  ['playableStart', [approvedAudio.playableStart]], ['playableStart', '0120'],
+  ['playableEnd', approvedAudio.playableStart], ['sampleRate', String(rate)],
+  ['decodedFrames', String(decodedFrames)], ['decodedFrames', Number(approvedAudio.playableEnd) - 1]
+]) {
+  const candidate = {...localAudio, approval: {...localAudio.approval, [field]: value}};
+  await assert.rejects(openThreePerformanceReview({...options, GLTFLoader: UnopenedLoader, localAudio: candidate,
+    runtime: {...runtime, read() { assert.fail('Malformed audio approval reached package I/O.'); }}}), /approved local audio bytes/);
+}
+console.log('PASS: malformed local audio approval fields are rejected before package reads or loader construction.');
 for (const editDocument of [
   gltf => { gltf.buffers[0].uri = outsidePicture; },
   gltf => { gltf.images = [{uri: outsidePicture}]; }

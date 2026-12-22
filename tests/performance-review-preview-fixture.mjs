@@ -23,16 +23,18 @@ async function digest(bytes) {
   return Array.from(hash, value => value.toString(16).padStart(2, '0')).join('');
 }
 
-export function fixtureWave(frames, {silent = false, sampleRate = rate, float = false} = {}) {
+export function fixtureWave(frames, {silent = false, sampleRate = rate, float = false, extendedFloat = true} = {}) {
   const alignment = float ? 4 : 2;
-  const header = float ? 58 : 44;
+  const formatLength = float && extendedFloat ? 18 : 16;
+  const factOffset = 20 + formatLength;
+  const header = factOffset + (float ? 12 : 0) + 8;
   const bytes = new Uint8Array(header + frames * alignment);
   const data = new DataView(bytes.buffer);
   const string = (text, offset) => bytes.set(new TextEncoder().encode(text), offset);
   string('RIFF', 0);
   data.setUint32(4, bytes.length - 8, true);
   string('WAVEfmt ', 8);
-  data.setUint32(16, float ? 18 : 16, true);
+  data.setUint32(16, formatLength, true);
   data.setUint16(20, float ? 3 : 1, true);
   data.setUint16(22, 1, true);
   data.setUint32(24, sampleRate, true);
@@ -40,9 +42,9 @@ export function fixtureWave(frames, {silent = false, sampleRate = rate, float = 
   data.setUint16(32, alignment, true);
   data.setUint16(34, alignment * 8, true);
   if (float) {
-    string('fact', 38);
-    data.setUint32(42, 4, true);
-    data.setUint32(46, frames, true);
+    string('fact', factOffset);
+    data.setUint32(factOffset + 4, 4, true);
+    data.setUint32(factOffset + 8, frames, true);
   }
   string('data', header - 8);
   data.setUint32(header - 4, frames * alignment, true);
@@ -54,7 +56,7 @@ export function fixtureWave(frames, {silent = false, sampleRate = rate, float = 
   return bytes;
 }
 
-export async function makeReviewFixture({voiced = true, silent = false, float = false, editDocument} = {}) {
+export async function makeReviewFixture({voiced = true, silent = false, float = false, extendedFloat = true, editDocument} = {}) {
   const glb = fixtureGlb({unlit: true, initialWink, initialBodyX, finalWink, finalBodyX, editDocument});
   const files = {'performance.glb': new Uint8Array(glb), 'bindings.json': encoded(bindings)};
   const identity = async name => ({path: name, bytes: files[name].length, sha256: await digest(files[name])});
@@ -67,7 +69,7 @@ export async function makeReviewFixture({voiced = true, silent = false, float = 
       if (!Object.hasOwn(files, name) || files[name].length > maxBytes) throw new Error('Unknown or oversized fixture artifact.');
       return files[name];
     }};
-  const bytes = voiced ? fixtureWave(decodedFrames, {silent, float}) : null;
+  const bytes = voiced ? fixtureWave(decodedFrames, {silent, float, extendedFloat}) : null;
   const localAudio = voiced ? {approval: {...approvedAudio, sha256: await digest(bytes), sampleRate: rate, decodedFrames}, bytes} : null;
   return {runtime, localAudio};
 }

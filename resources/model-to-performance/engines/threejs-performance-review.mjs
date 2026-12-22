@@ -4,6 +4,7 @@ import {bindPerformanceReview, prepareSealedThreePerformance, threeGltfNodeResol
 import {createWebAudioPerformanceTransport} from './web-audio-performance.mjs';
 
 const digestPattern = /^[a-f0-9]{64}$/;
+const assetIdPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
 const views = ['close-up', 'three-quarter', 'gameplay'];
 const passes = ['picture-and-audio', 'muted-motion', 'audio-only'];
 const noteKinds = new Set(['cue', 'tracking-loss', 'retime-anchor', 'lip-closure', 'worst-frame']);
@@ -39,11 +40,25 @@ function pinReviewNotes(diagnostics, packageSha256) {
 
 const localDialogueError = 'Supply only the separately approved local audio bytes and exact playable interval for this package.';
 
+function canonicalSample(value) {
+  if (typeof value !== 'string' || value.length > 16) return NaN;
+  const sample = Number(value);
+  return Number.isSafeInteger(sample) && sample >= 0 && String(sample) === value ? sample : NaN;
+}
+
 function pinLocalDialogue(local) {
   if (local == null) return null;
   const {approval, bytes} = local;
   require(approval && bytes instanceof Uint8Array && bytes.length > 0 && bytes.length <= audioLimit, localDialogueError);
   const {assetId, sha256, playableStart, playableEnd, sampleRate, decodedFrames} = approval;
+  const start = canonicalSample(playableStart);
+  const end = canonicalSample(playableEnd);
+  require(typeof assetId === 'string' && assetId.length <= 80 && assetId.trim() === assetId
+    && assetIdPattern.test(assetId) && isDigest(sha256)
+    && Number.isSafeInteger(sampleRate) && sampleRate > 0 && sampleRate <= 1000000000
+    && Number.isSafeInteger(decodedFrames) && decodedFrames <= sampleRate * 3600
+    && start < end && end <= decodedFrames,
+  localDialogueError);
   return {approval: {assetId, sha256, playableStart, playableEnd, sampleRate, decodedFrames}, bytes: new Uint8Array(bytes)};
 }
 
@@ -76,13 +91,13 @@ function verifyWaveClock(bytes, sampleRate, frames) {
     }
   }
 
-  let alignment = 0, channels = 0, dataLength = 0, factFrames;
+  let format = 0, alignment = 0, channels = 0, dataLength = 0, factFrames;
   for (let offset = 12; offset < bytes.length;) {
     const {tag, length, start, next} = readChunk(offset, bytes.length);
     offset = next;
     if (tag === 0x666d7420) { // fmt
       require(!alignment && (length === 16 || (length === 18 && view.getUint16(start + 16, true) === 0)), invalid);
-      const format = view.getUint16(start, true);
+      format = view.getUint16(start, true);
       channels = view.getUint16(start + 2, true);
       const rate = view.getUint32(start + 4, true);
       alignment = view.getUint16(start + 12, true);
@@ -100,6 +115,7 @@ function verifyWaveClock(bytes, sampleRate, frames) {
     } else if (tag === list) verifyList(start, length);
   }
   require(dataLength > 0, invalid);
+  require(format !== 3 || factFrames !== undefined, 'Local IEEE float WAV needs a fact frame count.');
   require(dataLength / alignment === frames, 'Local WAV native frame count differs from its approval.');
   require(factFrames === undefined || factFrames === frames, 'Local WAV fact frame count differs from its PCM data.');
   return channels;
@@ -118,11 +134,10 @@ async function bindLocalDialogue(context, local, sealed, signal) {
     return null;
   }
   const approval = local?.approval;
-  const {rate, length} = playbackBounds(sealed);
-  require(approval?.assetId === audio.assetId && isDigest(approval.sha256)
+  const {rate} = playbackBounds(sealed);
+  require(approval?.assetId === audio.assetId
     && approval.playableStart === sealed.audio.playableStart && approval.playableEnd === sealed.audio.playableEnd
-    && approval.sampleRate === rate && Number.isSafeInteger(approval.decodedFrames)
-    && approval.decodedFrames >= audio.start + length && approval.decodedFrames <= rate * 3600, localDialogueError);
+    && approval.sampleRate === rate, localDialogueError);
   require(context?.sampleRate === rate && typeof context.decodeAudioData === 'function'
     && typeof context.createGain === 'function', 'The review AudioContext must use the approved sample clock.');
   const approvedBytes = local.bytes;

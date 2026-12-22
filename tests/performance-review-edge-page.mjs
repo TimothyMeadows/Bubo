@@ -21,7 +21,7 @@ function pose(actor) {
 
 try {
   const audioContext = new AudioContext({sampleRate: rate});
-  const fixture = await makeReviewFixture({silent: true, float: true});
+  const fixture = await makeReviewFixture({silent: true, float: true, extendedFloat: false});
   fixture.runtime.buildSha256 = document.getElementById('engine-build').content;
   const cameras = {'close-up': camera(0.4, 0.4, 2), 'three-quarter': camera(2, 1.4, 3),
     gameplay: camera(2.5, 2.8, 4)};
