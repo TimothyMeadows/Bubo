@@ -237,6 +237,7 @@ ContactTimingFixtures.Run(Check, Reject);
 await PreparedCaptureProtectionFixtures.Run(Check);
 var streamCli = args is ["--stream-cli", var selectedCli] ? Path.GetFullPath(selectedCli) : null;
 BufferedPerformanceTests.Run(Check, Reject, streamCli);
+await SpeechMetadataCapFixtures.Run(Check, streamCli);
 Console.WriteLine($"PASS: {assertions} model-to-performance CPU assertions.");
 return 0;
 

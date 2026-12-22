@@ -41,5 +41,10 @@ public sealed record GpuProcessSpec(string Executable,string[] Arguments,string 
     // the lease in its reservation callback, with the original authority.
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
     public GpuInputIdentity? ParentVerifiedWave { get; init; }
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? AuthorityExpiresAt { get; init; }
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+    public GpuReferenceLimit[]? ReferenceLimits { get; init; }
 }
 public sealed record GpuInputIdentity(string Path,string Sha256);
+public sealed record GpuReferenceLimit(string Path,string Kind,string Sha256,long MaximumBytes);

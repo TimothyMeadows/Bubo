@@ -13,10 +13,13 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 {
     static readonly StringComparer Comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     static readonly StringComparison Comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    internal TimeProvider AuthorityTime { get; init; } = TimeProvider.System;
     internal sealed record PreparedSpeech(HostNativeProcess Runner, FileIdentity[] Closure, string Directory,
-        FileIdentity Pcm, int ProviderSampleCount, DecodedWave? PlayableAudio, HostExecutionContext? Scope = null);
+        FileIdentity Pcm, int ProviderSampleCount, DecodedWave? PlayableAudio, HostExecutionContext? Scope = null,
+        DateTimeOffset? Deadline = null);
 
-    sealed record NativeSpeechAdmission(SpeechNativeInput Input, HostExecutionContext Scope, Action<CancellationToken> Verify);
+    sealed record NativeSpeechAdmission(SpeechNativeInput Input, HostExecutionContext Scope, Action<CancellationToken> Verify,
+        DateTimeOffset Deadline);
 
     public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation) => GenerateOwned(input, null, reserve, cancellation);
@@ -86,19 +89,18 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
 
     NativeSpeechAdmission AdmitSpeech(SpeechNativeInput input, Action? additional, CancellationToken cancellation)
     {
-        var scope = PerformanceAudioContext.EnsureWaveCustody(host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput,
-            new Dictionary<FileIdentity, long>
-            {
-                [input.InstallationRef] = 1_048_576,
-                [input.Map] = 262_144,
-                [input.Authorization] = 65_536,
-                [input.Terms] = 65_536
-            });
+        _ = host.RegisteredReferenceByteLimit(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes);
+        var scope = ScopeSpeech(input, cancellation);
         scope.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
         var scopedWorkspace = new Workspace(scope.Root, scope);
         var bound = input.BindRegisteredSelection(scopedWorkspace, cancellation);
-        return new(bound, scope, bound.BindAuthority(scopedWorkspace, cancellation, additional));
+        var authority = bound.BindAuthority(scopedWorkspace, cancellation, additional, out var deadline, AuthorityTime);
+        return new(bound, scope, authority, deadline);
     }
+
+    HostExecutionContext ScopeSpeech(SpeechNativeInput input, CancellationToken cancellation) =>
+        PerformanceAudioContext.EnsureWaveCustody(host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput,
+            PerformanceAudioContext.SpeechMetadataBounds(input.InstallationRef, input.Map, input.Authorization, input.Terms, input.LiveAdmission));
 
     PreparedSpeech Prepare(NativeSpeechAdmission admission, bool keepPlayableAudio, CancellationToken cancellation)
     {
@@ -135,7 +137,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
                 var pcmPath = input.Attempt + "/audio.pcm";
                 var recordedPcm = WriteOwnedPcm(workspace.ResolveWrite(pcmPath), pcmPath, install.SamplingRate, pcm, cancellation, Revalidate);
                 if (!keepPlayableAudio) Array.Clear(decoded.Samples);
-                return new PreparedSpeech(runner, closure, directory, recordedPcm, pcm.Length, keepPlayableAudio ? decoded : null, scope);
+                return new PreparedSpeech(runner, closure, directory, recordedPcm, pcm.Length, keepPlayableAudio ? decoded : null,
+                    scope, admission.Deadline);
             }
             finally { Array.Clear(pcm); }
         }
@@ -205,6 +208,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             // The guardian has already rehashed the declared files under the lease.
             // Check the complete directory inventory again so new dependencies cannot join the launch.
             _ = AdmitInstallation(input.Installation, token, verifyBytes: false);
+            verifyAuthority(token);
             return reserve(token);
         }, cancellation, crypto?.Identity, verifyAuthority);
         _ = AdmitInstallation(input.Installation, cancellation);
@@ -227,19 +231,20 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         Action<CancellationToken>? verifyAuthority = null)
     {
         var install = input.Installation;
-        var scoped = prepared.Scope ?? PerformanceAudioContext.EnsureWaveCustody(
-            host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput);
+        var scoped = prepared.Scope ?? ScopeSpeech(input, cancellation);
         scoped.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
         var scopedWorkspace = new Workspace(scoped.Root, scoped);
         verifyAuthority ??= token => input.RevalidateAuthority(scopedWorkspace, token);
         var runner = prepared.Scope is not null || ReferenceEquals(scoped, host) ? prepared.Runner : new HostNativeProcess(scoped, new NativeProcess());
-        Task VerifyAndReserve(CancellationToken token)
+        async Task VerifyAndReserve(CancellationToken token)
         {
             void VerifyAuthority() => verifyAuthority(token);
             VerifyAuthority();
             scoped.VerifyBoundedReference(input.Wav.Path, "input", input.Wav.Sha256, PcmWave.MaximumBytes,
                 token, minimumBytes: 44, beforeBody: VerifyAuthority);
-            return reserve(token);
+            VerifyAuthority();
+            await reserve(token);
+            VerifyAuthority();
         }
         var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Authorization, input.Map,
             prepared.Pcm })
@@ -268,7 +273,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
             host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds))
         {
-            ParentVerifiedWave = new(input.Wav.Path, input.Wav.Sha256)
+            ParentVerifiedWave = new(input.Wav.Path, input.Wav.Sha256),
+            AuthorityExpiresAt = prepared.Deadline
         };
         return runner.RunGpu(spec, cancellation, VerifyAndReserve);
     }

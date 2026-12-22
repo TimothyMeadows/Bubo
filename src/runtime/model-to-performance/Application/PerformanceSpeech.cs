@@ -31,7 +31,7 @@ public sealed partial class PerformanceService
     }
 
     AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation,
-        Action<CancellationToken>? verifyAdditionalAuthority = null)
+        Action<CancellationToken>? verifyAdditionalAuthority = null, FileIdentity? liveAdmission = null)
     {
         if (context.Pipeline != "LOCAL" || !context.HasExplicitMediaStateRoot)
             throw new InvalidOperationException("Audio2Face speech requires an explicit full-art LOCAL media policy and shared media state.");
@@ -48,7 +48,8 @@ public sealed partial class PerformanceService
         var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms, cancellation);
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144, cancellation: cancellation);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
-        var audioContext = PerformanceAudioContext.EnsureWaveCustody(context, cancellation);
+        var audioContext = PerformanceAudioContext.EnsureWaveCustody(context, cancellation, metadata:
+            PerformanceAudioContext.SpeechMetadataBounds(selection.Installation, selection.Map, selection.Authorization, selection.Terms, liveAdmission));
         void CheckRights(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -84,7 +85,7 @@ public sealed partial class PerformanceService
         var claims = context.MediaStateRoot + "/model-to-performance/audio2face/" + selection.Wav.Sha256;
         var input = new SpeechNativeInput(attempt, install, selection.Installation, selection.Terms, selection.Wav,
             selection.Authorization, selection.Map, mapping, selection.Clock, selection.PlayableStart, selection.PlayableEnd,
-            terms.MaximumAttempts);
+            terms.MaximumAttempts) { LiveAdmission = liveAdmission };
         Task Reserve(CancellationToken token)
         {
             Fresh(token);
@@ -99,7 +100,7 @@ public sealed partial class PerformanceService
             if (original is < 1 or > 16 || Directory.EnumerateFiles(workspace.Resolve(claims), "claim-*.json")
                     .Take(Math.Min(original, input.MaximumAttempts)).Count() >= Math.Min(original, input.MaximumAttempts))
                 throw new InvalidOperationException("The immutable Audio2Face attempt allowance for this source is exhausted.");
-            token.ThrowIfCancellationRequested();
+            VerifyPlaybackAuthority(token);
             _ = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
             {
                 task = context.TaskId, attempt, RequestId = requestId, selection.Wav, selection.Installation, selection.Terms,

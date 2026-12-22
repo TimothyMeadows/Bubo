@@ -16,6 +16,9 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
     FileIdentity Terms, FileIdentity Wav, FileIdentity Authorization, FileIdentity Map, Audio2FaceMap Mapping,
     Clock Clock, Tick PlayableStart, Tick PlayableEnd, int MaximumAttempts)
 {
+    public FileIdentity? LiveAdmission { get; init; }
+    public DateTimeOffset? LaunchDeadline { get; init; }
+
     public SpeechNativeInput BindRegisteredSelection(Workspace workspace, CancellationToken cancellation)
     {
         var host = workspace.HostContext ?? throw new InvalidOperationException("Speech requires protected host context.");
@@ -38,6 +41,10 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
         _ = BindAuthority(workspace, cancellation);
 
     public Action<CancellationToken> BindAuthority(Workspace workspace, CancellationToken cancellation, Action? additional = null)
+        => BindAuthority(workspace, cancellation, additional, out _);
+
+    public Action<CancellationToken> BindAuthority(Workspace workspace, CancellationToken cancellation, Action? additional,
+        out DateTimeOffset validUntil, TimeProvider? time = null)
     {
         var host = workspace.HostContext ?? throw new InvalidOperationException("Speech requires protected host context.");
         host.VerifyContextIdentity(cancellation);
@@ -55,10 +62,13 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
             || !terms.Authorized)
             throw new InvalidOperationException("Current Audio2Face terms must bind the exact installed model.");
         var expiresAt = grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt;
+        if (LaunchDeadline is DateTimeOffset deadline && deadline < expiresAt) expiresAt = deadline;
+        validUntil = expiresAt;
+        time ??= TimeProvider.System;
         void RequireCurrent(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (expiresAt <= DateTimeOffset.UtcNow)
+            if (expiresAt <= time.GetUtcNow())
                 throw new InvalidOperationException("Audio2Face speech-analysis authority or installation terms expired.");
         }
         void Verify(CancellationToken token)

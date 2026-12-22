@@ -7,9 +7,10 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
 {
     public bool SupportsPrivateMemoryLimit => inner.SupportsPrivateMemoryLimit;
 
-    void Admit(string executable, string cwd, string log, int seconds, long logBytes, long? privateBytes)
+    void Admit(string executable, string cwd, string log, int seconds, long logBytes, long? privateBytes,
+        CancellationToken cancellation)
     {
-        context.ValidateFresh();
+        context.ValidateFresh(cancellation);
         context.EnsureToolAllowed(executable);
         var fullCwd = Path.GetFullPath(cwd);
         if (!fullCwd.Equals(context.Root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
@@ -19,13 +20,14 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
             throw new InvalidOperationException("Native request exceeds the host timeout/log budget; nothing launched");
         if (privateBytes is <= 0 || (context.MaxPrivateBytes is { } maximum && privateBytes > maximum))
             throw new InvalidOperationException("Native request exceeds the host memory budget; nothing launched");
+        cancellation.ThrowIfCancellationRequested();
     }
 
     public Task Run(string executable, IEnumerable<string> arguments, string cwd, string log,
         int seconds, CancellationToken cancellation = default, long maximumLogBytes = 16777216,
         IReadOnlyDictionary<string, string>? environment = null)
     {
-        Admit(executable, cwd, log, seconds, maximumLogBytes, context.MaxPrivateBytes);
+        Admit(executable, cwd, log, seconds, maximumLogBytes, context.MaxPrivateBytes, cancellation);
         if (context.MaxPrivateBytes is { } memory)
             return inner.RunWithLimits(executable, arguments, cwd, log, seconds, memory, cancellation, maximumLogBytes, environment);
         return inner.Run(executable, arguments, cwd, log, seconds, cancellation, maximumLogBytes, environment);
@@ -35,7 +37,7 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
         int seconds, long maximumPrivateBytes, CancellationToken cancellation = default,
         long maximumLogBytes = 16777216, IReadOnlyDictionary<string, string>? environment = null)
     {
-        Admit(executable, cwd, log, seconds, maximumLogBytes, maximumPrivateBytes);
+        Admit(executable, cwd, log, seconds, maximumLogBytes, maximumPrivateBytes, cancellation);
         return inner.RunWithLimits(executable, arguments, cwd, log, seconds, maximumPrivateBytes,
             cancellation, maximumLogBytes, environment);
     }
@@ -45,7 +47,7 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
     {
         cancellation.ThrowIfCancellationRequested();
         image.RequirePath(executable);
-        Admit(executable, cwd, log, seconds, maximumLogBytes, context.MaxPrivateBytes);
+        Admit(executable, cwd, log, seconds, maximumLogBytes, context.MaxPrivateBytes, cancellation);
         if (inner is not NativeProcess native)
             throw new PlatformNotSupportedException("The selected native runner does not support bounded binary streams.");
         return native.RunWithIo(executable, arguments, cwd, log, seconds, context.MaxPrivateBytes, io,
@@ -56,7 +58,7 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
     {
         var selected=request with {MaximumPrivateBytes=request.MaximumPrivateBytes??context.MaxPrivateBytes};
         GpuGuardian.RequireParentWaveAuthority(context,selected,beforeStart);
-        Admit(selected.Executable,selected.WorkingDirectory,selected.Log,selected.TimeoutSeconds,selected.MaximumLogBytes,selected.MaximumPrivateBytes);
+        Admit(selected.Executable,selected.WorkingDirectory,selected.Log,selected.TimeoutSeconds,selected.MaximumLogBytes,selected.MaximumPrivateBytes,cancellation);
         if(selected.MaximumPrivateBytes is not null && !inner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("Selected GPU memory ceiling is unavailable; no unbounded launch");
         return GpuGuardian.Run(context,selected,cancellation,beforeStart);

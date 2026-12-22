@@ -55,7 +55,7 @@ public sealed partial class PerformanceService
         {
             endpointRegistration = token.Register(retirement.Cancel);
             var admitted = AdmitLiveSpeech(exactOpen, requestId, retirement.Token);
-            var input = admitted.Speech.Input;
+            var input = admitted.Speech.Input with { LaunchDeadline = admitted.ExpiresAt };
             workerAttempt = input.Attempt;
             var remaining = admitted.ExpiresAt - (time ?? TimeProvider.System).GetUtcNow();
             if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("Incremental Audio2Face access expired before opening playback.");
@@ -167,7 +167,7 @@ public sealed partial class PerformanceService
             if (admission.ExpiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Incremental Audio2Face authorization expired during verification.");
         }
-        var admitted = AdmitSpeech(open.Speech, requestId, cancellation, VerifyLiveDecision);
+        var admitted = AdmitSpeech(open.Speech, requestId, cancellation, VerifyLiveDecision, open.Admission);
         var rig = Registered<Rig>(open.Rig, "input", 1_048_576, cancellation: cancellation);
         var rigChannels = Mixer.ValidateRig(rig);
         var bindings = admitted.Input.Mapping.Bindings.OrderBy(binding => binding.Channel, StringComparer.Ordinal).ToArray();

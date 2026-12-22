@@ -8,6 +8,8 @@ namespace Bubo.Performance.Application;
 public static class PerformanceAudioContext
 {
     const int MetadataMaximum = 65_536;
+    const int InstallationMaximum = 1_048_576;
+    const int MapMaximum = 262_144;
     const int FaceMaximum = 16 * 1024 * 1024;
 
     public static HostExecutionContext Load(string root, string path, string operation, string requestPath,
@@ -41,6 +43,16 @@ public static class PerformanceAudioContext
             var request = PerformanceJson.Load<PerformanceRequest>(workspace, requestRef, MetadataMaximum,
                 PerformanceRequests.ValidateShape, cancellation).Value;
             PerformanceRequests.Validate(request, operation);
+            void BoundSpeech(SpeechRequest speech)
+            {
+                PerformanceJson.ValidateIdentity(speech.Wav);
+                if (!IsWavePath(speech.Wav.Path))
+                    throw new InvalidOperationException("Audio2Face speech expects the exact authorized WAV take.");
+                _ = context.RegisteredReferenceByteLimit(speech.Wav.Path, "input", speech.Wav.Sha256, PcmWave.MaximumBytes);
+                foreach (var (reference, kind, limit) in SpeechReferences(speech.Installation, speech.Map, speech.Authorization, speech.Terms))
+                    Bound(reference, kind, limit);
+            }
+            if (request.Speech is { } speech) BoundSpeech(speech);
             if (request.Stream is { } stream)
             {
                 Bound(stream.Open, "input", MetadataMaximum);
@@ -57,6 +69,8 @@ public static class PerformanceAudioContext
                     var open = PerformanceJson.Load<Audio2FaceLiveOpen>(workspace, stream.Open, MetadataMaximum,
                         cancellation: cancellation).Value;
                     Bound(open.Admission, "rights", MetadataMaximum);
+                    Bound(open.Rig, "input", InstallationMaximum);
+                    BoundSpeech(open.Speech);
                 }
                 else throw new InvalidOperationException("Select a declared local performance stream profile.");
             }
@@ -71,18 +85,41 @@ public static class PerformanceAudioContext
     public static HostExecutionContext EnsureWaveCustody(HostExecutionContext context, CancellationToken cancellation,
         Func<string, Stream>? openWave = null, IReadOnlyDictionary<FileIdentity, long>? metadata = null)
     {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        long? MetadataLimit(Bubo.Host.HostFileReference reference) => metadata?.Where(pair =>
+            pair.Key.Sha256 == reference.Sha256 && pair.Key.Path.Equals(reference.Path, comparison)).Select(pair => (long?)pair.Value).Min();
         var needsDeferral = context.References.Any(reference => IsPrivateWave(reference)
             && !context.IsDeferredReference(reference.Path, reference.Kind, reference.Sha256));
         var needsBounds = metadata is not null && context.References.Any(reference =>
-            metadata.TryGetValue(new FileIdentity(reference.Path, reference.Sha256), out var bound)
+            MetadataLimit(reference) is long bound
             && context.RegisteredReferenceByteLimit(reference.Path, reference.Kind, reference.Sha256, long.MaxValue) > bound);
         if (!needsDeferral && !needsBounds) return context;
-        var verification = WaveVerification(openWave ?? File.OpenRead) with
+        var verification = WaveVerification(openWave ?? OpenDefaultWave) with
         {
-            MaximumVerifiedBytes = reference =>
-                metadata is not null && metadata.TryGetValue(new(reference.Path, reference.Sha256), out var bound) ? bound : null
+            MaximumVerifiedBytes = MetadataLimit
         };
         return context.WithDeferredReferences(verification, cancellation);
+    }
+
+    static Stream OpenDefaultWave(string file) => OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
+        ? NativeFileCustody.OpenSingleLinkInput(file) : File.OpenRead(file);
+
+    public static IReadOnlyDictionary<FileIdentity, long> SpeechMetadataBounds(FileIdentity installation, FileIdentity map,
+        FileIdentity authorization, FileIdentity terms, FileIdentity? liveAdmission = null)
+    {
+        var bounds = SpeechReferences(installation, map, authorization, terms).GroupBy(entry => entry.Reference)
+            .ToDictionary(entries => entries.Key, entries => entries.Min(entry => entry.Limit));
+        if (liveAdmission is not null) bounds[liveAdmission] = MetadataMaximum;
+        return bounds;
+    }
+
+    static IEnumerable<(FileIdentity Reference, string Kind, long Limit)> SpeechReferences(FileIdentity installation,
+        FileIdentity map, FileIdentity authorization, FileIdentity terms)
+    {
+        yield return (installation, "input", InstallationMaximum);
+        yield return (map, "input", MapMaximum);
+        yield return (authorization, "rights", MetadataMaximum);
+        yield return (terms, "rights", MetadataMaximum);
     }
 
     static bool IsPrivateWave(Bubo.Host.HostFileReference reference) => reference.Kind == "input" && IsWavePath(reference.Path);

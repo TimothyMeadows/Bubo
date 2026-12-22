@@ -1,0 +1,175 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Bubo.Performance.Application;
+using Bubo.Performance.Domain;
+using Hephaera.AssetProduction;
+
+internal static class SpeechMetadataCapFixtures
+{
+    const string HostPath = "inputs/context.json";
+    static readonly string[] Roles = ["installation", "map", "authorization", "terms"];
+
+    internal static async Task Run(Action<bool, string> check, string? cli)
+    {
+        var parent = Directory.CreateTempSubdirectory("bubo-speech-metadata-caps-");
+        try
+        {
+            foreach (var operation in new[] { "speech", "stream" })
+            {
+                var valid = Create(Path.Combine(parent.FullName, operation, "valid"), operation);
+                string? selected = null;
+                var reads = 0;
+                Stream Observe(string path) => path == selected ? new ObservedMetadata(path, () => reads++) : File.OpenRead(path);
+                var current = PerformanceAudioContext.Load(valid.Root, HostPath, operation, valid.Dispatch.Path,
+                    _ => throw new InvalidOperationException("A metadata check may never open the protected WAV."), Observe, default);
+                foreach (var role in Roles)
+                {
+                    var item = valid.Metadata[role];
+                    selected = Path.GetFullPath(item.Identity.Path, valid.Root);
+                    var original = File.ReadAllBytes(selected);
+                    try
+                    {
+                        File.WriteAllBytes(selected, Pad(original, item.Limit + 1));
+                        reads = 0;
+                        AssertBound(() => current.ValidateFresh(), () => reads, check, operation + " repeated " + role);
+                    }
+                    finally { File.WriteAllBytes(selected, original); }
+
+                    var oversized = Create(Path.Combine(parent.FullName, operation, role), operation, role);
+                    selected = Path.GetFullPath(oversized.Metadata[role].Identity.Path, oversized.Root);
+                    reads = 0;
+                    AssertBound(() => _ = PerformanceAudioContext.Load(oversized.Root, HostPath, operation, oversized.Dispatch.Path,
+                        _ => throw new InvalidOperationException("A metadata check may never open the protected WAV."), Observe, default),
+                        () => reads, check, operation + " startup " + role);
+                    if (cli is not null) await CliBound(cli, oversized, operation, role, check);
+                }
+            }
+        }
+        finally { parent.Delete(recursive: true); }
+    }
+
+    static void AssertBound(Action action, Func<int> readCount, Action<bool, string> check, string boundary)
+    {
+        var rejected = false;
+        try { action(); }
+        catch (InvalidOperationException error) when (error.Message.Contains("size is outside its verified byte bounds", StringComparison.Ordinal))
+        { rejected = true; }
+        check(rejected && readCount() == 0, "selected speech metadata is bounded before any body read: " + boundary);
+    }
+
+    static async Task CliBound(string cli, Fixture fixture, string operation, string role, Action<bool, string> check)
+    {
+        var info = new ProcessStartInfo(Path.GetExtension(cli).Equals(".dll", StringComparison.OrdinalIgnoreCase) ? "dotnet" : cli)
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        if (info.FileName == "dotnet") info.ArgumentList.Add(cli);
+        foreach (var argument in new[] { "model-to-performance", operation, "--api-version", "2", "--root", fixture.Root,
+            "--host-context", HostPath, "--request", fixture.Dispatch.Path }) info.ArgumentList.Add(argument);
+        using var process = Process.Start(info) ?? throw new InvalidOperationException("Unable to start the protected speech CLI fixture.");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+        var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+            using var response = JsonDocument.Parse(await stdout);
+            var detail = await stderr;
+            check(process.ExitCode != 0 && response.RootElement.GetProperty("status").GetString() == "failed"
+                && response.RootElement.GetProperty("error").GetString()!.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)
+                && detail.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)
+                && !Directory.Exists(Path.Combine(fixture.Root, "state")),
+                "real CLI refuses the independently oversized metadata before publishing session or worker state: " + operation + " " + role);
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync(CancellationToken.None);
+        }
+    }
+
+    static Fixture Create(string root, string operation, string? oversized = null)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "inputs"));
+        var references = new List<object>();
+        var metadata = new Dictionary<string, (FileIdentity, int)>();
+        FileIdentity SaveBytes(string name, string kind, byte[] bytes)
+        {
+            var path = $"inputs/{name}";
+            File.WriteAllBytes(Path.GetFullPath(path, root), bytes);
+            var identity = new FileIdentity(path, PerformanceJson.Hash(bytes));
+            references.Add(new { identity.Path, identity.Sha256, kind });
+            return identity;
+        }
+        FileIdentity Save<T>(string name, string kind, T value, int limit = 0)
+        {
+            var document = PerformanceJson.Encode(value);
+            var identity = SaveBytes(name + ".json", kind, oversized == name ? Pad(document, limit + 1) : document);
+            if (limit > 0) metadata.Add(name, (identity, limit));
+            return identity;
+        }
+        const string task = "guard-metadata";
+        var expires = DateTimeOffset.UtcNow.AddMinutes(10);
+        var wav = SaveBytes("take.wav", "input", [7, 4, 2]);
+        var policy = Save("media", "policy", new { fixture = true });
+        var payload = new FileIdentity("tools/inert", new string('a', 64));
+        var installation = Save("installation", "input", new SpeechInstallation("bubo-audio2face-installation/v1",
+            "1ca0f02535ed774f5dbcd724a31cd486368dc783", "win-x64", "regression", "fixture", "tools",
+            payload, payload, [payload], 16_000), 1_048_576);
+        var map = Save("map", "input", new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "jaw", "jaw", 0)]), 262_144);
+        var authorization = Save("authorization", "rights", new InputAuthorization("bubo-performance-input-authorization/v1",
+            task, "model-to-performance", "speech-analysis", wav, expires, true), 65_536);
+        var terms = Save("terms", "rights", new SpeechTerms("bubo-audio2face-terms/v1", task, "local-audio2face-inference",
+            installation, "fixture", expires, true, 1), 65_536);
+        var speech = new SpeechRequest(wav, authorization, installation, terms, map, new Clock(16_000, new Tick(20)), new Tick(0), new Tick(20));
+        FileIdentity dispatch;
+        if (operation == "speech")
+            dispatch = Save("dispatch", "input", new PerformanceRequest("bubo-performance-request/v1", task, operation, Speech: speech));
+        else
+        {
+            var rig = Save("rig", "input", new Rig("bubo-face-rig/v1", new string('b', 64),
+                [new("jaw", "articulation", new("shapeKeyWeight", "Face", "Jaw"), 0, 0, 1)]));
+            var admission = Save("live", "rights", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", task,
+                "model-to-performance-audio2face-live", true, expires, speech, rig));
+            var limits = new LivePerformanceLimits(16_000, 1, 64, 4, 4, 2, 2, 1, 2, 40,
+                TimeSpan.FromSeconds(10), LiveUnderrun.HoldThenRelease);
+            var open = Save("open", "input", new Audio2FaceLiveOpen("bubo-audio2face-live-open/v1", true,
+                new(Guid.NewGuid(), 1), speech, rig, admission, limits));
+            dispatch = Save("dispatch", "input", new PerformanceRequest("bubo-performance-request/v1", task, operation,
+                Stream: new BufferedStreamRequest(true, open, BufferedPerformancePipe.CreateEndpoint()) { Profile = "audio2face-3d-regression" }));
+        }
+        File.WriteAllBytes(Path.GetFullPath(HostPath, root), PerformanceJson.Encode(new
+        {
+            schemaVersion = "bubo-host-context/v1", projectRoot = root, task,
+            roots = new { state = "state", staging = "staging", mediaState = "media-state", inputs = new[] { "inputs" },
+                tools = new[] { "tools" }, outputs = Array.Empty<string>() },
+            policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy, libraries = Array.Empty<string>(),
+                engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = policy.Sha256, registrySha256 = policy.Sha256 } },
+            references, tools = Array.Empty<string>(), budgets = new { timeoutSeconds = 20, maxLogBytes = 65_536 },
+            permissions = new { promotion = false, provisioning = false }
+        }));
+        return new(root, dispatch, metadata);
+    }
+
+    static byte[] Pad(byte[] document, int length)
+    {
+        var padded = new byte[length];
+        document.CopyTo(padded, 0);
+        padded.AsSpan(document.Length).Fill((byte)' ');
+        return padded;
+    }
+
+    sealed class ObservedMetadata(string file, Action read) : FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)
+    {
+        public override int Read(Span<byte> buffer)
+        {
+            read();
+            return base.Read(buffer);
+        }
+        public override int ReadByte()
+        {
+            read();
+            return base.ReadByte();
+        }
+    }
+
+    sealed record Fixture(string Root, FileIdentity Dispatch, IReadOnlyDictionary<string, (FileIdentity Identity, int Limit)> Metadata);
+}
