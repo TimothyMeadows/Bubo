@@ -16,11 +16,14 @@ Run from Bubo with a fresh evidence path. The following options select the Windo
 ```powershell
 python tests/test-performance-godot.py --godot $godot --package $portable `
   --package-sha256 $packageSha256 --evidence .bubo/godot-qualification `
-  --audio-driver WASAPI --require-hardware-audio --pack
+  --audio-driver WASAPI --require-hardware-audio --expect-architecture arm64 `
+  --pack --check-seek-rejections
 ```
 
 Use `--headless-display` to inspect engine state without rendering screenshots. Select the audio driver independently. The optional Windows ARM64 check exports a data-only PCK, then launches it with the same Godot executable from an empty directory. Audio evidence measures the engine's playback clock.
 
-The report binds the engine binary, GLB, converted curves, synthetic 24 kHz WAV, fixture and receiver source. The played interval starts at WAV sample 1200. Godot's `AudioStreamPlayer` and mix latency supply the face clock. A paused seek holds the requested face pose and starts a new decoded stream at the exact offset on resume. A playing seek must reach the selected offset promptly. The fixture stops the actor's audio on tree exit and verifies that the old face binding cannot be applied after removal. [Godot audio synchronization](https://docs.godotengine.org/en/stable/tutorials/audio/sync_with_audio.html)
+The report records the launcher digest separately from the actual Godot executable path, digest and binary architecture observed inside each run. The staged package manifest is authenticated before parsing, and each dependency is checked against that exact manifest. Run `python tests/test-performance-godot-staging.py` to exercise changed manifests and dependency custody.
+
+The played interval starts at WAV sample 1200. Godot's `AudioStreamPlayer` and mix latency supply the face clock. A paused seek holds the requested face pose and starts a new decoded stream at the selected offset on resume. The fixture estimates the decoded origin after each seek from measured playback and elapsed time and applies a 480-sample tolerance. The optional failure controls shift the selected offset by a full 1,200 samples and require each path to reject it. The fixture stops the actor's audio on tree exit and verifies that the old face binding cannot be applied after removal. [Godot audio synchronization](https://docs.godotengine.org/en/stable/tutorials/audio/sync_with_audio.html), [Godot binary architecture](https://docs.godotengine.org/en/4.6/classes/class_engine.html#class-engine-method-get-architecture-name)
 
 The imported `SmithFace` retains both primitive surfaces as one Godot mesh with asymmetric blink deformation. The fixture checks both independent actors' named morphs and signed local jaw, the original ForgeIdle hand and hammer hierarchy, and preserved equipment transforms after applying the face. `project-playback` and `pack-playback` retain the logs and, when a display is selected, the two-actor image and independent paused and held captures. This is synthetic playback evidence for the recorded Godot build, renderer and audio driver.

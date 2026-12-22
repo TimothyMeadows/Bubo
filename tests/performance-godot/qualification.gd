@@ -4,6 +4,7 @@ const FaceDriver = preload("res://performance_face_driver.gd")
 const RATE := 24000
 const TRIM := 1200
 const LENGTH := 48000
+const SEEK_TOLERANCE := 480
 const IDLE := &"ForgeIdle"
 const JAW_REST := Quaternion(0.899394690990448, 0, 0, 0.43713751435279846)
 const FACE_PATH := NodePath("SmithRig/Skeleton3D/SmithFace")
@@ -23,6 +24,11 @@ func _initialize() -> void:
 
 func _qualify() -> void:
 	_fixture = JSON.parse_string(FileAccess.get_file_as_string("res://fixture-inputs.json"))
+	var runtime_path := OS.get_executable_path()
+	var runtime_digest := FileAccess.get_sha256(runtime_path)
+	var runtime_arch := Engine.get_architecture_name()
+	assert(runtime_digest == _fixture.engine_sha256 and (str(_fixture.expected_architecture).is_empty()
+		or runtime_arch == _fixture.expected_architecture), "The actual Godot runtime binary or architecture changed.")
 	_curves = FileAccess.get_file_as_bytes("res://curves.json")
 	var glb_source := "res://performance.glb" if FileAccess.file_exists("res://performance.glb") else "res://fixture-glb.bin"
 	assert(FileAccess.get_sha256(glb_source) == _fixture.glb_sha256)
@@ -97,16 +103,16 @@ func _qualify() -> void:
 	await process_frame
 	_pose(first, paused_seek)
 	player.stream_paused = false
-	player.play(float(TRIM + paused_seek) / RATE)
+	var resume_offset := await _seek_start(player, paused_seek, false)
+	if resume_offset.is_empty():
+		return
 	var resumed: Array[Dictionary] = await _observe_audio(first, paused_seek, 3)
-	assert(resumed[0].raw - TRIM < paused_seek + 2400 and resumed[0].elapsed_ms < 200,
-		"Resume missed the requested decoded offset.")
 
 	var seek := 24000
-	player.seek(float(TRIM + seek) / RATE)
+	var playing_offset := await _seek_start(player, seek, true)
+	if playing_offset.is_empty():
+		return
 	var sought: Array[Dictionary] = await _observe_audio(first, seek, 3)
-	assert(sought[0].raw - TRIM < seek + 2400 and sought[0].elapsed_ms < 200,
-		"The active seek missed the requested decoded offset.")
 	var before_interrupt: Dictionary = sought.back()
 	assert(before_interrupt.pose.weights[0] > 0.70 and absf(before_interrupt.pose.jaw_x) > 0.25,
 		"Interruption must start with actually animated lids and jaw.")
@@ -134,6 +140,7 @@ func _qualify() -> void:
 		"Reinstantiation changed the verified pose or the other actor.")
 	var report := {
 		"engine": Engine.get_version_info(), "display": DisplayServer.get_name(),
+		"runtime_executable": runtime_path, "runtime_sha256": runtime_digest, "runtime_architecture": runtime_arch,
 		"video_adapter": RenderingServer.get_video_adapter_name(), "audio_driver": AudioServer.get_driver_name(),
 		"audio_device": AudioServer.output_device, "output_latency_seconds": _latency,
 		"package_sha256": _fixture.package_sha256, "curves_sha256": _fixture.curves_sha256,
@@ -144,7 +151,8 @@ func _qualify() -> void:
 		"hammer_after_face": _v(hand_during_face.hammer.origin), "hammer_after_body": _v(body_mid.hammer.origin),
 		"raw_body_jaw": _q(jaw_from_body), "initial": initial, "pause": {
 			"raw_before": before_pause, "raw_held": at_pause, "sample": held_sample, "pose": paused, "rendered": rendered_hold,
-		}, "paused_seek": {"sample": paused_seek, "pose": seek_pose}, "resumed": resumed, "playing_seek": sought,
+		}, "paused_seek": {"sample": paused_seek, "pose": seek_pose}, "resume_offset": resume_offset, "resumed": resumed,
+		"playing_offset": playing_offset, "playing_seek": sought,
 		"interrupt": {"before": before_interrupt, "after": neutral}, "reinstantiated": recreated,
 	}
 	print("BUBO_GODOT_PERFORMANCE " + JSON.stringify(report))
@@ -239,6 +247,43 @@ func _pose(actor: Dictionary, tick: int) -> Dictionary:
 	assert(absf(actual.dot(_expected_jaw(tick))) > 0.99999 and absf(signed - 0.3 * amount) < 0.0002,
 		"The actual jaw rotation disagrees with the signed calibrated local X motion.")
 	return {"weights": weights, "jaw": _q(actual), "jaw_x": signed}
+
+
+func _seek_start(player: AudioStreamPlayer, sample: int, active: bool) -> Dictionary:
+	var operation := "Playing seek" if active else "Resume"
+	var raw_before := _raw_audio_sample(player)
+	var wanted := TRIM + sample
+	var scheduled := wanted
+	var flags := OS.get_cmdline_user_args()
+	if active and "--negative-playing-trim" in flags:
+		scheduled -= TRIM
+	if not active and "--negative-resume-trim" in flags:
+		scheduled += TRIM
+	var issued := Time.get_ticks_usec()
+	if active:
+		player.seek(float(scheduled) / RATE)
+	else:
+		player.play(float(scheduled) / RATE)
+	while Time.get_ticks_usec() - issued < 200000:
+		await process_frame
+		var elapsed := Time.get_ticks_usec() - issued
+		var elapsed_samples := roundi(float(elapsed) * RATE / 1000000)
+		var raw := _raw_audio_sample(player)
+		# Distinguish the forward seek from ordinary progress without requiring a sample near the target.
+		if raw <= 0 or (active and raw <= raw_before + elapsed_samples + TRIM):
+			continue
+		var mix := AudioServer.get_time_since_last_mix()
+		var origin := raw + roundi((mix - _latency) * RATE) - elapsed_samples
+		var error := origin - wanted
+		if absi(error) > SEEK_TOLERANCE:
+			push_error("%s started at the wrong decoded offset (%d samples)." % [operation, error])
+			quit(1)
+			return {}
+		return {"expected": wanted, "raw": raw, "raw_before": raw_before, "mix_seconds": mix,
+			"elapsed_us": elapsed, "measured_origin": origin, "offset_error_samples": error}
+	push_error(operation + " never produced a fresh decoded offset.")
+	quit(1)
+	return {}
 
 
 func _observe_audio(actor: Dictionary, from_sample: int, count: int) -> Array[Dictionary]:
