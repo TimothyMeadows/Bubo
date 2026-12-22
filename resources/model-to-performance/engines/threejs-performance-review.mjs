@@ -59,8 +59,9 @@ function verifyWaveClock(bytes, sampleRate, frames) {
     const tag = view.getUint32(offset);
     const length = view.getUint32(offset + 4, true);
     const start = offset + 8;
-    const next = start + length + (length & 1);
-    require(next <= boundary, invalid);
+    const end = start + length;
+    const next = end + (length & 1);
+    require(next <= boundary && (!(length & 1) || view.getUint8(end) === 0), invalid);
     return {tag, length, start, next};
   }
 
@@ -312,7 +313,7 @@ export async function openThreePerformanceReview({
 
   function present() {
     ready();
-    player.present(pass === 'audio-only' ? 'culled' : 'full');
+    player.present();
     const frame = inspect();
     if (action && pass !== 'audio-only') {
       action.paused = false;

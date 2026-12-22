@@ -55,7 +55,7 @@ if (!globalThis.ProgressEvent) {
 
 const {runtime, localAudio} = await makeReviewFixture();
 function controlledAudioContext(expectedBytes = localAudio.bytes) {
-  const calls = {starts: [], decodes: 0, stopped: 0, disconnected: 0};
+  const calls = {starts: [], decodes: 0, stopped: 0, disconnected: 0, sourceDisconnected: 0};
   const audioContext = {
     sampleRate: rate, currentTime: 0, state: 'running',
     getOutputTimestamp() { return {contextTime: this.currentTime}; },
@@ -73,7 +73,7 @@ function controlledAudioContext(expectedBytes = localAudio.bytes) {
     createBufferSource() {
       return {playbackRate: {value: 1}, connect(target) { assert.equal(target, calls.gain); },
         start(when, offset, duration) { calls.starts.push({when, offset, duration, speed: this.playbackRate.value}); },
-        stop() { calls.stopped++; }, disconnect() {}};
+        stop() { calls.stopped++; }, disconnect() { calls.sourceDisconnected++; }};
     }
   };
   audioContext.destination = {context: audioContext};
@@ -115,6 +115,7 @@ assert.equal((await preview.step(-1)).tick, 801);
 assert.equal((await preview.seek('12000')).tick, 12000);
 near(face[0].morphTargetInfluences[0], 0.9);
 near(face[1].morphTargetInfluences[0], 0.9);
+face.forEach(mesh => near(mesh.morphTargetInfluences[1], 0.3));
 near(preview.actor.getObjectByName('Body').position.x, 0.2);
 assert.equal(calls.starts.length, 0);
 await preview.setSpeed(0.5);
@@ -156,6 +157,16 @@ const expectedFinal = [finalWink, finalWink, finalBodyX];
 pose().forEach((value, index) => near(value, expectedFinal[index]));
 await new Promise(setImmediate);
 assert.equal(preview.present().state, 'ended');
+pose().forEach((value, index) => near(value, expectedFinal[index]));
+await preview.play();
+preview.selectPass('audio-only');
+const audioOnly = calls.starts.at(-1);
+audioContext.currentTime = audioOnly.when + audioOnly.duration + 1e-8;
+assert.equal(preview.present().state, 'ended');
+assert.equal(rendered.actor.visible, false);
+await new Promise(setImmediate);
+assert.equal(preview.selectPass('picture-and-audio').state, 'ended');
+assert.equal(rendered.actor.visible, true);
 pose().forEach((value, index) => near(value, expectedFinal[index]));
 console.log('PASS: facial and body pose freeze during pause. Normal playback resumes at 0.630 s for 0.375 s and ends at source sample 24120.');
 const disposed = preview.dispose();
@@ -212,6 +223,9 @@ const voicedFloat = fixtureWave(decodedFrames, {float: true});
 const infoName = waveChunk('INAM', new Uint8Array([65, 66, 0]));
 const shortInfo = waveChunk('INAM', new Uint8Array(4)).subarray(0, 8);
 const nestedAudio = waveChunk('LIST', new TextEncoder().encode('wavl'));
+const incorrectListPadding = revisedWave(infoName, view => view.setUint8(view.byteLength - 1, 0x7f));
+const incorrectRootPadding = revisedWave(appendWaveChunk(pcmWave, 'JUNK', new Uint8Array(3)),
+  view => view.setUint8(view.byteLength - 1, 0x7f));
 for (const [bytes, error] of [
   [fixtureWave(decodedFrames * 2, {sampleRate: rate * 2}), /native sample rate/],
   [fixtureWave(decodedFrames + 1), /native frame count/],
@@ -225,6 +239,8 @@ for (const [bytes, error] of [
   [appendWaveChunk(pcmWave, 'LIST', waveInfo(shortInfo)), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'LIST', waveInfo(infoName.subarray(0, 7))), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'LIST', waveInfo(infoName.subarray(0, -1))), /RIFF\/WAVE/],
+  [appendWaveChunk(pcmWave, 'LIST', waveInfo(incorrectListPadding)), /RIFF\/WAVE/],
+  [incorrectRootPadding, /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'LIST', waveInfo(nestedAudio)), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'LIST', waveInfo(...Array(64).fill(infoName))), /RIFF\/WAVE/],
   [appendWaveChunk(pcmWave, 'fmt ', pcmWave.subarray(20, 36)), /RIFF\/WAVE/],
@@ -266,6 +282,29 @@ for (const editDocument of [
   await assert.rejects(openThreePerformanceReview({...options, ...external, GLTFLoader: UnopenedLoader}), /GLB refers to external/);
 }
 console.log('PASS: exact sealed packages with authored blob references in buffers or images are rejected without constructing GLTFLoader.');
+const conflict = await makeReviewFixture({editDocument(gltf) {
+  const [faceClip, bodyClip] = gltf.animations;
+  bodyClip.channels = faceClip.channels;
+  bodyClip.samplers = faceClip.samplers;
+}});
+const conflictAudio = controlledAudioContext();
+const conflictScene = new THREE.Scene();
+class ConflictLoader extends GLTFLoader {
+  async parseAsync(...args) {
+    const imported = await super.parseAsync(...args);
+    conflictScene.add(imported.scene);
+    return imported;
+  }
+}
+let conflictReleases = 0;
+await assert.rejects(openThreePerformanceReview({...options, ...conflict, GLTFLoader: ConflictLoader,
+  audioContext: conflictAudio.audioContext, render() { assert.fail('The conflicting candidate rendered.'); },
+  releaseActor({scene: actor}) { assert.equal(actor.parent, null); conflictReleases++; }}), /body clip conflicts/);
+assert.equal(conflictScene.children.length, 0);
+assert.equal(conflictReleases, 1);
+assert.equal(conflictAudio.calls.disconnected, 1);
+assert.equal(conflictAudio.calls.starts.length, 0);
+console.log('PASS: the unowned morph is preserved and a conflicting body clip is retired before rendering or starting audio.');
 for (const [field, value] of [
   ['buildSha256', [runtime.buildSha256]], ['buildSha256', runtime.buildSha256 + '\n'],
   ['packageSha256', [runtime.packageSha256]]
@@ -289,6 +328,51 @@ function deferred() {
 }
 
 const nextTurn = () => new Promise(setImmediate);
+
+for (const loseDevice of [true, false]) {
+  const active = controlledAudioContext();
+  const activeScene = new THREE.Scene();
+  let activeRenders = 0, activeReleases = 0;
+  const playing = await openThreePerformanceReview({...options, audioContext: active.audioContext,
+    render() { activeRenders++; }, releaseActor({scene: actor}) {
+      assert.equal(actor.parent, null);
+      activeReleases++;
+    }});
+  activeScene.add(playing.actor);
+  await playing.play();
+  const start = active.calls.starts[0].when;
+  active.audioContext.currentTime = start + 6000 / rate + 1e-8;
+  const before = playing.present();
+  assert.equal(before.state, 'playing');
+  assert.equal(before.tick, 6000);
+  const activeFace = playing.actor.getObjectByName('Face').children;
+  activeFace.forEach(mesh => near(mesh.morphTargetInfluences[0], 0.775));
+  if (loseDevice) {
+    active.audioContext.state = 'suspended';
+    const lost = playing.present();
+    assert.equal(lost.state, 'ended');
+    assert.equal(lost.tick, before.tick);
+    activeFace.forEach(mesh => near(mesh.morphTargetInfluences[0], 0.1));
+    near(playing.actor.getObjectByName('Body').position.x, 0.275);
+    await nextTurn();
+    assert.equal(active.calls.stopped, 1);
+    assert.equal(active.calls.sourceDisconnected, 1);
+  }
+  const lastRender = activeRenders;
+  await playing.dispose();
+  active.audioContext.currentTime++;
+  await nextTurn();
+  assert.equal(active.calls.starts.length, 1);
+  assert.equal(active.calls.stopped, 1);
+  assert.equal(active.calls.sourceDisconnected, 1);
+  assert.equal(active.calls.disconnected, 1);
+  assert.equal(activeReleases, 1);
+  assert.equal(activeScene.children.length, 0);
+  assert.throws(() => playing.present(), /closed/);
+  assert.equal(activeRenders, lastRender);
+}
+console.log('PASS: mid-playback audio loss and active disposal stop and disconnect the source and retire the actor without subsequent renders.');
+
 let cancelledRenders = 0;
 const discardRender = () => { cancelledRenders++; };
 const differentTake = await makeReviewFixture({silent: true});

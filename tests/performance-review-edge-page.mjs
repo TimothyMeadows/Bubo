@@ -37,7 +37,7 @@ try {
     render({actor, camera: activeCamera, frame}) {
       selectedCamera = activeCamera;
       renderer.render(scene, activeCamera);
-      if (frame.state === 'ended') terminalRenders.push({pose: pose(actor), drawCalls: renderer.info.render.calls});
+      if (frame.state === 'ended' && actor.visible) terminalRenders.push({pose: pose(actor), drawCalls: renderer.info.render.calls});
     }, releaseActor({scene: actor}) {
       actor.traverse(object => {
         object.geometry?.dispose();
@@ -108,16 +108,31 @@ try {
       renderer.info.reset();
       require(preview.present().state === 'ended', 'A subsequent presentation restarted the completed take.');
       const expectedFinal = [finalWink, finalWink, finalBodyX];
-      require(terminalRenders.length === 2 && terminalRenders.every(frame => frame.drawCalls > 0
+      require(terminalRenders.length === 2, 'Expected two visible end frames.');
+      await preview.play();
+      preview.selectPass('audio-only');
+      const audioOnlyDeadline = performance.now() + 4000;
+      let audioOnlyEnd;
+      do {
+        audioOnlyEnd = preview.present();
+        if (audioOnlyEnd.state === 'ended') break;
+        await new Promise(requestAnimationFrame);
+      } while (performance.now() < audioOnlyDeadline);
+      require(audioOnlyEnd.state === 'ended' && audioOnlyEnd.tick === normalEnd && renderer.info.render.calls === 0,
+        'Audio-only playback must finish at the same position without drawing the actor.');
+      renderer.info.reset();
+      preview.selectPass('picture-and-audio');
+      require(terminalRenders.length === 3 && terminalRenders.every(frame => frame.drawCalls > 0
         && frame.pose.length === expectedFinal.length
         && frame.pose.every((value, index) => Math.abs(value - expectedFinal[index]) < 1e-6)),
-      'The terminal draw and following presentation must both show the authored facial and body pose.');
+      'The terminal draw, following presentation and return from audio-only must show the authored facial and body pose.');
       await preview.seek(12000);
       preview.selectView('gameplay');
       const drawCalls = renderer.info.render.calls;
       require(selectedCamera === cameras.gameplay && drawCalls > 0, 'Injected gameplay camera did not render the actor.');
       window.previewFixture = {firstPose, firstBodyX, played, paused, pausedClockAdvance, resumedAt, firstResumed,
-        normalEnd, sourceEnd: next.audio.start + normalEnd, terminalRenders, drawCalls, threeRevision: THREE.REVISION,
+        normalEnd, sourceEnd: next.audio.start + normalEnd, audioOnlyEnd: audioOnlyEnd.tick, terminalRenders,
+        drawCalls, threeRevision: THREE.REVISION,
         sampleRate: audioContext.sampleRate, packageSha256: fixture.runtime.packageSha256,
         audioSha256: fixture.localAudio.approval.sha256, engineBuildSha256: fixture.runtime.buildSha256};
     } catch (error) {
