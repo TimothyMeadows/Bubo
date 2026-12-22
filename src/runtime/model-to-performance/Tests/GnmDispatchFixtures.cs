@@ -28,11 +28,31 @@ internal static class GnmDispatchFixtures
             using var payload = JsonDocument.Parse(JsonSerializer.SerializeToUtf8Bytes(output.Data, Workspace.Json));
             check(first.Launches == 1 && payload.RootElement.GetProperty("stage").GetString() == "inferred-track"
                 && !payload.RootElement.GetProperty("qualified").GetBoolean(), "GNM owned pose transport publishes an explicitly unqualified canonical fixture");
+            var receiptRef = payload.RootElement.GetProperty("evidence").Deserialize<FileIdentity>(Workspace.Json)!;
+            using var receipt = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(root, receiptRef.Path)));
+            var claimRef = receipt.RootElement.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json)!;
+            var originalClaim = ClaimFiles(root, "gnm-head", firstSource).Single();
+            check(payload.RootElement.EnumerateObject().Count() == 5
+                && Workspace.Hash(Path.Combine(root, receiptRef.Path)) == receiptRef.Sha256
+                && Path.GetRelativePath(root, originalClaim).Replace('\\', '/') == claimRef.Path
+                && Workspace.Hash(originalClaim) == claimRef.Sha256,
+                "GNM binds the original reservation inside the exact receipt and keeps the five-field host result");
             var differentTask = new Worker(root);
             await Reject(() => Dispatch(root, "fixture-b", firstSource, differentTask), "allowance for this source is exhausted");
             check(differentTask.Launches == 0 && Claims(root, "gnm-head", firstSource) == 1, "GNM source allowance cannot reset across tasks");
             await Reject(() => Dispatch(root, "fixture-b", firstSource, differentTask, mediaState: MediaState + "-alternate"), "canonical shared media ledger");
             check(differentTask.Launches == 0, "GNM cannot select a new ledger root to reset a source allowance");
+            var claimSource = Write(root, "inputs/changed-claim.json",
+                new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "57" }));
+            var changedClaim = new Worker(root, changeClaim: true);
+            await Reject(() => Dispatch(root, "fixture-changed-claim", claimSource, changedClaim),
+                $"Performance reference digest changed: {MediaState}/model-to-performance/gnm/gnm-head/{claimSource.Sha256}/claim-");
+            var changedClaimPath = ClaimFiles(root, "gnm-head", claimSource).Single();
+            check(changedClaim.Launches == 1 && changedClaim.Attempt is not null
+                && changedClaim.OriginalClaimSha256 is { } claimDigest && claimDigest != Workspace.Hash(changedClaimPath)
+                && File.Exists(Path.Combine(root, changedClaim.Attempt, "worker-evidence.json"))
+                && !File.Exists(Path.Combine(root, changedClaim.Attempt, "receipt.json")),
+                "GNM refuses a changed post-reservation claim after worker completion and preserves the charged attempt");
 
             var alternate = Write(root, "inputs/alternate.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "456" }));
             var noProvider = new Worker(root);
@@ -348,10 +368,12 @@ internal static class GnmDispatchFixtures
             "local provider registration cannot overwrite the original immutable receipt");
     }
 
-    static int Claims(string root, string backend, FileIdentity source)
+    static int Claims(string root, string backend, FileIdentity source) => ClaimFiles(root, backend, source).Length;
+
+    static string[] ClaimFiles(string root, string backend, FileIdentity source)
     {
         var folder = Path.Combine(root, MediaState, "model-to-performance", "gnm", backend, source.Sha256);
-        return Directory.Exists(folder) ? Directory.GetFiles(folder, "claim-*.json").Length : 0;
+        return Directory.Exists(folder) ? Directory.GetFiles(folder, "claim-*.json") : [];
     }
 
     static async Task Reject(Func<Task<PerformanceExecution<object>>> run, string expected)
@@ -448,11 +470,12 @@ internal static class GnmDispatchFixtures
 
     private sealed class Worker(string root, bool wrongClock = false, CancellationTokenSource? cancel = null,
         CancellationTokenSource? callback = null, bool waitForExpiry = false, string? executable = null, string? substitute = null,
-        string? priorTrack = null)
+        string? priorTrack = null, bool changeClaim = false)
         : IPerformanceAuthoring, IPerformanceSpeech, IPerformanceGnm
     {
         public int Launches { get; private set; }
         public string? Attempt { get; private set; }
+        public string? OriginalClaimSha256 { get; private set; }
         internal string? Executable => executable;
         internal GnmOwnedProcessFixture? Owned { get; private set; }
         internal IPerformanceGnm Receiver(HostExecutionContext host)
@@ -507,7 +530,14 @@ internal static class GnmDispatchFixtures
                 File.Copy(Path.Combine(root, priorTrack!), copied, overwrite: true);
                 trackRef = trackRef with { Sha256 = Workspace.Hash(copied) };
             }
-            return new GnmWorkerResult(trackRef, Write(root, input.Attempt + "/worker-evidence.json", evidence), request);
+            var result = new GnmWorkerResult(trackRef, Write(root, input.Attempt + "/worker-evidence.json", evidence), request);
+            if (changeClaim)
+            {
+                var claim = ClaimFiles(root, "gnm-head", input.Request.Source).Single();
+                OriginalClaimSha256 = Workspace.Hash(claim);
+                File.AppendAllText(claim, "\n");
+            }
+            return result;
         }
     }
 }

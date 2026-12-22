@@ -107,6 +107,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 "metadata-decode-alternate-handle", "metadata-decode-single-link-wav", "metadata-decode-foreign-regular",
                 "metadata-decode-unverifiable-wrapper", "metadata-independent-file", "public-speech-installation-descriptor",
                 "public-speech-request-descriptor", "public-speech-decode-ceiling",
+                "public-speech-reservation", "public-speech-reservation-mutated",
                 "guardian-dependency-alias", "guardian-dependency-distinct",
                 "public-loader", "public-loader-oversized", "deferred-noop-oversized", "public-service", "public-service-hardlink",
                 "guardian-meta-installation", "guardian-meta-map", "guardian-meta-authorization", "guardian-meta-terms",
@@ -520,6 +521,54 @@ internal static class Audio2FaceOfflineGuardianFixture
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
             clock, new Tick(0), new Tick(2), 1);
+        if (mode is "public-speech-reservation" or "public-speech-reservation-mutated")
+        {
+            var mutate = mode == "public-speech-reservation-mutated";
+            var claims = workspace.Resolve("media/model-to-performance/audio2face/" + source.Sha256);
+            string? attemptRoot = null;
+            FileIdentity? originalClaim = null;
+            var worker = new SourceGuardFixture(async (speechInput, reserve, token) =>
+            {
+                await reserve(token);
+                attemptRoot = workspace.ResolveWrite(speechInput.Attempt);
+                Directory.CreateDirectory(attemptRoot);
+                var claim = Directory.GetFiles(claims, "claim-*.json").Single();
+                originalClaim = Identity(Path.GetRelativePath(root, claim).Replace('\\', '/'));
+                var callbacks = Json(speechInput.Attempt + "/fixture-worker-result.json", new { first = 0, end = 2 });
+                if (mutate) File.AppendAllText(claim, "\n");
+                return new Audio2FaceProjection(new Track("bubo-face-track/v1", "speech", clock,
+                    [new("jaw", 0, [new(new Tick(0), .5)])]), 1, new FrameRate(60, 1), Rate, 0, 2, [])
+                    { Callbacks = callbacks };
+            });
+            var service = new PerformanceService(workspace, host, new string('a', 64), null!, worker);
+            if (mutate)
+            {
+                var refused = false;
+                try { _ = await service.Execute("speech", request.Path, safety.Token); }
+                catch (InvalidOperationException error) when (originalClaim is not null
+                    && error.Message.Contains("Performance reference digest changed: " + originalClaim.Path, StringComparison.Ordinal))
+                { refused = true; }
+                check(refused && originalClaim is not null && attemptRoot is not null
+                    && Directory.GetFiles(claims, "claim-*.json").Length == 1
+                    && Identity(originalClaim.Path).Sha256 != originalClaim.Sha256
+                    && File.Exists(Path.Combine(attemptRoot, "fixture-worker-result.json"))
+                    && !File.Exists(Path.Combine(attemptRoot, "speech-track.json"))
+                    && !File.Exists(Path.Combine(attemptRoot, "receipt.json")),
+                    "speech refuses a changed post-reservation claim after worker completion and preserves the charged attempt");
+            }
+            else
+            {
+                var output = await service.Execute("speech", request.Path, safety.Token);
+                using var payload = JsonDocument.Parse(JsonSerializer.SerializeToUtf8Bytes(output.Data, Workspace.Json));
+                var evidence = payload.RootElement.GetProperty("evidence").Deserialize<FileIdentity>(Workspace.Json)!;
+                using var receipt = JsonDocument.Parse(File.ReadAllBytes(workspace.Resolve(evidence.Path)));
+                var retained = receipt.RootElement.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json);
+                check(originalClaim is not null && originalClaim == retained && Identity(originalClaim.Path) == retained
+                    && Identity(evidence.Path) == evidence && payload.RootElement.EnumerateObject().Count() == 5,
+                    "speech binds the original reservation inside the exact receipt and keeps the five-field host result");
+            }
+            return;
+        }
         if (directDescriptorControl || directCapControl)
         {
             decodeArmed = true;
