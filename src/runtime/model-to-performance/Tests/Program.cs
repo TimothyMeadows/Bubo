@@ -207,6 +207,7 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400
     speechMap with { Bindings = [speechMap.Bindings[0] with { Name = "wrongName" }] }), "missing provider pose name is rejected");
 
 Audio2FaceStreamTests.Run(Check, Reject);
+await Audio2FacePacketCaptureFixtures.Run(Check);
 PerformanceLiveTests.Run(Check, Reject);
 await DirectoryMoveTests.Run(Check);
 RigPublicationTests.Run(Check, Reject);

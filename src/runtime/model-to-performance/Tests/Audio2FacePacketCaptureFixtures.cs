@@ -1,0 +1,91 @@
+using System.Security.Cryptography;
+using Bubo.Performance.Application;
+using Bubo.Performance.Domain;
+using Bubo.Performance.Infrastructure;
+
+static class Audio2FacePacketCaptureFixtures
+{
+    const string FirstFrame = "frames-00000000.bin", SecondFrame = "frames-00000001.bin";
+
+    internal static async Task Run(Action<bool, string> check)
+    {
+        if (!PerformanceDirectoryMove.NativePlatformSupported) return;
+        var root = Directory.CreateTempSubdirectory("bubo-audio2face-packets-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "audio.pcm");
+            float[] original = [-.25f, .75f, -.125f];
+            using var expected = new MemoryStream();
+            Audio2FaceTrack.WritePcm(expected, 16_000, original);
+            var admitted = Audio2FaceSpeech.WriteOwnedPcm(path, "attempt/audio.pcm", 16_000, original);
+            check(admitted.Path == "attempt/audio.pcm" && File.ReadAllBytes(path).AsSpan().SequenceEqual(expected.ToArray()),
+                "Audio2Face hashes the exact existing PCM format as it writes the admitted samples");
+            File.Move(path, path + ".original");
+            _ = Audio2FaceSpeech.WriteOwnedPcm(path, admitted.Path, 16_000, [.25f, .5f, .125f]);
+            check(admitted.Sha256 == Convert.ToHexStringLower(SHA256.HashData(expected.ToArray()))
+                && admitted.Sha256 != Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path))),
+                "replacing the PCM pathname cannot change the retained identity sent to the GPU guardian");
+
+            var (closed, _) = await Capture(root.FullName, "closed", check);
+            await Reject(() => closed.Read(Audio2FacePacketKind.Complete, 0, default), "inventory verification", check);
+            await closed.VerifyClosed(2, default);
+            check((await closed.Read(Audio2FacePacketKind.Complete, 0, default)) is [4],
+                "Audio2Face releases the exact completion bytes after validating the retired packet inventory");
+
+            var (extra, extraPath) = await Capture(root.FullName, "extra", check);
+            File.WriteAllBytes(Path.Combine(extraPath, "frames-00000002.bin"), [5]);
+            await Reject(() => extra.VerifyClosed(2, default), "unexpected entry", check);
+            var (pending, pendingPath) = await Capture(root.FullName, "pending", check);
+            File.WriteAllBytes(Path.Combine(pendingPath, "frames-00000002.bin.pending"), [5]);
+            await Reject(() => pending.VerifyClosed(2, default), "unexpected entry", check);
+            var (gap, gapPath) = await Capture(root.FullName, "gap", check);
+            File.Delete(Path.Combine(gapPath, FirstFrame));
+            await Reject(() => gap.VerifyClosed(2, default), "directory is incomplete", check);
+            var (mutation, mutatedPath) = await Capture(root.FullName, "mutation", check);
+            File.WriteAllBytes(Path.Combine(mutatedPath, SecondFrame), [0]);
+            await Reject(() => mutation.VerifyClosed(2, default), "differs from the captured stream", check);
+            var (replaced, replacedPath) = await Capture(root.FullName, "replacement", check);
+            Directory.Move(replacedPath, replacedPath + "-original");
+            Directory.CreateDirectory(replacedPath);
+            foreach (var member in Directory.EnumerateFiles(replacedPath + "-original"))
+                File.Copy(member, Path.Combine(replacedPath, Path.GetFileName(member)));
+            await Reject(() => replaced.VerifyClosed(2, default), "retained physical Audio2Face packet directory", check);
+            var (attempt, attemptPackets) = await Capture(root.FullName, "attempt-replacement", check);
+            var attemptPath = Path.GetDirectoryName(attemptPackets)!;
+            Directory.Move(attemptPath, attemptPath + "-original");
+            Directory.CreateDirectory(attemptPath);
+            Directory.Move(Path.Combine(attemptPath + "-original", "packets"), attemptPackets);
+            await Reject(() => attempt.VerifyClosed(2, default), "retained physical Audio2Face packet directory", check);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    static async Task<(Audio2FacePacketCapture Capture, string Packets)> Capture(string root, string session, Action<bool, string> check)
+    {
+        var attempt = Directory.CreateDirectory(Path.Combine(root, session));
+        var packets = Path.Combine(attempt.FullName, "packets");
+        var capture = new Audio2FacePacketCapture(packets);
+        check(await capture.Read(Audio2FacePacketKind.Open, 0, default) is null, "a fresh Audio2Face attempt waits for its packet directory");
+        Directory.CreateDirectory(packets);
+        File.WriteAllBytes(Path.Combine(packets, "open.bin"), [1]);
+        File.WriteAllBytes(Path.Combine(packets, FirstFrame), [2]);
+        File.WriteAllBytes(Path.Combine(packets, SecondFrame), [3]);
+        File.WriteAllBytes(Path.Combine(packets, "complete.bin"), [4]);
+        foreach (var (kind, index, expected) in new[] { (Audio2FacePacketKind.Open, 0, 1),
+            (Audio2FacePacketKind.Frames, 0, 2), (Audio2FacePacketKind.Frames, 1, 3) })
+            check((await capture.Read(kind, index, default)) is { Length: 1 } packet && packet[0] == expected,
+                "the owned Audio2Face packet directory publishes its expected packet by name");
+        return (capture, packets);
+    }
+
+    static async Task Reject(Func<Task> action, string message, Action<bool, string> check)
+    {
+        try { await action(); }
+        catch (Exception error) when ((error is InvalidOperationException or IOException) && error.Message.Contains(message, StringComparison.Ordinal))
+        {
+            check(true, "Audio2Face refuses an invalid retired packet set: " + message);
+            return;
+        }
+        throw new InvalidOperationException("Expected Audio2Face packet rejection: " + message);
+    }
+}

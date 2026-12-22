@@ -19,7 +19,8 @@ public enum Audio2FacePacketKind { Open, Frames, Complete }
 
 public sealed record Audio2FaceLiveWorker(DecodedWave PlayableAudio, int ProviderSampleCount,
     string PacketDirectory, Task Completion,
-    Func<Audio2FacePacketKind, int, CancellationToken, Task<byte[]?>> ReadPacket);
+    Func<Audio2FacePacketKind, int, CancellationToken, Task<byte[]?>> ReadPacket,
+    Func<int, CancellationToken, Task> VerifyClosedPackets);
 
 public interface IPerformanceSpeech
 {
