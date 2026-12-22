@@ -214,6 +214,8 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         beforeRename?.Invoke();
         if (!ParentsAreCurrent())
             throw new IOException("A protected Linux directory parent changed before the rename.");
+        if (!IsExpectedEntry(sourceParent, sourceName))
+            throw new IOException("The protected Linux move source identity changed before the rename.");
         // A trailing slash requires the source entry itself to be a directory at the syscall, even if its name has been swapped.
         if (RenameAt2(sourceParent, sourceName + "/", destinationParent, destinationName, 1 /* RENAME_NOREPLACE */) != 0)
         {
@@ -226,24 +228,23 @@ public sealed class NativePerformanceDirectoryMover : IPerformanceDirectoryMover
         }
         afterRename?.Invoke();
         var parentsCurrent = ParentsAreCurrent();
-        var moved = TryLinuxEntry(destinationParent, destinationName);
-        var movedExpectedEntry = moved is { } actual && IsSameLinuxEntry(verified, actual);
-        if (parentsCurrent && movedExpectedEntry) return true;
-
-        // Reverse through the original handles, leaving any entry in the replacement parent alone.
-        // If a parent moved, only the exact verified source is known to be ours to return.
-        if ((parentsCurrent || movedExpectedEntry) && moved is { } entry
-            && TryLinuxEntry(destinationParent, destinationName) is { } reread && IsSameLinuxEntry(entry, reread))
+        if (IsExpectedEntry(destinationParent, destinationName))
         {
-            if (RenameAt2(destinationParent, destinationName, sourceParent, sourceName, 1 /* RENAME_NOREPLACE */) == 0
-                && TryLinuxEntry(sourceParent, sourceName) is { } restored && IsSameLinuxEntry(entry, restored))
-                throw new IOException(parentsCurrent
-                    ? "Linux detected a replaced directory entry and reversed its move without replacing another entry."
-                    : "A protected Linux directory parent changed after the rename. Linux returned the exact moved entry to its original parent.");
+            if (parentsCurrent) return true;
+
+            // Recover through the original parent handles only while the destination still proves ownership.
+            // renameat2 cannot compare inode identity atomically, so also verify what was restored.
+            if (IsExpectedEntry(destinationParent, destinationName)
+                && RenameAt2(destinationParent, destinationName + "/", sourceParent, sourceName, 1 /* RENAME_NOREPLACE */) == 0
+                && IsExpectedEntry(sourceParent, sourceName))
+                throw new IOException("A protected Linux directory parent changed after the rename. Linux returned the exact moved entry to its original parent.");
         }
         if (!parentsCurrent)
             throw new IOException("A protected Linux directory parent changed after the rename and the move could not be safely reversed. No publication was confirmed.");
-        throw new IOException("Linux could not establish the moved source identity or safely reverse a concurrent replacement. Recheck both protected paths; no publication was confirmed.");
+        throw new IOException("Linux could not establish the moved source identity. Recheck both protected paths; no publication was confirmed.");
+
+        bool IsExpectedEntry(SafeFileHandle parent, string name) =>
+            TryLinuxEntry(parent, name) is { } entry && IsSameLinuxEntry(verified, entry);
 
         bool ParentsAreCurrent() => LinuxParentIsCurrent(sourceParentPath, sourceParentIdentity)
             && LinuxParentIsCurrent(destinationParentPath, destinationParentIdentity);

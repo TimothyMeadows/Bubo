@@ -124,9 +124,9 @@ internal static class DirectoryMoveTests
                 check(refused == 2 && NativePerformanceDirectoryMover.Inspect(workspace.Resolve(live)) == owner
                     && !Directory.Exists(Path.Combine(realRoot, "junction-target")),
                     "Linux native source and destination ancestor opens reject actual symbolic links without moving a directory");
-                foreach (var kind in new[] { "regular", "link", "directory" }) CheckLinuxSourceSwap(root, kind, check);
-                foreach (var kind in new[] { "regular", "link" }) CheckLinuxDestinationSwap(root, kind, sourceOccupied: false, check);
+                foreach (var kind in new[] { "directory", "regular", "link" }) CheckLinuxDestinationSwap(root, kind, sourceOccupied: false, check);
                 CheckLinuxDestinationSwap(root, "regular", sourceOccupied: true, check);
+                foreach (var kind in new[] { "regular", "link", "directory" }) CheckLinuxSourceSwap(root, kind, check);
                 foreach (var relocateSource in new[] { false, true })
                 {
                     CheckLinuxParentRelocation(root, relocateSource, afterRename: false, occupyOldSource: false, symlink: false, check);
@@ -255,7 +255,7 @@ internal static class DirectoryMoveTests
         try { _ = mover.MoveNoReplace(source, destination, identity); }
         catch (IOException error)
         {
-            rejected = error.Message.Contains(kind == "directory" ? "reversed its move" : "non-directory entry", StringComparison.Ordinal);
+            rejected = error.Message.Contains("source identity changed before the rename", StringComparison.Ordinal);
         }
         check(rejected && !File.Exists(destination) && !Directory.Exists(destination) && LinuxReplacementPreserved(kind, source)
             && NativePerformanceDirectoryMover.Inspect(displaced) == identity,
@@ -278,20 +278,13 @@ internal static class DirectoryMoveTests
         });
         var rejected = false;
         try { _ = mover.MoveNoReplace(source, destination, identity); }
-        catch (IOException error)
-        {
-            rejected = error.Message.Contains(sourceOccupied ? "no publication was confirmed" : "reversed its move", StringComparison.Ordinal);
-        }
-        if (sourceOccupied)
-        {
-            check(rejected && File.ReadAllText(source) == "new occupant bytes" && LinuxReplacementPreserved(kind, destination)
-                && NativePerformanceDirectoryMover.Inspect(displaced) == identity,
-                "Linux refuses to replace a new source occupant when reversing a concurrent change and confirms no publication");
-            return;
-        }
-        check(rejected && !File.Exists(destination) && !Directory.Exists(destination) && LinuxReplacementPreserved(kind, source)
+        catch (IOException) { rejected = true; }
+        var sourcePreserved = sourceOccupied
+            ? File.Exists(source) && File.ReadAllText(source) == "new occupant bytes"
+            : !File.Exists(source) && !Directory.Exists(source);
+        check(rejected && sourcePreserved && LinuxReplacementPreserved(kind, destination)
             && NativePerformanceDirectoryMover.Inspect(displaced) == identity,
-            "Linux reads and reverses a raw " + kind + " found during post-move verification without replacing another entry");
+            $"Linux leaves a post-rename {kind} replacement at its destination with the source {(sourceOccupied ? "occupied" : "vacant")}");
     }
 
     static void CheckLinuxParentRelocation(string root, bool relocateSource, bool afterRename, bool occupyOldSource, bool symlink,
@@ -342,14 +335,19 @@ internal static class DirectoryMoveTests
     static void PlaceLinuxReplacement(string kind, string location, string displaced)
     {
         if (kind == "link") Directory.CreateSymbolicLink(location, displaced);
-        else if (kind == "directory") Directory.CreateDirectory(location);
+        else if (kind == "directory")
+        {
+            Directory.CreateDirectory(location);
+            File.WriteAllText(Path.Combine(location, "marker"), "foreign directory bytes");
+        }
         else File.WriteAllText(location, "foreign fixture bytes");
     }
 
     static bool LinuxReplacementPreserved(string kind, string location) => kind switch
     {
         "link" => (File.GetAttributes(location) & FileAttributes.ReparsePoint) != 0,
-        "directory" => Directory.Exists(location),
+        "directory" => File.Exists(Path.Combine(location, "marker"))
+            && File.ReadAllText(Path.Combine(location, "marker")) == "foreign directory bytes",
         _ => File.ReadAllText(location) == "foreign fixture bytes"
     };
 
