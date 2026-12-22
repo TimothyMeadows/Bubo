@@ -20,7 +20,7 @@ public sealed partial class PerformanceService
         admitted.Revalidate(cancellation);
         var claim = admitted.VerifyClaim();
         var track = PerformanceJson.Write(workspace, input.Attempt + "/speech-track.json", projection.Track);
-        var evidence = PerformanceJson.Write(workspace, input.Attempt + "/receipt.json", new
+        var provisional = PerformanceJson.Write(workspace, input.Attempt + "/receipt.pending.json", new
         {
             schemaVersion = "bubo-performance-speech/v1", backend = Audio2FaceRegressionBackend, installation = selection.Installation,
             model = input.Installation.Model, sdkRevision = input.Installation.SdkRevision, runtimeBuildSha256 = buildSha256, original = selection.Wav,
@@ -30,7 +30,10 @@ public sealed partial class PerformanceService
             finalCallbackEnd = new Tick(projection.FinalCallbackEnd), projection.UnmappedNames, resampler = "centered-hann-sinc-v1",
             filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
         });
+        admitted.VerifyPlaybackAuthority(cancellation);
         _ = admitted.VerifyClaim();
+        var evidence = new FileIdentity(input.Attempt + "/receipt.json", provisional.Sha256);
+        File.Move(workspace.Resolve(provisional.Path), workspace.ResolveWrite(evidence.Path));
         return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
     }
 

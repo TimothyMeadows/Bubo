@@ -138,10 +138,10 @@ public sealed partial class PerformanceService
         var track = PerformanceJson.Load<Track>(workspace, result.Track).Value;
         ValidateGnmTrack(track, source, poses);
         Fresh();
-        var canonical = PerformanceJson.Write(workspace, attempt + "/track.json", track);
-        CurrentAuthority();
         var claim = reserved ?? throw new InvalidOperationException("GNM output requires the original attempt reservation.");
         _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
+        var canonical = PerformanceJson.Write(workspace, attempt + "/track.json", track);
+        CurrentAuthority();
         var provisional = PerformanceJson.Write(workspace, attempt + "/receipt.pending.json", new
         {
             schemaVersion = "bubo-performance-gnm/v1", backend, operation = request.Operation, original, selection.Source,
