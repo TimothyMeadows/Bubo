@@ -162,7 +162,8 @@ internal static class ExpressionResidualTests
             zeroSmile.Channels[2] with { Neutral = .5 }, zeroSmile.Channels[3]] };
         var redundantExpression = authored with { Clock = shortClock, Channels = [Channel("smile-left", 0, (0, 1), (251, 1), (400, 1))] };
         var steadyExpression = redundantExpression with { Channels = [Channel("smile-left", 0, (0, 1), (400, 1))] };
-        Track CalibratedClosure(double peak) => shortSpeech with { Channels = [Channel("lip-seal", .5, (0, .5), (300, peak), (400, peak))] };
+        Track CalibratedClosure(double peak, double neutral = .5) => shortSpeech with
+            { Channels = [Channel("lip-seal", neutral, (0, neutral), (300, peak), (400, peak))] };
         Recipe CalibratedRecipe(double threshold) => Configure(rule with { MaximumResidual = 1, ClosureThreshold = threshold })
             with { Clock = shortClock };
         foreach (var expression in new[] { steadyExpression, redundantExpression })
@@ -184,6 +185,19 @@ internal static class ExpressionResidualTests
             return Math.Abs(Interpolated(sampledSteady, "smile-left", tick) - expected) <= .00025
                 && Math.Abs(Interpolated(sampledRedundant, "smile-left", tick) - expected) <= .00025;
         }), "equivalent expression tracks near the usable closure boundary preserve every master sample");
+        const double roundingNeutral = .01;
+        const double inclusiveLimit = roundingNeutral + .001;
+        var roundingRig = nearNeutralRig with { Channels = [nearNeutralRig.Channels[0], nearNeutralRig.Channels[1],
+            nearNeutralRig.Channels[2] with { Neutral = roundingNeutral }, nearNeutralRig.Channels[3]] };
+        foreach (var expression in new[] { steadyExpression, redundantExpression })
+        {
+            var calibratedSpeech = CalibratedClosure(inclusiveLimit, roundingNeutral);
+            var admitted = Mixer.Compose(CalibratedRecipe(inclusiveLimit), roundingRig, [new(calibratedSpeech, null), new(expression, null)]);
+            check(Enumerable.Range(0, 401).All(tick => Math.Abs(Interpolated(admitted, "smile-left", tick)
+                - (1 - Math.Min(tick / 300d, 1))) <= .00025), "both equivalent inputs admit the rounded inclusive closure span");
+            reject(() => Mixer.Compose(CalibratedRecipe(Math.BitDecrement(inclusiveLimit)), roundingRig,
+                [new(calibratedSpeech, null), new(expression, null)]), "the nearest representable threshold below the inclusive span is rejected");
+        }
         var prior = Mixer.Compose(hybrid with { SchemaVersion = Mixer.RecipeV1, ExpressionResidual = null }, rig,
             [new(speech, null), new(capture, map)]);
         check(Keys(dubbed, "jaw").SequenceEqual(Keys(prior, "jaw")) && AtValue(dubbed, "jaw", 1200, .3)

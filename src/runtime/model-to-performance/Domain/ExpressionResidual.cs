@@ -45,7 +45,7 @@ public static partial class Mixer
                 throw new InvalidOperationException("The declared speech closure signal must support the selected threshold above calibrated neutral.");
             // Avoid turning the float precision of the delivered weight into a
             // large discontinuity in the residual mask near calibrated neutral.
-            if (rule.ClosureThreshold - closure.Neutral < MinimumClosureSpan)
+            if (rule.ClosureThreshold < closure.Neutral + MinimumClosureSpan)
                 throw new InvalidOperationException("The speech closure threshold must be at least 0.001 above calibrated neutral.");
             if (!sources.TryGetValue(rule.ExpressionSource, out var expression)
                 || !expression.Channels.TryGetValue(rule.Channel, out var expressionTrack))
