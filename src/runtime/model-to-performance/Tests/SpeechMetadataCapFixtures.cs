@@ -58,28 +58,49 @@ internal static class SpeechMetadataCapFixtures
 
     static void VerifyDirectNativeRigBound(string parent, Action<bool, string> check)
     {
-        var fixture = Create(Path.Combine(parent, "native-live-rig"), "stream", "rig");
-        var selected = Path.GetFullPath(fixture.Metadata["rig"].Identity.Path, fixture.Root);
-        var observe = false;
-        var observedReads = 0;
-        var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
-            path => path == selected && observe ? new ObservedMetadata(path, () => observedReads++) : File.OpenRead(path),
-            item => item.Kind == "input" && item.Path.EndsWith(".wav", StringComparison.Ordinal));
-        var host = HostExecutionContext.Load(fixture.Root, HostPath, verification, default);
-        var workspace = new Workspace(fixture.Root, host);
-        var decision = fixture.Metadata["live"].Identity;
-        T Read<T>(string file) => JsonSerializer.Deserialize<T>(File.ReadAllBytes(workspace.Resolve(file)), Workspace.Json)!;
-        var selection = Read<Audio2FaceLiveAdmission>(decision.Path).Speech;
-        var installation = Read<SpeechInstallation>(selection.Installation.Path);
-        var map = Read<Audio2FaceMap>(selection.Map.Path);
-        var input = new SpeechNativeInput("state/speech-fixture", installation, selection.Installation,
-            selection.Terms, selection.Wav, selection.Authorization, selection.Map, map, selection.Clock,
-            selection.PlayableStart, selection.PlayableEnd, 1) { LiveAdmission = decision };
-        var native = new Audio2FaceSpeech(workspace, host);
-        observe = true;
-        AssertBound(() => _ = native.StartLive(input, static () => { }, static _ => Task.CompletedTask, default),
-            () => observedReads, check, "direct native live rig derived from exact admission");
-        check(!Directory.Exists(workspace.Resolve("state")), "the oversized admitted rig reaches no native attempt or guardian state");
+        const string rigBoundary = "The valid rig reached its held metadata read.";
+        foreach (var oversized in new[] { false, true })
+        {
+            var fixture = Create(Path.Combine(parent, oversized ? "native-oversized-rig" : "native-valid-rig"),
+                "stream", oversized ? "rig" : null);
+            var selected = Path.GetFullPath(fixture.Metadata["rig"].Identity.Path, fixture.Root);
+            var observe = false;
+            var observedReads = 0;
+            Stream Open(string path)
+            {
+                if (observe && path == selected) return new ObservedMetadata(path, () =>
+                {
+                    observedReads++;
+                    if (!oversized) throw new IOException(rigBoundary);
+                });
+                return File.OpenRead(path);
+            }
+            var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes, Open,
+                item => item.Kind == "input" && item.Path.EndsWith(".wav", StringComparison.Ordinal));
+            var host = HostExecutionContext.Load(fixture.Root, HostPath, verification, default);
+            var workspace = new Workspace(fixture.Root, host);
+            var decision = fixture.Metadata["live"].Identity;
+            T Read<T>(string file) => JsonSerializer.Deserialize<T>(File.ReadAllBytes(workspace.Resolve(file)), Workspace.Json)!;
+            var selection = Read<Audio2FaceLiveAdmission>(decision.Path).Speech;
+            var installation = Read<SpeechInstallation>(selection.Installation.Path);
+            var map = Read<Audio2FaceMap>(selection.Map.Path);
+            var input = new SpeechNativeInput("state/speech-fixture", installation, selection.Installation,
+                selection.Terms, selection.Wav, selection.Authorization, selection.Map, map, selection.Clock,
+                selection.PlayableStart, selection.PlayableEnd, 1) { LiveAdmission = decision };
+            var native = new Audio2FaceSpeech(workspace, host);
+            void Start() => _ = native.StartLive(input, static () => { }, static _ => Task.CompletedTask, default);
+            observe = true;
+            if (oversized)
+                AssertBound(Start, () => observedReads, check, "direct native live rig derived from exact admission");
+            else
+            {
+                var reachedRig = false;
+                try { Start(); }
+                catch (IOException error) when (error.Message == rigBoundary) { reachedRig = true; }
+                check(reachedRig && observedReads == 1, "a valid direct native rig reaches the held descriptor observer after scoping");
+            }
+            check(!Directory.Exists(workspace.Resolve("state")), "direct native rig verification does not create an attempt or guardian");
+        }
     }
 
     static async Task VerifyCrossExtensionAlias(string parent, string? cli, Action<bool, string> check)
