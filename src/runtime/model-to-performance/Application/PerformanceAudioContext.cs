@@ -60,6 +60,11 @@ public static class PerformanceAudioContext
                 RequireWaveReference(context, speech.Wav, "Audio2Face speech expects the exact authorized WAV take.");
                 foreach (var (reference, kind, limit) in SpeechReferences(speech.Installation, speech.Map, speech.Authorization, speech.Terms))
                     Bound(reference, kind, limit);
+                if (speech.Conditioning is { } conditioning)
+                {
+                    Bound(conditioning.Installation, "input", InstallationMaximum);
+                    Bound(conditioning.Terms, "rights", MetadataMaximum);
+                }
             }
             if (request.Speech is { } speech) BoundSpeech(speech);
             if (request.Stream is { } stream)
@@ -143,7 +148,7 @@ public static class PerformanceAudioContext
 
     public static IReadOnlyDictionary<FileIdentity, long> SpeechMetadataBounds(FileIdentity installation, FileIdentity map,
         FileIdentity authorization, FileIdentity terms, FileIdentity? liveAdmission = null,
-        SpeechDispatchMetadata? dispatch = null, FileIdentity? admittedRig = null)
+        SpeechDispatchMetadata? dispatch = null, FileIdentity? admittedRig = null, Audio2EmotionConditioning? conditioning = null)
     {
         var bounds = new Dictionary<FileIdentity, long>();
         foreach (var (reference, _, limit) in SpeechReferences(installation, map, authorization, terms))
@@ -153,6 +158,8 @@ public static class PerformanceAudioContext
         Bound(dispatch?.LiveOpen, MetadataMaximum);
         Bound(dispatch?.LiveRig, InstallationMaximum);
         Bound(admittedRig, InstallationMaximum);
+        Bound(conditioning?.Installation, InstallationMaximum);
+        Bound(conditioning?.Terms, MetadataMaximum);
         return bounds;
 
         void Bound(FileIdentity? reference, long limit)
@@ -173,7 +180,10 @@ public static class PerformanceAudioContext
         var selected = new SpeechRequest(input.Wav, input.Authorization, input.InstallationRef, input.Terms,
             input.Map, input.Clock, input.PlayableStart, input.PlayableEnd);
         if (decision.SchemaVersion != "bubo-audio2face-live-admission/v1" || decision.Task != scope.TaskId
-            || decision.Purpose != "model-to-performance-audio2face-live" || !decision.Authorized || decision.Speech != selected
+            || decision.Purpose != "model-to-performance-audio2face-live" || !decision.Authorized
+            || decision.Speech.Conditioning is not null
+            || decision.Speech.Backend is not (null or PerformanceService.Audio2FaceRegressionBackend)
+            || (decision.Speech with { Backend = null }) != selected
             || decision.ExpiresAt <= DateTimeOffset.UtcNow
             || input.DispatchMetadata?.LiveRig is { } declared && decision.Rig != declared)
             throw new InvalidOperationException("The live speech admission must bind the exact selected take and rig.");

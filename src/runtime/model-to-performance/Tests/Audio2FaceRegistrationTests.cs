@@ -141,18 +141,28 @@ internal static class Audio2FaceRegistrationTests
 
         var discovery = await Dispatch(null, operation: "setup", backend: null);
         var diagnostics = JsonSerializer.SerializeToElement(discovery.Data, Workspace.Json);
-        var backendId = diagnostics.GetProperty("nativeProviders").EnumerateArray()
+        const string DiffusionBackend = "audio2face-3d-diffusion";
+        var audioBackends = diagnostics.GetProperty("nativeProviders").EnumerateArray()
             .Select(provider => provider.GetProperty("id").GetString()!)
-            .Single(id => id.StartsWith("audio2face", StringComparison.Ordinal));
-        check(backendId == RegressionBackend && diagnostics.GetProperty("capabilities").GetProperty("backends").EnumerateArray()
-            .Any(provider => provider.GetProperty("id").GetString() == backendId),
-            "Audio2Face setup diagnostics advertise the same exact regression backend as capabilities");
-        var result = await Dispatch([model, sdk], backend: backendId);
+            .Where(id => id.StartsWith("audio2face", StringComparison.Ordinal)).ToArray();
+        check(audioBackends.SequenceEqual([RegressionBackend, DiffusionBackend])
+            && diagnostics.GetProperty("capabilities").GetProperty("backends").EnumerateArray()
+                .Count(provider => audioBackends.Contains(provider.GetProperty("id").GetString())) == 2,
+            "Audio2Face setup diagnostics and CLI capabilities advertise separate regression and diffusion profiles");
+        var diffusion = install with { Profile = "diffusion", IdentityIndex = 1, Cadence = new(30, 1) };
+        await Reject(() => Dispatch([model, sdk], diffusion, backend: RegressionBackend), "for this profile",
+            "a diffusion installation cannot enter through the existing regression registration");
+        await Reject(() => Dispatch([model, sdk], diffusion with { Cadence = null }, backend: DiffusionBackend),
+            "identity and exact provider cadence", "diffusion must declare a provider cadence before installation verification");
+        var diffusionPlan = await Dispatch([model, sdk], diffusion, operation: "setup", backend: DiffusionBackend);
+        check(JsonSerializer.SerializeToElement(diffusionPlan.Data, Workspace.Json).GetProperty("inventory").GetProperty("backend").GetString()
+            == DiffusionBackend, "an explicitly selected diffusion installation gets its own dry-run inventory");
+        var result = await Dispatch([model, sdk], backend: RegressionBackend);
         var packet = JsonSerializer.SerializeToElement(result.Data, Workspace.Json);
         var inventory = packet.GetProperty("inventory");
         var receipt = packet.GetProperty("receipt").Deserialize<FileIdentity>(Workspace.Json)!;
         check(packet.GetProperty("stage").GetString() == "installation-registered"
-            && inventory.GetProperty("backend").GetString() == backendId
+            && inventory.GetProperty("backend").GetString() == RegressionBackend
             && inventory.GetProperty("notices").Deserialize<FileIdentity[]>(Workspace.Json)!.SequenceEqual([model, sdk])
             && !inventory.GetProperty("smokeTested").GetBoolean() && !inventory.GetProperty("qualified").GetBoolean()
             && Workspace.Hash(Path.Combine(root, receipt.Path)) == receipt.Sha256,

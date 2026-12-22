@@ -17,7 +17,7 @@ public sealed partial class PerformanceService
         var selected = request.Registration!;
         var installation = selected.Backend switch
         {
-            Audio2FaceRegressionBackend => ExistingSpeech(selected),
+            Audio2FaceRegressionBackend or Audio2FaceDiffusionBackend => ExistingSpeech(selected, cancellation),
             "gnm-head" or "gnm-prediction" => ExistingGnm(selected),
             _ => throw new InvalidOperationException("Select an explicit supported performance installation backend.")
         };
@@ -59,9 +59,9 @@ public sealed partial class PerformanceService
             receipt = new FileIdentity(destination, pending.Sha256) };
     }
 
-    ExistingInstallation ExistingSpeech(PerformanceRegistrationRequest request)
+    ExistingInstallation ExistingSpeech(PerformanceRegistrationRequest request, CancellationToken cancellation)
     {
-        var (installation, terms) = ReadSpeechInstallation(request.Installation, request.Terms);
+        var (installation, terms) = ReadSpeechInstallation(request.Installation, request.Terms, request.Backend, cancellation);
         PerformanceJson.ValidatePath(installation.ToolRoot);
         var sdkPath = installation.ToolRoot + "/notices/sdk-license.txt";
         var modelPath = installation.ToolRoot + "/notices/model-license.txt";

@@ -260,6 +260,17 @@
       "additionalProperties": false,
       "required": ["wav", "authorization", "installation", "terms", "map", "clock", "playableStart", "playableEnd"],
       "properties": {
+        "backend": { "enum": ["audio2face-3d-regression", "audio2face-3d-diffusion"] },
+        "conditioning": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["profile", "installation", "terms"],
+          "properties": {
+            "profile": { "const": "audio2emotion-v2.2" },
+            "installation": { "$ref": "#/$defs/identity" },
+            "terms": { "$ref": "#/$defs/identity" }
+          }
+        },
         "wav": { "$ref": "#/$defs/identity" },
         "authorization": { "$ref": "#/$defs/identity" },
         "installation": { "$ref": "#/$defs/identity" },
@@ -268,6 +279,44 @@
         "clock": { "$ref": "#/$defs/clock" },
         "playableStart": { "$ref": "#/$defs/position" },
         "playableEnd": { "$ref": "#/$defs/position" }
+      }
+    },
+    "audio2EmotionInstallation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "releaseRevision", "sdkRevision", "target", "toolRoot", "model", "sourceNetwork", "license", "files"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-audio2emotion-installation/v1" },
+        "releaseRevision": { "const": "ce1358310179ed7f6b6ea63fe4fa9de5694c1b87" },
+        "sdkRevision": { "const": "1ca0f02535ed774f5dbcd724a31cd486368dc783" },
+        "target": { "enum": ["win-x64", "linux-x64"] },
+        "toolRoot": { "type": "string" },
+        "model": { "$ref": "#/$defs/identity" },
+        "sourceNetwork": { "$ref": "#/$defs/identity" },
+        "license": { "$ref": "#/$defs/identity" },
+        "files": { "type": "array", "minItems": 6, "maxItems": 6, "items": { "$ref": "#/$defs/identity" } }
+      }
+    },
+    "audio2EmotionTerms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "task", "purpose", "releaseRevision", "installation", "conditioningInstallation", "model",
+        "sourceNetwork", "license", "wav", "playableStart", "playableEnd", "expiresAt", "authorized"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-audio2emotion-terms/v1" },
+        "task": { "$ref": "#/$defs/id" },
+        "purpose": { "const": "offline-audio2face-internal-conditioning" },
+        "releaseRevision": { "const": "ce1358310179ed7f6b6ea63fe4fa9de5694c1b87" },
+        "installation": { "$ref": "#/$defs/identity" },
+        "conditioningInstallation": { "$ref": "#/$defs/identity" },
+        "model": { "$ref": "#/$defs/identity" },
+        "sourceNetwork": { "$ref": "#/$defs/identity" },
+        "license": { "$ref": "#/$defs/identity" },
+        "wav": { "$ref": "#/$defs/identity" },
+        "playableStart": { "$ref": "#/$defs/position" },
+        "playableEnd": { "$ref": "#/$defs/position" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "authorized": { "const": true }
       }
     },
     "stream": {
@@ -297,7 +346,8 @@
             "generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
           }
         },
-        "speech": { "$ref": "#/$defs/speech" },
+        "speech": { "$ref": "#/$defs/speech", "not": { "required": ["conditioning"] },
+          "properties": { "backend": { "const": "audio2face-3d-regression" } } },
         "rig": { "$ref": "#/$defs/identity" },
         "admission": { "$ref": "#/$defs/identity" },
         "limits": {
@@ -331,7 +381,8 @@
         "purpose": { "const": "model-to-performance-audio2face-live" },
         "authorized": { "const": true },
         "expiresAt": { "type": "string", "format": "date-time" },
-        "speech": { "$ref": "#/$defs/speech" },
+        "speech": { "$ref": "#/$defs/speech", "not": { "required": ["conditioning"] },
+          "properties": { "backend": { "const": "audio2face-3d-regression" } } },
         "rig": { "$ref": "#/$defs/identity" }
       }
     },
@@ -369,12 +420,12 @@
       "type": "object", "additionalProperties": false,
       "required": ["backend", "installation", "terms"],
       "properties": {
-        "backend": { "enum": ["audio2face-3d-regression", "gnm-head", "gnm-prediction"] },
+        "backend": { "enum": ["audio2face-3d-regression", "audio2face-3d-diffusion", "gnm-head", "gnm-prediction"] },
         "installation": { "$ref": "#/$defs/identity" },
         "terms": { "$ref": "#/$defs/identity" },
         "notices": { "type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true, "items": { "$ref": "#/$defs/identity" } }
       },
-      "if": { "properties": { "backend": { "const": "audio2face-3d-regression" } } },
+      "if": { "properties": { "backend": { "enum": ["audio2face-3d-regression", "audio2face-3d-diffusion"] } } },
       "then": { "required": ["notices"] },
       "else": { "not": { "required": ["notices"] } }
     },

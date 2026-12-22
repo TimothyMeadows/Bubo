@@ -45,6 +45,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
     const string ManifestSchema = "bubo-performance-manifest/v1";
     const string CompositionSchema = "bubo-performance-composition/v1";
     internal const string Audio2FaceRegressionBackend = "audio2face-3d-regression";
+    const string Audio2FaceDiffusionBackend = "audio2face-3d-diffusion";
 
     public static bool Supports(string operation) => PerformanceRequests.Operations.Contains(operation);
 
@@ -59,7 +60,9 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
             ["captureSelection"] = CaptureSelectionSchema, ["contactTimingAnnotations"] = ContactTimingAnnotationSchema,
             ["contactTiming"] = ContactTimingSchema, ["rigPreparation"] = RigPreparationSchema,
-            ["audio2FaceLiveOpen"] = Audio2FaceLiveSchema, ["audio2FaceLiveAdmission"] = Audio2FaceLiveAdmissionSchema
+            ["audio2FaceLiveOpen"] = Audio2FaceLiveSchema, ["audio2FaceLiveAdmission"] = Audio2FaceLiveAdmissionSchema,
+            ["audio2EmotionInstallation"] = "bubo-audio2emotion-installation/v1",
+            ["audio2EmotionTerms"] = "bubo-audio2emotion-terms/v1"
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["directoryMove"] = new JsonObject
@@ -90,11 +93,21 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["requiresStreamingWorkerBuild"] = true, ["installed"] = false, ["verified"] = false,
             ["smokeTested"] = false, ["qualified"] = false, ["liveSynthesis"] = false
         },
+        ["audio2FaceConditioning"] = new JsonObject
+        {
+            ["operation"] = "speech", ["profile"] = ConditioningProfile, ["releaseRevision"] = ConditioningRelease,
+            ["optIn"] = true, ["installed"] = false, ["verified"] = false, ["smokeTested"] = false, ["qualified"] = false
+        },
         ["backends"] = new JsonArray(new JsonObject
         {
             ["id"] = Audio2FaceRegressionBackend, ["operation"] = "speech", ["installed"] = false,
             ["verified"] = false, ["smokeTested"] = false, ["qualified"] = false,
             ["requires"] = "Explicit local installation and terms, selected auditable WAV, CUDA 12.8–12.9 and TensorRT 10.13–10.x."
+        }, new JsonObject
+        {
+            ["id"] = Audio2FaceDiffusionBackend, ["operation"] = "speech", ["installed"] = false,
+            ["verified"] = false, ["smokeTested"] = false, ["qualified"] = false,
+            ["requires"] = "Explicit diffusion model, solver and terms, exact named identity and cadence, and rebuilt offline worker."
         }, GnmCapability("gnm-head", "poses"), GnmCapability("gnm-prediction", "capture")),
         ["importedTrackModes"] = new JsonArray(Mixer.Modes.Select(static mode => (JsonNode?)JsonValue.Create(mode)).ToArray()),
         ["requiredFeatures"] = new JsonArray("full-art-host-context", "immutable-performance-inputs", "signed-decimal-ticks"),
@@ -176,7 +189,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             new { id = "gnm-head", qualified = false, requirement = "Verified pinned source, weights, applicable terms and local worker." },
             new { id = "gnm-prediction", qualified = false, requirement = "Verified pinned source, weights, local worker and authorized single-performer take." },
-            new { id = Audio2FaceRegressionBackend, qualified = false, requirement = "Verified pinned SDK, compatible CUDA/TensorRT installation, model and authorized recording." }
+            new { id = Audio2FaceRegressionBackend, qualified = false, requirement = "Verified pinned SDK, compatible CUDA/TensorRT installation, model and authorized recording." },
+            new { id = Audio2FaceDiffusionBackend, qualified = false, requirement = "Verified pinned SDK, diffusion model and solver, profile identity, cadence and authorized recording." }
         },
         provisioning = false, capabilities = Capabilities()
     };

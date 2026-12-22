@@ -61,15 +61,31 @@ internal static class Audio2FaceOfflineGuardianFixture
 
     internal static int Worker(string[] arguments)
     {
-        if (arguments is not [var model, var pcm, var output])
+        var diffusion = arguments is ["--diffusion", "2", "30", "1", ..];
+        var fields = diffusion ? arguments[4..] : arguments;
+        var conditioned = fields is [_, _, _, "--pcm-sha256", _, "--internal-audio2emotion-v2.2", _];
+        var valid = diffusion ? fields is [_, _, _, "--pcm-sha256", _] || conditioned : fields.Length == 3 || conditioned;
+        if (!valid)
         {
-            Console.Error.WriteLine("The offline fixture requires exactly MODEL PCM RESULT.");
+            Console.Error.WriteLine("The offline fixture requires its selected exact offline argument form.");
             return 43;
         }
+        var model = fields[0];
+        var pcm = fields[1];
+        var output = fields[2];
         using var descriptor = JsonDocument.Parse(File.ReadAllBytes(model));
         var mode = descriptor.RootElement.ValueKind == JsonValueKind.String
             ? descriptor.RootElement.GetString() : descriptor.RootElement.GetProperty("fixtureMode").GetString();
         var digest = Environment.GetEnvironmentVariable(DigestVariable);
+        if (diffusion != (mode is "diffusion" or "diffusion-conditioned" or "public-diffusion-generate")
+            || conditioned != (mode is "conditioned" or "diffusion-conditioned") || fields.Length > 3 && fields[4] != digest)
+            return 44;
+        if (conditioned)
+        {
+            using var selected = JsonDocument.Parse(File.ReadAllBytes(fields[6]));
+            if (selected.RootElement.GetProperty("networkPath").GetString() != "network.trt"
+                || File.ReadAllText(Path.Combine(Path.GetDirectoryName(fields[6])!, "network.trt")) != "synthetic local plan") return 44;
+        }
         var before = Workspace.Hash(pcm);
         if (mode is "disagreement" or "legacy")
         {
@@ -86,19 +102,21 @@ internal static class Audio2FaceOfflineGuardianFixture
             Console.Error.WriteLine("The CPU fixture PCM differs from the admitted packet digest.");
             return 42;
         }
-        if (mode == "public-generate")
+        if (mode == "public-generate" || diffusion || conditioned)
         {
+            var cadence = diffusion ? 30 : 60;
+            var interval = (Rate + cadence - 1) / cadence;
             using var writer = new BinaryWriter(File.Create(output));
             writer.Write("BUBOA2F1"u8);
-            foreach (var value in new[] { Rate, 60, 1, 2, 1, 2 }) writer.Write(value);
+            foreach (var value in new[] { Rate, cadence, 1, 2, 1, 2 }) writer.Write(value);
             writer.Write((byte)0);
             writer.Write((byte)3);
             writer.Write("jaw"u8);
-            writer.Write(-267L);
+            writer.Write(-(long)interval);
             writer.Write(0L);
             writer.Write(0f);
             writer.Write(0L);
-            writer.Write(267L);
+            writer.Write((long)interval);
             writer.Write(.5f);
         }
         else File.WriteAllText(output, "CPU callback placeholder");
@@ -117,7 +135,8 @@ internal static class Audio2FaceOfflineGuardianFixture
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-offline-guardian-");
         try
         {
-            foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav",
+            foreach (var mode in new[] { "exact", "disagreement", "legacy", "conditioned", "diffusion", "diffusion-conditioned",
+                "conditioned-plan-changed", "oversized-wav", "cancel-wav",
                 "initial-withdrawal", "initial-eof-withdrawal", "leased-withdrawal", "leased-partial-withdrawal",
                 "child-final-admission-expiry", "wave-as-grant", "wave-as-installation", "metadata-decode-alias",
                 "metadata-decode-alternate-handle", "metadata-decode-single-link-wav", "metadata-decode-foreign-regular",
@@ -134,7 +153,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
             if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
             {
-                foreach (var mode in new[] { "public-generate", "native-generate-refuse", "native-generate-cap",
+                foreach (var mode in new[] { "public-generate", "public-diffusion-generate", "native-generate-refuse", "native-generate-cap",
                     "native-generate-prepare-withdrawal", "native-generate-prepare-expiry", "native-generate-lease-eof",
                     "native-generate-inventory-withdrawal", "native-generate-inventory-model", "native-generate-reservation-expiry" })
                     await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
@@ -160,7 +179,9 @@ internal static class Audio2FaceOfflineGuardianFixture
             return Identity(name);
         }
 
-        var publicGenerate = mode == "public-generate";
+        var publicGenerate = mode is "public-generate" or "public-diffusion-generate";
+        var diffusion = mode is "diffusion" or "diffusion-conditioned" or "public-diffusion-generate";
+        var conditioned = mode is "conditioned" or "diffusion-conditioned" or "conditioned-plan-changed";
         var nativePublic = mode.StartsWith("native-", StringComparison.Ordinal);
         var dependencyControl = mode is "guardian-dependency-alias" or "guardian-dependency-distinct";
         var decodeControl = mode is "metadata-decode-alias" or "metadata-decode-alternate-handle" or "metadata-decode-single-link-wav"
@@ -212,7 +233,12 @@ internal static class Audio2FaceOfflineGuardianFixture
         var inventory = Directory.EnumerateFiles(tool.FullName).Order(StringComparer.Ordinal)
             .Select(file => Identity(ToolRoot + "/" + Path.GetFileName(file))).ToArray();
         var installation = new SpeechInstallation("bubo-audio2face-installation/v1", "1ca0f02535ed774f5dbcd724a31cd486368dc783",
-            OperatingSystem.IsWindows() ? "win-x64" : "linux-x64", "regression", "cpu-fixture", ToolRoot, worker, model, inventory, Rate);
+            OperatingSystem.IsWindows() ? "win-x64" : "linux-x64", diffusion ? "diffusion" : "regression", "cpu-fixture",
+            ToolRoot, worker, model, inventory, Rate)
+        {
+            IdentityIndex = diffusion ? 2 : null,
+            Cadence = diffusion ? new(30, 1) : null
+        };
         var installationRef = Json("inputs/installation.json", installation);
         var policy = Json("inputs/media.json", new { fixture = true });
         var clockControl = new AuthorityClock(DateTimeOffset.UtcNow);
@@ -252,18 +278,51 @@ internal static class Audio2FaceOfflineGuardianFixture
         var observedMetadataPath = Path.GetFullPath(mode == "public-speech-request-descriptor" ? request.Path : installationRef.Path, root);
         var originalMetadataLength = new FileInfo(observedMetadataPath).Length;
         object Reference(FileIdentity file, string kind) => new { file.Path, file.Sha256, kind };
+        var references = new List<object> { Reference(policy, "policy"), Reference(installationRef, "input"), Reference(terms, "rights"),
+            Reference(authorization, "rights"), Reference(source, "input"), Reference(unrelated, "input"), Reference(map, "input"),
+            Reference(request, "input"), Reference(liveAdmission, "rights"), Reference(liveRig, "input") };
+        if (independentControl) references.Add(Reference(independent, "input"));
+        Audio2EmotionNativeInput? conditioning = null;
+        Audio2EmotionTerms? conditioningTerms = null;
+        if (conditioned)
+        {
+            const string separateRoot = "tools/conditioned";
+            Directory.CreateDirectory(Path.Combine(root, separateRoot));
+            FileIdentity FileBytes(string name, string contents)
+            {
+                File.WriteAllText(Path.Combine(root, separateRoot, name), contents);
+                return Identity(separateRoot + "/" + name);
+            }
+            var conditioningModel = Json(separateRoot + "/model.json", new
+                { networkInfoPath = "network_info.json", networkPath = "network.trt", modelConfigPath = "model_config.json" });
+            var sourceNetwork = FileBytes("network.onnx", "synthetic CPU source network bytes");
+            var license = FileBytes("LICENSE", "Synthetic fixture, no vendor model or license.");
+            var selectedModel = new Audio2EmotionInstallation("bubo-audio2emotion-installation/v1", PerformanceService.ConditioningRelease,
+                installation.SdkRevision, installation.Target, separateRoot, conditioningModel, sourceNetwork, license,
+                [conditioningModel, sourceNetwork, license, FileBytes("network.trt", "synthetic local plan"),
+                    Json(separateRoot + "/network_info.json", new { fixtureInputs = 2 }),
+                    Json(separateRoot + "/model_config.json", new { fixture = true })]);
+            var descriptor = Json("inputs/conditioning-installation.json", selectedModel);
+            conditioningTerms = new Audio2EmotionTerms("bubo-audio2emotion-terms/v1", TaskId,
+                "offline-audio2face-internal-conditioning", PerformanceService.ConditioningRelease,
+                installationRef, descriptor, conditioningModel, sourceNetwork, license, source,
+                speechSelection.PlayableStart, speechSelection.PlayableEnd, expiry, true);
+            var selection = new Audio2EmotionConditioning(PerformanceService.ConditioningProfile,
+                descriptor, Json("inputs/conditioning-terms.json", conditioningTerms));
+            conditioning = new Audio2EmotionNativeInput(selection, selectedModel);
+            references.Add(Reference(selection.Installation, "input"));
+            references.Add(Reference(selection.Terms, "rights"));
+        }
         var context = Json("context.json", new
         {
             schemaVersion = "bubo-host-context/v1", projectRoot = root, task = TaskId,
-            roots = new { state = State, staging = "staging", mediaState = "media", tools = new[] { ToolRoot },
+            roots = new { state = State, staging = "staging", mediaState = "media",
+                tools = conditioning is null ? new[] { ToolRoot } : new[] { ToolRoot, conditioning.Installation.ToolRoot },
                 inputs = new[] { "inputs" }, outputs = Array.Empty<string>() },
             policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy,
                 engine = new { effectiveEngine = "THREEJS", selectionSource = "default",
                     definitionSha256 = policy.Sha256, registrySha256 = policy.Sha256 }, libraries = Array.Empty<string>() },
-            references = new[] { Reference(policy, "policy"), Reference(installationRef, "input"), Reference(terms, "rights"),
-                Reference(authorization, "rights"), Reference(source, "input"), Reference(unrelated, "input"), Reference(map, "input"),
-                Reference(request, "input"), Reference(liveAdmission, "rights"), Reference(liveRig, "input") }
-                .Concat(independentControl ? [Reference(independent, "input")] : []),
+            references,
             tools = new[] { new { path = Path.Combine(root, worker.Path), worker.Sha256, kind = "audio2face" } },
             budgets = new { timeoutSeconds = 30, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
         });
@@ -573,7 +632,7 @@ internal static class Audio2FaceOfflineGuardianFixture
 
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
-            clock, new Tick(0), new Tick(2), 1);
+            clock, new Tick(0), new Tick(2), 1) { Conditioning = conditioning };
         if (mode == "public-speech-reservation" || mode.StartsWith(reservationPrefix, StringComparison.Ordinal))
         {
             var mutate = mode == "public-speech-reservation-mutated";
@@ -903,18 +962,46 @@ internal static class Audio2FaceOfflineGuardianFixture
             }, safety.Token);
             var (closed, job) = ReadGuardian(root);
             check(eligible == 1 && closed.Status == "succeeded" && closed.NativeRetired
-                && job.ContextSha256 == host.ContextSha256 && job.Process.Arguments.Length == 3
+                && job.ContextSha256 == host.ContextSha256
+                && (diffusion ? job.Process.Arguments is ["--diffusion", "2", "30", "1", _, _, _, "--pcm-sha256", _]
+                    : job.Process.Arguments.Length == 3)
+                && projection.FrameRate == new FrameRate(diffusion ? 30 : 60, 1)
                 && projection.Track.Clock == clock && projection.Track.Channels.Single().Keys[^1].Value == .5
                 && projection.Callbacks == Identity(result),
-                "the original public loader and three-argument Generate run the CPU worker through the real guardian");
+                "the original public loader and Generate run the selected CPU profile through the real guardian: " + mode);
             return;
         }
         var positive = Prepare(attempt);
+        Action<CancellationToken>? verifyFixtureAuthority = null;
+        if (conditioning is not null)
+        {
+            // The public application verifies the vendor ONNX digest separately.
+            // This model-free process test exercises real staged dependency and guardian custody.
+            var verifySpeechAuthority = (input with { Conditioning = null }).BindAuthority(workspace, safety.Token);
+            void VerifyFixtureTerms(CancellationToken token)
+            {
+                verifySpeechAuthority(token);
+                var descriptor = SpeechNativeInput.ReadMetadata<Audio2EmotionInstallation>(workspace, host,
+                    conditioning.Selection.Installation, "input", 1_048_576, token);
+                var consent = SpeechNativeInput.ReadMetadata<Audio2EmotionTerms>(workspace, host,
+                    conditioning.Selection.Terms, "rights", 65_536, token);
+                if ((descriptor with { Files = conditioning.Installation.Files }) != conditioning.Installation
+                    || !descriptor.Files.SequenceEqual(conditioning.Installation.Files) || consent != conditioningTerms
+                    || !consent.Authorized || consent.ExpiresAt <= DateTimeOffset.UtcNow)
+                    throw new InvalidOperationException("Synthetic conditioning installation or authorization changed.");
+            }
+            verifyFixtureAuthority = VerifyFixtureTerms;
+            var closedConditioning = speech.VerifyConditioning(input, safety.Token, () => VerifyFixtureTerms(safety.Token));
+            check(closedConditioning.Length == 6 && closedConditioning.SequenceEqual(conditioning.Installation.Files),
+                "the production closure verifier validates all six synthetic conditioning files: " + mode);
+            positive = positive with { Closure = [.. positive.Closure, .. closedConditioning], Deadline = expiry };
+        }
         var directory = positive.Directory;
         var pcm = positive.Pcm;
         var pcmPath = workspace.Resolve(pcm.Path);
         var reservations = 0;
         var successful = true;
+        var changedPlan = mode == "conditioned-plan-changed";
         var oversized = mode is "public-loader-oversized" or "deferred-noop-oversized";
         if (oversized)
             using (var file = File.OpenWrite(sourcePath)) file.SetLength(PcmWave.MaximumBytes + 1);
@@ -923,13 +1010,17 @@ internal static class Audio2FaceOfflineGuardianFixture
             await speech.LaunchOwned(input, positive, result, incremental: false, token =>
             {
                 if (Workspace.Hash(pcmPath) != pcm.Sha256) throw new InvalidOperationException("The fixture PCM changed before reservation.");
+                if (changedPlan)
+                    File.WriteAllText(workspace.Resolve(conditioning!.Installation.ToolRoot + "/network.trt"), "synthetic LOCAL plan");
                 reservations++;
                 return Task.CompletedTask;
-            }, safety.Token);
+            }, safety.Token, verifyAuthority: verifyFixtureAuthority);
         }
         catch (InvalidOperationException) when (mode == "disagreement") { successful = false; }
         catch (InvalidOperationException error) when (oversized
             && error.Message.Contains("size is outside its verified byte bounds", StringComparison.Ordinal)) { successful = false; }
+        catch (InvalidOperationException error) when (changedPlan
+            && error.Message.Contains("GPU input changed while waiting for ownership", StringComparison.Ordinal)) { successful = false; }
 
         var (outcome, execution) = ReadGuardian(root);
         if (usePublicLoader)
@@ -945,18 +1036,45 @@ internal static class Audio2FaceOfflineGuardianFixture
                 "the real guardian independently refuses an oversized WAV before a caller's reservation or worker: " + mode);
             return;
         }
+        if (changedPlan)
+        {
+            var plan = conditioning!.Installation.Files.Single(file => file.Path.EndsWith("/network.trt", StringComparison.Ordinal));
+            check(!successful && reservations == 1 && outcome.Status == "failed" && outcome.NativeRetired
+                && execution.Process.Inputs!.Contains(new GpuInputIdentity(plan.Path, plan.Sha256))
+                && Identity(plan.Path) != plan && !File.Exists(Path.Combine(directory, Observation))
+                && !File.Exists(Path.Combine(directory, "worker.log")) && !File.Exists(workspace.Resolve(result)),
+                "the real guardian rejects an ordinary local TensorRT plan edit after scoped verification and before starting a worker");
+            return;
+        }
         var observed = JsonSerializer.Deserialize<Observed>(File.ReadAllBytes(Path.Combine(directory, Observation)), Workspace.Json)!;
         var resultPath = workspace.ResolveWrite(result);
         string[] expected = [workspace.Resolve(model.Path), pcmPath, resultPath];
+        if (diffusion) expected = ["--diffusion", "2", "30", "1", .. expected, "--pcm-sha256", pcm.Sha256];
+        if (conditioning is not null)
+        {
+            if (!diffusion) expected = [.. expected, "--pcm-sha256", pcm.Sha256];
+            expected = [.. expected, "--internal-audio2emotion-v2.2", workspace.Resolve(conditioning.Installation.Model.Path)];
+            FileIdentity[] closed = [.. conditioning.Installation.Files, conditioning.Selection.Installation, conditioning.Selection.Terms];
+            check(closed.All(identity => execution.Process.Inputs!.Any(item => item.Path == identity.Path && item.Sha256 == identity.Sha256)),
+                "the real offline guardian binds every selected conditioning dependency and its installation and terms: " + mode);
+        }
         check(reservations == 1 && observed.Arguments.SequenceEqual(expected) && execution.Process.Arguments.SequenceEqual(expected)
             && execution.Process.Environment?[DigestVariable] == pcm.Sha256 && observed.AdmittedSha256 == pcm.Sha256
             && observed.InitialSha256 == pcm.Sha256 && execution.Process.Inputs!.Any(item => item.Path == pcm.Path && item.Sha256 == pcm.Sha256)
             && execution.Process.ParentVerifiedWave == new GpuInputIdentity(source.Path, source.Sha256),
-            "The real offline guardian delivers three positional paths and the exact prepared PCM digest to the CPU worker: " + mode);
+            "The real offline guardian delivers the selected paths and exact prepared PCM digest to the CPU worker: " + mode);
         check(outcome.NativeRetired && successful == (mode != "disagreement")
             && outcome.Status == (successful ? "succeeded" : "failed") && File.Exists(resultPath) == successful
-            && (observed.ConsumedSha256 == pcm.Sha256) == (mode is "exact" or "public-loader"),
+            && (observed.ConsumedSha256 == pcm.Sha256) == (successful && mode != "legacy"),
             "The real offline guardian retires the exact, changed or legacy CPU worker with the expected outcome: " + mode);
+        if (diffusion || conditioned)
+        {
+            using var packet = File.OpenRead(resultPath);
+            var projection = Audio2FaceSpeech.DecodeOwnedCallbacks(packet, result, clock, Rate, 2, mapping, safety.Token, installation.Cadence);
+            check(projection.Track.Clock == clock && projection.Callbacks == Identity(result)
+                && projection.FrameRate == new FrameRate(diffusion ? 30 : 60, 1) && projection.Track.Channels.Single().Keys[^1].Value == .5,
+                "the ordinary guardian's CPU callback bytes retain the assigned profile cadence and canonical track: " + mode);
+        }
         if (mode == "disagreement")
             check(File.ReadAllText(Path.Combine(directory, "worker.log")).Contains("PCM differs from the admitted packet digest", StringComparison.Ordinal),
                 "A PCM disagreement after actual guardian verification is refused by the worker");

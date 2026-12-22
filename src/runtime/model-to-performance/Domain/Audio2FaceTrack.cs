@@ -15,10 +15,9 @@ public static class Audio2FaceTrack
     internal const int WeightLimit = 512;
     internal const int FrameLimit = 24_004;
     internal const int ValueLimit = 1_000_000;
-    const int RegressionFramesPerSecond = 60;
     const int PrerollSeconds = 30;
-    const int MaximumPrerollCallbacks = PrerollSeconds * RegressionFramesPerSecond + 1;
     public const int MaximumOutputBytes = 8 * 1024 * 1024;
+    internal static readonly FrameRate RegressionCadence = new(60, 1);
     static readonly UTF8Encoding Utf8 = new(false, true);
 
     public static void WritePcm(Stream output, int rate, float[] samples) => WritePcm(output, rate, samples, default);
@@ -42,12 +41,16 @@ public static class Audio2FaceTrack
     }
 
     public static Audio2FaceProjection Decode(Stream output, Clock master, int expectedRate, int sentSamples,
-        Audio2FaceMap map, CancellationToken cancellation = default)
+        Audio2FaceMap map, CancellationToken cancellation = default) =>
+        Decode(output, master, expectedRate, sentSamples, map, RegressionCadence, cancellation);
+
+    public static Audio2FaceProjection Decode(Stream output, Clock master, int expectedRate, int sentSamples,
+        Audio2FaceMap map, FrameRate expectedCadence, CancellationToken cancellation)
     {
-        Timeline.ValidateClock(master);
+        ArgumentNullException.ThrowIfNull(expectedCadence);
         if (!output.CanSeek || output.Position != 0 || output.Length is < 32 or > MaximumOutputBytes)
             throw new InvalidOperationException("Audio2Face output is missing, truncated or exceeds its byte ceiling.");
-        var bindings = Index(map);
+        var bindings = IndexForClock(map, master, expectedCadence);
 
         using var reader = new BinaryReader(output, Utf8, leaveOpen: true);
         if (!reader.ReadBytes(8).AsSpan().SequenceEqual("BUBOA2F1"u8))
@@ -58,7 +61,7 @@ public static class Audio2FaceTrack
         var samples = reader.ReadInt32();
         var width = reader.ReadInt32();
         var count = reader.ReadInt32();
-        var format = ValidateFormat(master, expectedRate, sentSamples, rate, numerator, denominator, samples, width);
+        var format = ValidateFormat(master, expectedRate, sentSamples, rate, numerator, denominator, samples, width, expectedCadence);
         ValidateCallbackCount(width, count);
 
         var (layout, unmapped) = ReadBindings(reader, width, bindings);
@@ -106,11 +109,12 @@ public static class Audio2FaceTrack
     internal readonly record struct CallbackFormat(int Rate, FrameRate FrameRate, int SampleCount, int Width, long Interval);
 
     internal static CallbackFormat ValidateFormat(Clock master, int expectedRate, int sentSamples,
-        int rate, int numerator, int denominator, int samples, int width)
+        int rate, int numerator, int denominator, int samples, int width, FrameRate? expectedCadence = null)
     {
+        expectedCadence ??= RegressionCadence;
         if (rate is < 8000 or > 96000 || rate != expectedRate || samples != sentSamples || samples < 1
             || samples > rate * PcmWave.MaximumSeconds || numerator is < 1 or > 240000 || denominator is < 1 or > 1001
-            || numerator != RegressionFramesPerSecond * denominator || width is < 1 or > WeightLimit)
+            || !SameCadence(new FrameRate(numerator, denominator), expectedCadence) || width is < 1 or > WeightLimit)
             throw new InvalidOperationException("Audio2Face worker timing or named dimensions differ from the admitted request.");
         if (samples != (master.Length.Value * rate + master.Rate - 1) / master.Rate)
             throw new InvalidOperationException("Provider input duration does not match the original playable sample interval.");
@@ -162,7 +166,8 @@ public static class Audio2FaceTrack
     {
         long previous = long.MinValue;
         long prerollFrames, playableFrames;
-        readonly long maximumPlayableFrames = MaximumPlayableFrames(master);
+        readonly long maximumPlayableFrames = MaximumPlayableFrames(master, format.FrameRate);
+        readonly long maximumPrerollCallbacks = MaximumPrerollCallbacks(format.FrameRate);
 
         internal long First { get; private set; }
         internal long Next { get; private set; } = long.MinValue;
@@ -177,7 +182,7 @@ public static class Audio2FaceTrack
             var position = Timeline.Convert(start, format.Rate, master.Rate);
             if (position <= MasterPosition)
                 throw new InvalidOperationException("Audio2Face callbacks collapse on the destination clock.");
-            if (position < 0 && ++prerollFrames > MaximumPrerollCallbacks
+            if (position < 0 && ++prerollFrames > maximumPrerollCallbacks
                 || position >= 0 && position <= master.Length.Value && ++playableFrames > maximumPlayableFrames)
                 throw new InvalidOperationException("Audio2Face callback count exceeds its admitted preroll or playable frame budget.");
             if (previous == long.MinValue) First = start;
@@ -217,18 +222,41 @@ public static class Audio2FaceTrack
 
     public static void ValidateMap(Audio2FaceMap map, Clock clock) => _ = IndexForClock(map, clock);
 
-    internal static Dictionary<(string, string), Audio2FaceBinding> IndexForClock(Audio2FaceMap map, Clock clock)
+    public static void ValidateMap(Audio2FaceMap map, Clock clock, FrameRate expectedCadence) =>
+        _ = IndexForClock(map, clock, expectedCadence);
+
+    internal static Dictionary<(string, string), Audio2FaceBinding> IndexForClock(Audio2FaceMap map, Clock clock,
+        FrameRate? expectedCadence = null)
     {
+        expectedCadence ??= RegressionCadence;
+        ValidateCadence(expectedCadence);
         var bindings = Index(map);
         Timeline.ValidateClock(clock);
-        if ((MaximumPlayableFrames(clock) + MaximumPrerollCallbacks) * bindings.Count > Mixer.MaximumKeys)
+        if ((MaximumPlayableFrames(clock, expectedCadence) + MaximumPrerollCallbacks(expectedCadence)) * bindings.Count > Mixer.MaximumKeys)
             throw new InvalidOperationException("The Audio2Face mapping and playable duration exceed the composition source key budget.");
         return bindings;
     }
 
     // Include a partial interval and a possible key at the exact playable endpoint.
-    static long MaximumPlayableFrames(Clock clock) =>
-        (clock.Length.Value * RegressionFramesPerSecond + clock.Rate - 1) / clock.Rate + 1;
+    static long MaximumPlayableFrames(Clock clock, FrameRate cadence)
+    {
+        var interval = (long)clock.Rate * cadence.Denominator;
+        return (checked(clock.Length.Value * cadence.Numerator) + interval - 1) / interval + 1;
+    }
+
+    static long MaximumPrerollCallbacks(FrameRate cadence) =>
+        (PrerollSeconds * (long)cadence.Numerator + cadence.Denominator - 1) / cadence.Denominator + 1;
+
+    public static void ValidateCadence(FrameRate cadence)
+    {
+        ArgumentNullException.ThrowIfNull(cadence);
+        if (cadence.Numerator is < 1 or > 240_000 || cadence.Denominator is < 1 or > 1001
+            || cadence.Numerator < cadence.Denominator || cadence.Numerator > 60 * cadence.Denominator)
+            throw new InvalidOperationException("The installed Audio2Face model cadence is outside the supported frame rate.");
+    }
+
+    static bool SameCadence(FrameRate a, FrameRate b) =>
+        (long)a.Numerator * b.Denominator == (long)b.Numerator * a.Denominator;
 
     static Dictionary<(string, string), Audio2FaceBinding> Index(Audio2FaceMap map)
     {

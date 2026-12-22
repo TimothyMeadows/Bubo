@@ -8,7 +8,7 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
 namespace Bubo.Performance.Infrastructure;
 
-/// <summary>Runs only the verified local regression worker under the shared owner.</summary>
+/// <summary>Runs the explicitly selected and verified local Audio2Face worker under the shared owner.</summary>
 public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext host) : IPerformanceSpeech
 {
     static readonly StringComparer Comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -33,16 +33,24 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     {
         var admission = AdmitSpeech(input, additional, cancellation);
         input = admission.Input;
+        using var conditioningDeadline = input.Conditioning is null ? null : CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        if (conditioningDeadline is not null)
+        {
+            var remaining = admission.Deadline - AuthorityTime.GetUtcNow();
+            if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("Audio2Emotion conditioning authorization expired.");
+            if (remaining <= TimeSpan.FromMilliseconds(uint.MaxValue - 1)) conditioningDeadline.CancelAfter(remaining);
+            cancellation = conditioningDeadline.Token;
+        }
         var prepared = Prepare(admission, keepPlayableAudio: false, cancellation);
         var resultPath = input.Attempt + "/result.bin";
         await RunOwned(input, prepared, resultPath, incremental: false, reserve, cancellation, admission.Verify);
         using var stream = NativePerformanceDirectoryMover.OpenPhysicalReadFile(workspace.Resolve(resultPath), requireSingleLink: true);
         return DecodeOwnedCallbacks(stream, resultPath, input.Clock, input.Installation.SamplingRate,
-            prepared.ProviderSampleCount, input.Mapping, cancellation);
+            prepared.ProviderSampleCount, input.Mapping, cancellation, input.Installation.Cadence);
     }
 
     internal static Audio2FaceProjection DecodeOwnedCallbacks(Stream stream, string path, Clock clock, int rate,
-        int sampleCount, Audio2FaceMap map, CancellationToken cancellation)
+        int sampleCount, Audio2FaceMap map, CancellationToken cancellation, FrameRate? cadence = null)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!stream.CanSeek || stream.Position != 0)
@@ -56,7 +64,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             if (!ReadExactSnapshot(stream, bytes, cancellation))
                 throw new InvalidOperationException("Audio2Face callback output length changed while reading its snapshot.");
             using var snapshot = new MemoryStream(bytes, writable: false);
-            var projection = Audio2FaceTrack.Decode(snapshot, clock, rate, sampleCount, map, cancellation);
+            var projection = cadence is null ? Audio2FaceTrack.Decode(snapshot, clock, rate, sampleCount, map, cancellation)
+                : Audio2FaceTrack.Decode(snapshot, clock, rate, sampleCount, map, cadence, cancellation);
             cancellation.ThrowIfCancellationRequested();
             return projection with { Callbacks = new FileIdentity(path, Convert.ToHexStringLower(SHA256.HashData(bytes))) };
         }
@@ -66,6 +75,10 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation)
     {
+        if (input.Conditioning is not null)
+            throw new InvalidOperationException("Internal Audio2Emotion conditioning is only available for offline speech.");
+        if (input.Installation.Profile != "regression")
+            throw new InvalidOperationException("Incremental speech requires the registered Audio2Face regression profile.");
         var admission = AdmitSpeech(input, revalidate, cancellation);
         input = admission.Input;
         var prepared = Prepare(admission, keepPlayableAudio: true, cancellation);
@@ -95,8 +108,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         scope.RequireDeferredReference(input.Wav.Path, "input", input.Wav.Sha256);
         var scopedWorkspace = new Workspace(scope.Root, scope);
         var bound = input.BindRegisteredSelection(scopedWorkspace, cancellation);
-        var authority = bound.BindAuthority(scopedWorkspace, cancellation, additional, out var deadline, AuthorityTime);
-        return new(bound, scope, authority, deadline);
+        var authority = bound.BindAuthority(scopedWorkspace, cancellation, additional, out var deadline, out var conditioning, AuthorityTime);
+        return new(bound with { Conditioning = conditioning }, scope, authority, deadline);
     }
 
     HostExecutionContext ScopeSpeech(SpeechNativeInput input, CancellationToken cancellation)
@@ -105,7 +118,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             ? PerformanceAudioContext.ReadSpeechAdmissionRig(host, input, reference, cancellation) : null;
         return PerformanceAudioContext.EnsureWaveCustody(host, cancellation, NativePerformanceDirectoryMover.OpenSingleLinkInput,
             PerformanceAudioContext.SpeechMetadataBounds(input.InstallationRef, input.Map, input.Authorization, input.Terms,
-                input.LiveAdmission, input.DispatchMetadata, rig));
+                input.LiveAdmission, input.DispatchMetadata, rig, input.Conditioning?.Selection));
     }
 
     PreparedSpeech Prepare(NativeSpeechAdmission admission, bool keepPlayableAudio, CancellationToken cancellation)
@@ -117,7 +130,11 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var runner = new HostNativeProcess(scope, new NativeProcess());
         if (scope.MaxPrivateBytes is not null && !runner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("Selected Audio2Face memory ceiling cannot be enforced on this host.");
+        if (input.Conditioning is { } chosen && Overlap(install.ToolRoot, chosen.Installation.ToolRoot))
+            throw new InvalidOperationException("Audio2Emotion conditioning requires its own closed tool directory.");
         var closure = AdmitInstallation(install, cancellation, incremental: keepPlayableAudio);
+        if (input.Conditioning is not null)
+            closure = [.. closure, .. VerifyConditioning(input, cancellation, Revalidate)];
         if (Overlap(input.Attempt, install.ToolRoot))
             throw new InvalidOperationException("The private Audio2Face attempt overlaps the selected installation.");
         if (Overlap(input.Wav.Path, install.ToolRoot) || Overlap(input.Wav.Path, input.Attempt))
@@ -214,10 +231,13 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             // The guardian has already rehashed the declared files under the lease.
             // Check the complete directory inventory again so new dependencies cannot join the launch.
             _ = AdmitInstallation(input.Installation, token, verifyBytes: false, observeEntry: ObserveLeasedInventoryEntry);
+            if (input.Conditioning is not null)
+                _ = VerifyConditioning(input, token, () => verifyAuthority(token), verifyBytes: false);
             verifyAuthority(token);
             return reserve(token);
         }, cancellation, crypto?.Identity, verifyAuthority);
         _ = AdmitInstallation(input.Installation, cancellation);
+        if (input.Conditioning is not null) _ = VerifyConditioning(input, cancellation, () => verifyAuthority(cancellation));
     }
 
     NativePerformanceDirectoryMover.Audio2FaceCryptoLease? BindLinuxCrypto(FileIdentity worker, FileIdentity[] dependencies,
@@ -252,9 +272,11 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             await reserve(token);
             VerifyAuthority();
         }
-        var inputs = prepared.Closure.Concat(new[] { input.InstallationRef, input.Terms, input.Authorization, input.Map,
-            prepared.Pcm })
-            .Select(reference => new GpuInputIdentity(reference.Path, reference.Sha256)).ToArray();
+        IEnumerable<FileIdentity> references = prepared.Closure.Concat(
+            [input.InstallationRef, input.Terms, input.Authorization, input.Map, prepared.Pcm]);
+        if (input.Conditioning is { } selected)
+            references = references.Concat([selected.Selection.Installation, selected.Selection.Terms]);
+        var inputs = references.Select(reference => new GpuInputIdentity(reference.Path, reference.Sha256)).ToArray();
         var worker = workspace.Resolve(install.Worker.Path);
         var binaryDirectory = Path.GetDirectoryName(worker)!;
         var environment = new Dictionary<string, string>
@@ -272,9 +294,21 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var model = workspace.Resolve(install.Model.Path);
         var pcm = workspace.Resolve(prepared.Pcm.Path);
         var result = workspace.ResolveWrite(resultPath);
-        string[] arguments = incremental
-            ? ["--stream", model, pcm, result, "--pcm-sha256", prepared.Pcm.Sha256]
-            : [model, pcm, result];
+        string[] arguments = (incremental, install.IdentityIndex) switch
+        {
+            (true, null) => ["--stream", model, pcm, result, "--pcm-sha256", prepared.Pcm.Sha256],
+            (false, int identity) when install.Cadence is { } cadence => ["--diffusion", FormattableString.Invariant($"{identity}"),
+                FormattableString.Invariant($"{cadence.Numerator}"), FormattableString.Invariant($"{cadence.Denominator}"),
+                model, pcm, result, "--pcm-sha256", prepared.Pcm.Sha256],
+            (false, null) => [model, pcm, result],
+            _ => throw new InvalidOperationException("Incremental Audio2Face requires the regression worker.")
+        };
+        if (input.Conditioning is { } conditioning)
+        {
+            if (incremental) throw new InvalidOperationException("Internal Audio2Emotion conditioning is only available for offline speech.");
+            if (install.IdentityIndex is null) arguments = [.. arguments, "--pcm-sha256", prepared.Pcm.Sha256];
+            arguments = [.. arguments, "--internal-audio2emotion-v2.2", workspace.Resolve(conditioning.Installation.Model.Path)];
+        }
         var spec = new GpuProcessSpec(worker, arguments, prepared.Directory,
             workspace.ResolveWrite(input.Attempt + "/worker.log"), host.TimeoutSeconds, host.MaxLogBytes,
             host.MaxPrivateBytes, environment, inputs, MaximumWaitSeconds: Math.Min(300, host.TimeoutSeconds))
@@ -284,9 +318,61 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         };
         return runner.RunGpu(spec, cancellation, VerifyAndReserve);
     }
-
     public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
         _ = AdmitInstallation(installation, cancellation, requireMatchingPlatform: false);
+
+    internal FileIdentity[] VerifyConditioning(SpeechNativeInput input, CancellationToken cancellation, Action revalidate, bool verifyBytes = true)
+    {
+        var install = input.Conditioning!.Installation;
+        var root = workspace.Relative(install.ToolRoot);
+        if (root != install.ToolRoot || !host.ToolRoots.Any(tool => root.StartsWith(tool + "/", Comparison) || root.Equals(tool, Comparison))
+            || new[] { input.Attempt, input.Wav.Path, host.StateRoot, host.StagingRoot, host.MediaStateRoot }
+                .Any(other => Overlap(other, root)))
+            throw new InvalidOperationException("Audio2Emotion conditioning requires its own closed tool directory.");
+        var names = PerformanceService.ConditioningInventoryNames;
+        if (install.Files is null || install.Files.Length != names.Length || install.Files.Any(item => item is null || !Mixer.IsDigest(item.Sha256)))
+            throw new InvalidOperationException("Audio2Emotion conditioning needs its exact six-file installation.");
+        var files = new Dictionary<string, FileIdentity>(StringComparer.Ordinal);
+        foreach (var item in install.Files)
+            if (!files.TryAdd(item.Path, item)) throw new InvalidOperationException("Audio2Emotion conditioning contains a duplicate file.");
+        var custody = new NativeFileCustody.WaveReferenceGuard { PrivateWaves = NativeFileCustody.RegisteredPrivateWaves(host) };
+        foreach (var name in names)
+        {
+            if (!files.TryGetValue(root + "/" + name, out var item))
+                throw new InvalidOperationException("Audio2Emotion conditioning is missing an exact required file: " + name);
+            cancellation.ThrowIfCancellationRequested();
+            revalidate();
+            if (!verifyBytes) continue;
+            using var stream = NativeFileCustody.OpenDistinctDependency(workspace.Resolve(item.Path), custody, requireSingleLink: true);
+            if (stream.Length is < 1 or > 8L * 1024 * 1024 * 1024)
+                throw new InvalidOperationException("Audio2Emotion conditioning file exceeds its byte bounds.");
+            revalidate();
+            if (Convert.ToHexStringLower(SHA256.HashDataAsync(stream, cancellation).AsTask().GetAwaiter().GetResult()) != item.Sha256)
+                throw new InvalidOperationException("Audio2Emotion conditioning file changed: " + name);
+        }
+        if (Directory.EnumerateFileSystemEntries(workspace.Resolve(root)).Take(names.Length + 1)
+            .Any(entry => !files.ContainsKey(workspace.Relative(entry))))
+            throw new InvalidOperationException("Audio2Emotion conditioning contains an unexpected directory entry.");
+        revalidate();
+        if (!verifyBytes) return install.Files;
+        using var model = NativeFileCustody.OpenDistinctDependency(workspace.Resolve(install.Model.Path), custody, requireSingleLink: true);
+        if (model.Length is < 2 or > 65_536) throw new InvalidOperationException("Invalid Audio2Emotion model descriptor size.");
+        revalidate();
+        var bytes = new byte[(int)model.Length];
+        if (!ReadExactSnapshot(model, bytes, cancellation) || Convert.ToHexStringLower(SHA256.HashData(bytes)) != install.Model.Sha256)
+            throw new InvalidOperationException("The Audio2Emotion model descriptor changed.");
+        ValidateConditioningDescriptor(bytes);
+        return install.Files;
+    }
+
+    internal static void ValidateConditioningDescriptor(ReadOnlySpan<byte> bytes)
+    {
+        var document = JsonNode.Parse(bytes)?.AsObject();
+        if (document is null || document.Count != 3 || document["networkInfoPath"]?.GetValue<string>() != "network_info.json"
+            || document["networkPath"]?.GetValue<string>() != "network.trt"
+            || document["modelConfigPath"]?.GetValue<string>() != "model_config.json")
+            throw new InvalidOperationException("Audio2Emotion must use its local installed TensorRT plan and exact vendor configuration.");
+    }
 
     FileIdentity[] AdmitInstallation(SpeechInstallation install, CancellationToken cancellation, bool verifyBytes = true,
         bool requireMatchingPlatform = true, bool incremental = false, Action<string>? observeEntry = null)
@@ -294,7 +380,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var platform = OperatingSystem.IsWindows() ? "win-x64" : OperatingSystem.IsLinux() ? "linux-x64" : "";
         if (install.Target is not ("win-x64" or "linux-x64") || requireMatchingPlatform
             && (RuntimeInformation.ProcessArchitecture != Architecture.X64 || install.Target != platform))
-            throw new PlatformNotSupportedException("Audio2Face regression supports an explicitly installed matching Windows or Linux x64 worker.");
+            throw new PlatformNotSupportedException("Audio2Face supports an explicitly installed matching Windows or Linux x64 worker.");
         var toolRoot = workspace.Relative(install.ToolRoot);
         if (toolRoot != install.ToolRoot || !host.ToolRoots.Any(root => toolRoot.Equals(root, Comparison)
                 || toolRoot.StartsWith(root + "/", Comparison))

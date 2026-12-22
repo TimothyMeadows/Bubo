@@ -3,7 +3,7 @@ using Hephaera.AssetProduction;
 
 static class RuntimeCatalog
 {
-    public const string ExpectedSha256 = "b3c7aac9c4dd2308a7285c1eec3f5f3619eebc14c6ed8be8d8c0e6e90f7d3b74";
+    public const string ExpectedSha256 = "6311d89de1f0d04cc09d2cc2f6440a6e9c6eaaebf9731d9a105670a2aa8ce863";
     public static void Verify()
     {
         var root = Path.GetFullPath(AppContext.BaseDirectory);

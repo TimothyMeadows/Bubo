@@ -220,6 +220,35 @@ Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(silent: true), new Clock(24_
     "predicted silent motion is not accepted for expected speech");
 Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), new Clock(24_000, At(2400)), 16_000, 1600,
     speechMap with { Bindings = [speechMap.Bindings[0] with { Name = "wrongName" }] }), "missing provider pose name is rejected");
+var diffusionClock = new Clock(24_000, At(2400));
+using var diffusionBytes = CreateCallbacks(cadence: new(60, 2));
+var diffusion = Audio2FaceTrack.Decode(diffusionBytes, diffusionClock, 16_000, 1600, speechMap, new(30, 1), default);
+Check(diffusion.FirstCallback == -533 && diffusion.FinalCallbackEnd == 1600 && diffusion.FrameCount == 4
+    && diffusion.Track.Channels[0].Keys.Select(key => key.Tick.Value).SequenceEqual([-800, 0, 800, 1601, 2400]),
+    "explicit offline cadence verifies an equivalent packet fraction and preserves real callbacks with a fractional interval");
+Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(cadence: new(30, 1)), diffusionClock, 16_000, 1600, speechMap),
+    "a diffusion packet cannot enter the existing regression timing contract");
+Reject(() => Audio2FaceTrack.Decode(CreateCallbacks(), diffusionClock, 16_000, 1600, speechMap, new(30, 1), default),
+    "a regression packet cannot be relabelled as the selected diffusion cadence");
+var wideDiffusionMap = maximumSpeechMap with { Bindings = maximumSpeechMap.Bindings.Take(160).ToArray() };
+var wideDiffusionClock = new Clock(24_000, At(960_000));
+using var wideDiffusionBytes = CreateWideCallbacks(wideDiffusionMap, 30, 960_000);
+var wideDiffusion = Audio2FaceTrack.Decode(wideDiffusionBytes, wideDiffusionClock, 24_000, 960_000,
+    wideDiffusionMap, new(30, 1), default);
+Check(wideDiffusion.FrameRate == new FrameRate(30, 1) && wideDiffusion.FrameCount == 1200
+    && wideDiffusion.Track.Channels.Length == 160 && wideDiffusion.Track.Channels.All(channel =>
+        channel.Keys.Length == 1201 && channel.Keys[1].Tick == At(800) && channel.Keys[^1].Tick == At(960_000)),
+    "offline decode admits the registered 30 Hz key budget and preserves the 160-channel callback interval");
+using var wideRegressionBytes = CreateWideCallbacks(wideDiffusionMap, 60, 960_000);
+try
+{
+    _ = Audio2FaceTrack.Decode(wideRegressionBytes, wideDiffusionClock, 24_000, 960_000, wideDiffusionMap);
+    Check(false, "the same width and duration must exceed the 60 Hz offline key budget");
+}
+catch (InvalidOperationException error) when (error.Message.Contains("composition source key budget", StringComparison.Ordinal))
+{
+    Check(true, "the same width and duration exceed the 60 Hz offline key budget before decoding");
+}
 
 Audio2FaceStreamTests.Run(Check, Reject);
 await Audio2FacePacketCaptureFixtures.Run(Check);
@@ -230,6 +259,7 @@ await DirectoryMoveTests.Run(Check);
 RigPublicationTests.Run(Check, Reject);
 ExpressionResidualTests.Run(Check, Reject);
 await Audio2FaceRegistrationTests.Run(Check);
+await Audio2EmotionConditioningTests.Run(Check, Reject);
 await Audio2FaceLiveServiceTests.Run(Check);
 await GnmDispatchFixtures.Run(Check);
 PreparedCaptureFixtures.Run(Check, Reject);
@@ -266,17 +296,17 @@ static MemoryStream CreateWave((float Left, float Right)[] samples)
     return stream;
 }
 
-static MemoryStream CreateCallbacks(bool duplicate = false, bool dropEnd = false, bool silent = false)
+static MemoryStream CreateCallbacks(bool duplicate = false, bool dropEnd = false, bool silent = false, FrameRate? cadence = null)
 {
     var stream = new MemoryStream();
     using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
     writer.Write("BUBOA2F1"u8);
     writer.Write(16_000);
-    writer.Write(60);
-    writer.Write(1);
+    writer.Write(cadence?.Numerator ?? 60);
+    writer.Write(cadence?.Denominator ?? 1);
     writer.Write(1600);
     writer.Write(2);
-    long[] positions = [-267, 0, 267, 533, 800, 1067, 1333, 1600];
+    long[] positions = cadence is null ? [-267, 0, 267, 533, 800, 1067, 1333, 1600] : [-533, 0, 533, 1067, 1600];
     var count = positions.Length - (dropEnd ? 3 : 1);
     writer.Write(count);
     writer.Write((byte)1);
@@ -291,6 +321,32 @@ static MemoryStream CreateCallbacks(bool duplicate = false, bool dropEnd = false
         writer.Write(positions[index + 1]);
         writer.Write(silent ? 0f : index * .0625f);
         writer.Write(silent ? 0f : index * .125f);
+    }
+    stream.Position = 0;
+    return stream;
+}
+
+static MemoryStream CreateWideCallbacks(Audio2FaceMap map, int framesPerSecond, int samples)
+{
+    const int rate = 24_000;
+    var step = rate / framesPerSecond;
+    var stream = new MemoryStream();
+    using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
+    writer.Write("BUBOA2F1"u8);
+    foreach (var value in new[] { rate, framesPerSecond, 1, samples, map.Bindings.Length, samples / step })
+        writer.Write(value);
+    foreach (var binding in map.Bindings)
+    {
+        var name = System.Text.Encoding.UTF8.GetBytes(binding.Name);
+        writer.Write((byte)0);
+        writer.Write((byte)name.Length);
+        writer.Write(name);
+    }
+    for (long start = 0; start < samples; start += step)
+    {
+        writer.Write(start);
+        writer.Write(start + step);
+        foreach (var _ in map.Bindings) writer.Write(.5f);
     }
     stream.Position = 0;
     return stream;
