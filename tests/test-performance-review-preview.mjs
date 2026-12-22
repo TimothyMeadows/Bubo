@@ -194,8 +194,13 @@ assert.throws(() => preview.present(), /closed/);
 
 const badAudio = {...localAudio, bytes: new Uint8Array(localAudio.bytes)};
 badAudio.bytes[44] ^= 1;
+class UnopenedLoader {
+  constructor() { assert.fail('An inadmissible preview reached the loader.'); }
+}
+const unreadRuntime = {...runtime, read() { assert.fail('An invalid approved WAV reached package I/O.'); }};
 const rejectedAudio = controlledAudioContext();
-await assert.rejects(openThreePerformanceReview({...options, ...rejectedAudio, localAudio: badAudio}), /differ from the approved take/);
+await assert.rejects(openThreePerformanceReview({...options, ...rejectedAudio, localAudio: badAudio,
+  runtime: unreadRuntime, GLTFLoader: UnopenedLoader}), /differ from the approved take/);
 assert.equal(rejectedAudio.calls.decodes, 0);
 const exactLocalBytes = bytes => ({approval: {...localAudio.approval,
   sha256: createHash('sha256').update(bytes).digest('hex')}, bytes});
@@ -252,6 +257,7 @@ for (const [bytes, error] of [
   [fixtureWave(decodedFrames * 2, {sampleRate: rate * 2}), /native sample rate/],
   [fixtureWave(decodedFrames + 1), /native frame count/],
   [au, /RIFF\/WAVE/],
+  [new Uint8Array([1]), /RIFF\/WAVE/],
   [withoutWaveFact(voicedFloat, 38), /float WAV needs a fact/],
   [withoutWaveFact(compactFloat, 36), /float WAV needs a fact/],
   [revisedWave(voicedFloat, view => view.setUint16(36, 1, true)), /RIFF\/WAVE/],
@@ -275,7 +281,7 @@ for (const [bytes, error] of [
 ]) {
   const invalidWave = controlledAudioContext(bytes);
   await assert.rejects(openThreePerformanceReview({...options, audioContext: invalidWave.audioContext,
-    localAudio: exactLocalBytes(bytes)}), error);
+    localAudio: exactLocalBytes(bytes), runtime: unreadRuntime, GLTFLoader: UnopenedLoader}), error);
   assert.equal(invalidWave.calls.decodes, 0, 'An invalid approved source cannot reach the browser decoder.');
 }
 const floatWithInfo = appendWaveChunk(voicedFloat, 'LIST', waveInfo(infoName));
@@ -298,9 +304,6 @@ await assert.rejects(openThreePerformanceReview({...options, runtime: {...runtim
 await assert.rejects(openThreePerformanceReview({...options, diagnostics: {packageSha256: 'c'.repeat(64), notes: []}}), /exact package/);
 await assert.rejects(openThreePerformanceReview({...options, cameras: {...cameras, gameplay: cameras['close-up']}}), /distinct/);
 const outsidePicture = 'blob:https://review.example/98ec9bbf-818d-49bb-9417-84b1cee60d0b';
-class UnopenedLoader {
-  constructor() { assert.fail('An inadmissible preview reached the loader.'); }
-}
 for (const [field, value] of [
   ['sha256', [localAudio.approval.sha256]], ['sha256', localAudio.approval.sha256 + '\n'],
   ['assetId', [approvedAudio.assetId]], ['assetId', approvedAudio.assetId + '\n'],
@@ -357,6 +360,19 @@ const silentPreview = await openThreePerformanceReview({...options, runtime: sil
   audioContext: undefined, releaseActor: undefined});
 assert.throws(() => silentPreview.selectPass('audio-only'), /unavailable/);
 await silentPreview.dispose();
+for (const reviewFrameRate of [null, 60, {numerator: 60, denominator: 1}]) {
+  const gridFixture = await makeReviewFixture({voiced: false, reviewRate: 22050, reviewFrameRate});
+  const grid = await openThreePerformanceReview({...options, runtime: gridFixture.runtime, localAudio: undefined,
+    audioContext: undefined, releaseActor: undefined});
+  await grid.seek(4042);
+  assert.equal((await grid.step(1)).tick, 4043);
+  assert.equal((await grid.step(1)).tick, 4410);
+  await grid.seek(4044);
+  assert.equal((await grid.step(-1)).tick, 4043);
+  assert.equal((await grid.step(-1)).tick, 3675);
+  await grid.dispose();
+}
+console.log('PASS: default, integral and rational 60 Hz grids round half samples identically in both directions.');
 console.log('PASS: actual Three.js review GLB, selected camera identity, fractional scrubbing, preserved body track, exact local-audio digest and review passes (controlled audio clock).');
 
 
@@ -599,8 +615,10 @@ assert.equal(cancelledRenders, 0);
 const cleanupStarted = deferred(), cleanupGate = deferred(), cleanupFinished = deferred();
 const cleanupAbort = new AbortController();
 const invalidDialogue = controlledAudioContext();
+const cleanupDecode = invalidDialogue.audioContext.decodeAudioData;
+invalidDialogue.audioContext.decodeAudioData = raw => ({...cleanupDecode(raw), numberOfChannels: 2});
 let failedReleases = 0;
-const failedOpening = openThreePerformanceReview({...options, localAudio: badAudio, audioContext: invalidDialogue.audioContext,
+const failedOpening = openThreePerformanceReview({...options, audioContext: invalidDialogue.audioContext,
   signal: cleanupAbort.signal, render: discardRender, async releaseActor(acquired) {
     assert.equal(acquired.scene.parent, null);
     failedReleases++;
@@ -613,7 +631,7 @@ const cleanupReason = new Error('Cancelled after invalid dialogue while actor cl
 cleanupAbort.abort(cleanupReason);
 assert.strictEqual(await Promise.race([failedOpening, nextTurn()]), cleanupReason);
 assert.equal(failedReleases, 1);
-assert.equal(invalidDialogue.calls.decodes, 0);
+assert.equal(invalidDialogue.calls.decodes, 1);
 cleanupGate.resolve();
 assert.equal(await Promise.race([cleanupFinished.promise, nextTurn()]), true);
 assert.equal(failedReleases, 1);

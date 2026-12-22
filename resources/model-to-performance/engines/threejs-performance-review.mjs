@@ -127,7 +127,15 @@ function releaseDialogue(dialogue) {
   finally { dialogue.gain.disconnect(); }
 }
 
-async function bindLocalDialogue(context, local, sealed, signal) {
+async function verifyDialogueBytes({approval, bytes}, signal) {
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+  signal?.throwIfAborted();
+  require(Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('') === approval.sha256,
+    'The local dialogue bytes differ from the approved take.');
+  return verifyWaveClock(bytes, approval.sampleRate, approval.decodedFrames);
+}
+
+async function bindLocalDialogue(context, local, channels, sealed, signal) {
   const audio = playableAudio(sealed);
   if (!audio) {
     require(local == null, 'A silent package does not admit a local dialogue take.');
@@ -140,13 +148,7 @@ async function bindLocalDialogue(context, local, sealed, signal) {
     && approval.sampleRate === rate, localDialogueError);
   require(context?.sampleRate === rate && typeof context.decodeAudioData === 'function'
     && typeof context.createGain === 'function', 'The review AudioContext must use the approved sample clock.');
-  const approvedBytes = local.bytes;
-  const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', approvedBytes));
-  signal?.throwIfAborted();
-  require(Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('') === approval.sha256,
-    'The local dialogue bytes differ from the approved take.');
-  const channels = verifyWaveClock(approvedBytes, rate, approval.decodedFrames);
-  const buffer = await context.decodeAudioData(approvedBytes.buffer);
+  const buffer = await context.decodeAudioData(local.bytes.buffer);
   signal?.throwIfAborted();
   require(buffer.sampleRate === rate && buffer.length === approval.decodedFrames && buffer.numberOfChannels === channels,
     'Decoded local dialogue differs from its approved sample rate, frame count or WAV channels.');
@@ -164,16 +166,20 @@ async function bindLocalDialogue(context, local, sealed, signal) {
   }
 }
 
-function createFrameStep(frameRate, rate, length, frameDuration) {
-  let count = Math.ceil(length / rate / frameDuration), frameTick;
-  if (frameRate && typeof frameRate === 'object') {
-    const numerator = BigInt(frameRate.numerator);
-    const denominator = BigInt(frameRate.denominator) * BigInt(rate);
-    count = Number((BigInt(length) * numerator + denominator - 1n) / denominator);
-    frameTick = index => Number((2n * BigInt(index) * denominator + numerator) / (2n * numerator));
+function createFrameStep(frameRate, rate, length) {
+  const declared = frameRate ?? 60;
+  let numerator, denominator;
+  if (typeof declared === 'number') {
+    const [whole, fraction = ''] = String(declared).split('.');
+    numerator = BigInt(whole + fraction);
+    denominator = 10n ** BigInt(fraction.length);
   } else {
-    frameTick = index => Math.round(index * frameDuration * rate);
+    numerator = BigInt(declared.numerator);
+    denominator = BigInt(declared.denominator);
   }
+  const ticksPerRate = denominator * BigInt(rate);
+  const count = Number((BigInt(length) * numerator + ticksPerRate - 1n) / ticksPerRate);
+  const frameTick = index => Number((2n * BigInt(index) * ticksPerRate + numerator) / (2n * numerator));
   const at = index => index >= count ? length : Math.min(length, frameTick(index));
   return (position, direction) => {
     const target = position + (direction === 1 ? 1 : 0);
@@ -239,13 +245,15 @@ export async function openThreePerformanceReview({
   }
 
   async function initialize() {
+    const channels = selectedAudio ? await verifyDialogueBytes(selectedAudio, signal) : undefined;
+    signal?.throwIfAborted();
     const candidate = await readPerformancePackage({inventory, read, packageSha256, signal});
     signal?.throwIfAborted();
     const {bindings, glb} = candidate;
     sealed = candidate.sealed;
     const bounds = playbackBounds({...sealed, frameRate: bindings.frameRate});
     ({rate, length} = bounds);
-    frameStep = createFrameStep(bindings.frameRate, rate, length, bounds.frameDuration);
+    frameStep = createFrameStep(bindings.frameRate, rate, length);
     for (const note of notes) {
       range(note.tick, 0, length, 'Diagnostic tick');
       range(note.endTick, note.tick, length, 'Diagnostic end');
@@ -265,7 +273,7 @@ export async function openThreePerformanceReview({
       imported = acquired;
       actor = acquired.scene;
     }
-    const audioBinding = bindLocalDialogue(audioContext, selectedAudio, sealed, signal);
+    const audioBinding = bindLocalDialogue(audioContext, selectedAudio, channels, sealed, signal);
     selectedAudio = null;
     const admittedDialogue = await audioBinding;
     if (signal?.aborted) {

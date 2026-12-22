@@ -56,11 +56,14 @@ export function fixtureWave(frames, {silent = false, sampleRate = rate, float = 
   return bytes;
 }
 
-export async function makeReviewFixture({voiced = true, silent = false, float = false, extendedFloat = true, editDocument} = {}) {
+export async function makeReviewFixture({voiced = true, silent = false, float = false, extendedFloat = true, editDocument,
+  reviewRate = rate, reviewFrameRate = bindings.frameRate} = {}) {
   const glb = fixtureGlb({unlit: true, initialWink, initialBodyX, finalWink, finalBodyX, editDocument});
-  const files = {'performance.glb': new Uint8Array(glb), 'bindings.json': encoded(bindings)};
+  const reviewClock = {rate: reviewRate, length: String(reviewRate)};
+  const reviewBindings = {...bindings, clock: reviewClock, frameRate: reviewFrameRate ?? undefined};
+  const files = {'performance.glb': new Uint8Array(glb), 'bindings.json': encoded(reviewBindings)};
   const identity = async name => ({path: name, bytes: files[name].length, sha256: await digest(files[name])});
-  files['package.json'] = encoded({schemaVersion: 'hephaera-performance-package/v1', clip: bindings.clip, clock,
+  files['package.json'] = encoded({schemaVersion: 'hephaera-performance-package/v1', clip: bindings.clip, clock: reviewClock,
     rigFingerprint: fingerprint, channels, glb: await identity('performance.glb'), bindings: await identity('bindings.json'),
     ...(voiced ? {audio: approvedAudio} : {})});
   const runtime = {engine: 'THREEJS', buildSha256: 'b'.repeat(64), inventory: Object.keys(files),
