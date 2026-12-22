@@ -15,6 +15,7 @@ internal static class Audio2FaceLiveServiceTests
     const int Duration = 2_400;
     const int Block = 800;
     const int Trim = 3;
+    const string OutcomeCollisionMarker = "Existing outcome fixture file.";
     static readonly string Build = new('a', 64);
     static readonly string RigFingerprint = new('d', 64);
     static readonly BufferedPerformanceTicket Ticket = new(Guid.Parse("73a70198-cff9-4b14-b7db-d6a811fa8767"), 7);
@@ -29,7 +30,8 @@ internal static class Audio2FaceLiveServiceTests
             await RawEndpoint(check);
             foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large",
                 "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "cancel-reservation",
-                "claim-closure", "claim-cancel", "claim-publication", "disconnect-unopened", "disconnect", "claim-disconnect", "interruption" })
+                "claim-closure", "claim-cancel", "claim-publication", "disconnect-unopened", "disconnect", "claim-disconnect", "interruption",
+                "backpressure-outcome-write", "interruption-outcome-write" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
@@ -38,6 +40,9 @@ internal static class Audio2FaceLiveServiceTests
 
     static async Task Exercise(string root, string scenario, Action<bool, string> check)
     {
+        const string outcomeWriteSuffix = "-outcome-write";
+        var failOutcomeWrite = scenario.EndsWith(outcomeWriteSuffix, StringComparison.Ordinal);
+        if (failOutcomeWrite) scenario = scenario[..^outcomeWriteSuffix.Length];
         var endpoint = BufferedPerformancePipe.CreateEndpoint();
         var openedWaves = 0;
         var readWaves = 0;
@@ -208,12 +213,20 @@ internal static class Audio2FaceLiveServiceTests
                 hostStop!.Cancel();
                 await worker.Stopping.WaitAsync(token);
                 check(!serving.IsCompleted && !worker.Retired, "host interruption waits for owned worker retirement");
+                var occupied = failOutcomeWrite ? OccupyPrivateOutcome(fixture.Workspace) : null;
                 worker.AllowRetirement();
-                var interrupted = false;
+                OperationCanceledException? interrupted = null;
                 try { _ = await serving.WaitAsync(token); }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested) { interrupted = true; }
+                catch (OperationCanceledException error) when (!token.IsCancellationRequested) { interrupted = error; }
+                if (occupied is not null)
+                {
+                    check(interrupted is not null && PreservedOutcomeWriteFailure(interrupted, occupied)
+                        && Reservation(fixture.Workspace, input.Wav) == issued && worker.Retired && worker.AudioCleared,
+                        "outcome publication failure preserves interruption and attaches bounded storage diagnostics after retirement");
+                    return;
+                }
                 var outcome = ReadOutcome(fixture.Workspace);
-                check(interrupted && outcome.GetProperty("terminal").GetString() == "interrupted"
+                check(interrupted is not null && outcome.GetProperty("terminal").GetString() == "interrupted"
                     && outcome.GetProperty("workerAttempt").GetString() == input.Attempt
                     && outcome.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json) == issued
                     && Reservation(fixture.Workspace, input.Wav) == issued
@@ -271,10 +284,18 @@ internal static class Audio2FaceLiveServiceTests
                 await worker.Stopping.WaitAsync(token);
                 check(!serving.IsCompleted && !worker.Retired,
                     "the protected operation waits for retirement even when provider failure follows backpressure");
+                var occupied = failOutcomeWrite ? OccupyPrivateOutcome(fixture.Workspace) : null;
                 worker.AllowRetirement();
                 // No new game command can drain the saturated callback queue before the pipe retires.
                 check(await client.Ended(), "worker failure interrupts an idle pipe with a saturated callback queue");
-                await Reject(serving, "Synthetic provider failure under backpressure", token);
+                var providerFailure = await Reject(serving, "Synthetic provider failure under backpressure", token);
+                if (occupied is not null)
+                {
+                    check(PreservedOutcomeWriteFailure(providerFailure, occupied)
+                        && Reservation(fixture.Workspace, input.Wav) == issued && worker.Retired && worker.AudioCleared,
+                        "outcome publication failure preserves the worker error and attaches bounded storage diagnostics after retirement");
+                    return;
+                }
                 var outcome = ReadOutcome(fixture.Workspace);
                 check(outcome.GetProperty("terminal").GetString() == "failed" && worker.Retired && worker.AudioCleared
                     && outcome.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json) == issued
@@ -550,10 +571,10 @@ internal static class Audio2FaceLiveServiceTests
             "removing the live " + scenario + " preserves the exact failed attempt and releases the owner and retained audio");
     }
 
-    static async Task Reject(Task action, string message, CancellationToken token)
+    static async Task<InvalidOperationException> Reject(Task action, string message, CancellationToken token)
     {
         try { await action.WaitAsync(token); }
-        catch (InvalidOperationException error) when (error.Message.Contains(message, StringComparison.Ordinal)) { return; }
+        catch (InvalidOperationException error) when (error.Message.Contains(message, StringComparison.Ordinal)) { return error; }
         throw new InvalidOperationException("Expected protected stream rejection: " + message);
     }
 
@@ -585,6 +606,21 @@ internal static class Audio2FaceLiveServiceTests
             && worker.Retired && worker.AudioCleared && worker.ClosedVerifications == (expected == "closed" ? 1 : 0),
             "the " + expected + " inferred fixture binds exact request and progress, retires owned work and leaves no model qualification");
     }
+
+    static string OccupyPrivateOutcome(Workspace workspace)
+    {
+        var attempt = Directory.GetDirectories(workspace.Resolve("state/audio2face/live")).Single();
+        var file = Path.Combine(attempt, "outcome.json");
+        using var stream = new FileStream(file, FileMode.CreateNew);
+        using var writer = new StreamWriter(stream);
+        writer.Write(OutcomeCollisionMarker);
+        return file;
+    }
+
+    static bool PreservedOutcomeWriteFailure(Exception original, string occupied) =>
+        original.Data[PerformanceService.LiveOutcomeWriteDiagnostic] is string { Length: > 0 and <= 512 } diagnostic
+            && diagnostic.StartsWith("IOException", StringComparison.Ordinal)
+            && File.ReadAllText(occupied) == OutcomeCollisionMarker;
 
     static JsonElement ReadOutcome(Workspace workspace)
     {

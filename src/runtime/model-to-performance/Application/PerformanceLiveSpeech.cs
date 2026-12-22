@@ -13,6 +13,7 @@ public sealed partial class PerformanceService
     const string Audio2FaceLiveSchema = "bubo-audio2face-live-open/v1";
     const string Audio2FaceLiveAdmissionSchema = "bubo-audio2face-live-admission/v1";
     const string Audio2FaceLivePurpose = "model-to-performance-audio2face-live";
+    internal const string LiveOutcomeWriteDiagnostic = "bubo-audio2face-live-outcome-write-failure";
     internal Action<BufferedPipeOutcome>? ObserveLiveTerminalReply { get; init; }
 
     sealed record AdmittedLiveSpeech(AdmittedSpeech Speech, BufferedPerformanceTicket Ticket,
@@ -149,14 +150,24 @@ public sealed partial class PerformanceService
             not null => "failed",
             _ => outcome!.Terminal
         };
-        var evidence = PerformanceJson.Write(workspace, folder + "/outcome.json", new
+        FileIdentity? evidence = null;
+        try
         {
-            schemaVersion = "bubo-audio2face-live-outcome/v1", started, terminal, open.Ticket, progress,
-            workerAttempt, claim, finishedAt = DateTimeOffset.UtcNow
-        });
+            evidence = PerformanceJson.Write(workspace, folder + "/outcome.json", new
+            {
+                schemaVersion = "bubo-audio2face-live-outcome/v1", started, terminal, open.Ticket, progress,
+                workerAttempt, claim, finishedAt = DateTimeOffset.UtcNow
+            });
+        }
+        catch (Exception publicationFailure) when (failure is not null)
+        {
+            const int maximumDiagnosticLength = 512;
+            var diagnostic = publicationFailure.GetType().Name + ": " + publicationFailure.Message;
+            failure.Data[LiveOutcomeWriteDiagnostic] = diagnostic[..Math.Min(diagnostic.Length, maximumDiagnosticLength)];
+        }
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
         return new { stage = "inferred-session-ended", profile = Audio2FaceRegressionBackend, terminal,
-            open.Ticket, progress, evidence, qualified = false };
+            open.Ticket, progress, evidence = evidence!, qualified = false };
     }
 
     AdmittedLiveSpeech AdmitLiveSpeech(FileIdentity openReference, string requestId, CancellationToken cancellation)
