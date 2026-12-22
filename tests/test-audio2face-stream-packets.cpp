@@ -2,8 +2,10 @@
 
 #include <array>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <iterator>
+#include <string_view>
 #include <type_traits>
 
 namespace {
@@ -17,20 +19,58 @@ template<typename Number> void append_le(std::string& bytes, Number number) {
     }
 }
 
-void expect_packet(const std::filesystem::path& path, const std::string& expected) {
+void expect_bytes(const std::filesystem::path& path, const std::string& expected) {
     std::ifstream input(path, std::ios::binary);
     require(static_cast<bool>(input), "Expected published packet");
     const std::string bytes {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     require(bytes == expected, "Streaming packet bytes do not match the private protocol");
+}
+
+void expect_packet(const std::filesystem::path& path, const std::string& expected) {
+    expect_bytes(path, expected);
     auto pending = path;
     pending += ".pending";
     require(!std::filesystem::exists(pending), "Published packet left a pending alias");
 }
 
-template<typename Action> void reject(Action action) {
+template<typename Action> void reject(Action action, std::string_view expected = {}) {
     try { action(); }
-    catch (const std::exception&) { return; }
+    catch (const std::exception& error) {
+        if (!std::string_view(error.what()).starts_with(expected)) throw;
+        return;
+    }
     throw std::runtime_error("Unexpectedly accepted invalid streaming operation");
+}
+
+void test_publish_collisions(const std::filesystem::path& root) {
+    const auto path = root / "collision.bin";
+    const auto pending = root / "collision.bin.pending";
+    const auto sentinel = [](const std::filesystem::path& file, const std::string& bytes) {
+        std::ofstream output(file, std::ios::binary);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.write(bytes.data(), bytes.size());
+        output.close();
+    };
+    reject([&] {
+        stream_packet_files::publish(path, [&](std::ostream& output) {
+            require(std::filesystem::is_regular_file(pending) && !std::filesystem::exists(path),
+                "Collision must happen after exclusive pending creation and before the final name exists");
+            sentinel(path, "competing closed packet");
+            output << "late work";
+        });
+    }, "Unable to publish closed streaming packet without replacement");
+    expect_bytes(path, "competing closed packet");
+    expect_bytes(pending, "late work");
+
+    const auto second = root / "already-pending.bin";
+    const auto secondPending = root / "already-pending.bin.pending";
+    sentinel(secondPending, "other writer's pending packet");
+    bool encoded = false;
+    reject([&] {
+        stream_packet_files::publish(second, [&](std::ostream&) { encoded = true; });
+    }, "Unable to exclusively create pending streaming packet");
+    require(!encoded && !std::filesystem::exists(second), "A pending collision must stop before encoding");
+    expect_bytes(secondPending, "other writer's pending packet");
 }
 
 std::string expected_batch(std::uint32_t sequence, std::uint32_t accepted, std::span<const Frame> frames) {
@@ -92,10 +132,22 @@ void test_packets(const std::filesystem::path& root) {
     std::vector<NamedWeight> wide;
     for (std::size_t index = 0; index < kMaxWeights; ++index)
         wide.push_back({0, "weight" + std::to_string(index)});
-    StreamPackets bounded(root / "bounded", rate, 60, 1, samples, wide);
-    const std::vector<Frame> oversized(1954);
-    reject([&] { bounded.emit(samples, oversized); });
-    require(!std::filesystem::exists(root / "bounded/frames-00000000.bin"), "The session value cap published an oversized batch");
+    constexpr auto prefixCount = kMaxValues / kMaxWeights - kMaxBatchFrames;
+    constexpr auto oversizedCount = kMaxBatchFrames + 1;
+    constexpr auto wideSamples = static_cast<std::uint32_t>((prefixCount + oversizedCount) * 133);
+    std::vector<Frame> wideFrames;
+    for (std::int64_t start = 0; start < wideSamples; start += 133)
+        wideFrames.push_back({start, start + 133, std::vector<float>(kMaxWeights, .5f)});
+    StreamPackets bounded(root / "bounded", rate, 60, 1, wideSamples, wide);
+    const auto remaining = std::span(wideFrames).subspan(prefixCount);
+    bounded.emit(wideSamples, std::span(wideFrames).first(prefixCount));
+    require(remaining.size() == 257, "The fixture must exceed the session value cap by one frame");
+    const auto lastBatch = root / "bounded/frames-00000007.bin";
+    reject([&] { bounded.emit(wideSamples, remaining); }, "Invalid streaming batch limits");
+    require(!std::filesystem::exists(lastBatch), "The session value cap published an oversized batch");
+    bounded.emit(wideSamples, remaining.first(kMaxBatchFrames));
+    require(std::filesystem::file_size(lastBatch) == 20 + kMaxBatchFrames * (16 + 4 * kMaxWeights),
+        "The otherwise identical 256-frame batch must fit the session value cap");
 }
 }
 
@@ -104,6 +156,7 @@ int main(int argc, char** argv) {
         require(argc == 2, "Usage: audio2face-stream-packets-test NEW_OUTPUT_DIRECTORY");
         const std::filesystem::path root(argv[1]);
         require(std::filesystem::create_directory(root), "Test output must be fresh");
+        test_publish_collisions(root);
         test_packets(root);
         std::cout << "Audio2Face stream packet tests passed without an SDK or models.\n";
         return 0;

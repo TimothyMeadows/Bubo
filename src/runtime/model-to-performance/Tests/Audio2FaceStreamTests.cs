@@ -47,8 +47,6 @@ static class Audio2FaceStreamTests
         reject(() => stream.ReadBatch(Batch(1, 533, [callbacks[2], callbacks[3] with { Unmapped = float.NaN }])),
             "a malformed unmapped weight rejects the entire packet before exposing earlier valid callbacks");
         reject(() => stream.ReadBatch(Batch(1, 533, callbacks[2..5])), "a callback cannot precede availability of its source PCM");
-        reject(() => stream.ReadBatch(Batch(1, 1600, Enumerable.Repeat(callbacks[2], 257).ToArray())),
-            "a stream frame packet exceeds its frame-count or byte budget");
         using var trailing = Batch(1, 533, [callbacks[2]]);
         using var oversized = new MemoryStream([.. trailing.ToArray(), 0]);
         reject(() => stream.ReadBatch(oversized), "a complete callback packet cannot carry a trailing byte");
@@ -99,7 +97,33 @@ static class Audio2FaceStreamTests
         check(paddedBatch.CallbackCount == 9 && paddedBatch.Frames.Count == 8 && paddedBatch.Frames[^1].Tick == clock.Length
             && paddedEnd.FinalCallbackEnd == 2133 && paddedEnd.TerminalFrame is null,
             "bounded full-input padding is counted without exposing beyond-end frames or duplicating the exact terminal frame");
+        BatchSizeBoundary(check, map);
         MotionBoundaries(check, reject, map);
+    }
+
+    static void BatchSizeBoundary(Action<bool, string> check, Audio2FaceMap map)
+    {
+        const int rate = 48_000, interval = 800, maximum = 256;
+        const int samples = (maximum + 1) * interval;
+        using var open = OpenPacket(samples, providerRate: rate);
+        var decoder = Audio2FaceStreamDecoder.Open(open, new Clock(rate, new Tick(samples)), rate, samples, map);
+        var frames = Enumerable.Range(0, maximum + 1)
+            .Select(index => new Frame(index * interval, (index + 1) * interval, .2f, .5f)).ToArray();
+        using var oversized = Batch(0, samples, frames);
+        var rejectedCount = false;
+        try { decoder.ReadBatch(oversized); }
+        catch (InvalidOperationException error) when (error.Message ==
+            "Audio2Face stream sequence, accepted sample watermark or batch count is invalid.")
+        {
+            rejectedCount = true;
+        }
+        check(rejectedCount, "257 otherwise valid unique callbacks reject specifically at the single packet count bound");
+
+        using var maximumBatch = Batch(0, samples, frames[..maximum]);
+        using var finalBatch = Batch(1, samples, frames[maximum..]);
+        check(decoder.ReadBatch(maximumBatch).CallbackCount == maximum
+            && decoder.ReadBatch(finalBatch).Frames.Single().Tick == new Tick(maximum * interval),
+            "the exact same callbacks are valid when split at the 256-frame packet limit");
     }
 
     static void MotionBoundaries(Action<bool, string> check, Action<Action, string> reject, Audio2FaceMap map)

@@ -2,16 +2,36 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
+#include <fcntl.h>
 #include <filesystem>
-#include <fstream>
 #include <limits>
+#include <memory>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#elif defined(__linux__)
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#else
+#error "Audio2Face stream packet publication requires Windows or Linux"
+#endif
 
 namespace bubo_audio2face {
 constexpr std::size_t kMaxFrames = 24004;
@@ -53,6 +73,56 @@ inline void write_frame(std::ostream& output, const Frame& frame) {
     for (const auto weight : frame.weights) write(output, weight);
 }
 
+namespace stream_packet_files {
+inline std::FILE* create_pending(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto descriptor = _wopen(path.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
+        _S_IREAD | _S_IWRITE);
+#else
+    const auto descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+#endif
+    if (descriptor == -1)
+        throw std::system_error(errno, std::generic_category(), "Unable to exclusively create pending streaming packet");
+#ifdef _WIN32
+    if (auto* file = _fdopen(descriptor, "wb")) return file;
+    const auto error = errno;
+    _close(descriptor);
+#else
+    if (auto* file = ::fdopen(descriptor, "wb")) return file;
+    const auto error = errno;
+    ::close(descriptor);
+#endif
+    throw std::system_error(error, std::generic_category(), "Unable to own pending streaming packet");
+}
+
+inline void publish_closed(const std::filesystem::path& pending, const std::filesystem::path& path) {
+#ifdef _WIN32
+    if (!::MoveFileExW(pending.c_str(), path.c_str(), 0))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
+            "Unable to publish closed streaming packet without replacement");
+#else
+    if (::syscall(SYS_renameat2, AT_FDCWD, pending.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE) != 0)
+        throw std::system_error(errno, std::generic_category(),
+            "Unable to publish closed streaming packet without replacement");
+#endif
+}
+
+template <typename WritePacket> void publish(const std::filesystem::path& path, WritePacket writePacket) {
+    auto pending = path;
+    pending += ".pending";
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(create_pending(pending), std::fclose);
+    std::ostringstream output(std::ios::binary);
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    writePacket(output);
+    const auto bytes = output.view();
+    if (std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size())
+        throw std::system_error(errno, std::generic_category(), "Unable to write pending streaming packet");
+    if (std::fclose(file.release()) != 0)
+        throw std::system_error(errno, std::generic_category(), "Unable to close pending streaming packet");
+    publish_closed(pending, path);
+}
+} // namespace stream_packet_files
+
 // The caller owns the parent attempt. This writer exclusively creates its result directory,
 // publishes only closed packets, and leaves incomplete files available for diagnosis.
 class StreamPackets {
@@ -67,7 +137,7 @@ public:
             require(name.group <= 1 && !name.name.empty() && name.name.size() <= 128, "Invalid streaming solver name");
         interval_ = (static_cast<std::int64_t>(rate) * denominator + numerator - 1) / numerator;
         require(std::filesystem::create_directory(root_), "Streaming result directory must be fresh");
-        publish("open.bin", [&](std::ostream& output) {
+        stream_packet_files::publish(root_ / "open.bin", [&](std::ostream& output) {
             output.write("BUBOAFS1", 8);
             write(output, rate);
             write(output, numerator);
@@ -104,7 +174,8 @@ public:
         while (!frames.empty()) {
             const auto batch = frames.first(std::min(kMaxBatchFrames, frames.size()));
             const auto suffix = std::to_string(batches_);
-            publish("frames-" + std::string(8 - suffix.size(), '0') + suffix + ".bin", [&](std::ostream& output) {
+            const auto path = root_ / ("frames-" + std::string(8 - suffix.size(), '0') + suffix + ".bin");
+            stream_packet_files::publish(path, [&](std::ostream& output) {
                 output.write("BUBOAFB1", 8);
                 write(output, batches_);
                 write(output, acceptedSamples);
@@ -122,7 +193,7 @@ public:
     void complete(std::uint32_t consumedSamples, std::size_t expectedFrames) {
         require(!completed_ && consumedSamples == samples_ && frames_ > 0 && frames_ == expectedFrames
             && previousNext_ >= samples_ - interval_, "Incomplete streaming callback results");
-        publish("complete.bin", [&](std::ostream& output) {
+        stream_packet_files::publish(root_ / "complete.bin", [&](std::ostream& output) {
             output.write("BUBOAFC1", 8);
             write(output, batches_);
             write(output, static_cast<std::uint32_t>(frames_));
@@ -132,19 +203,6 @@ public:
     }
 
 private:
-    template <typename WritePacket> void publish(const std::string& name, WritePacket writePacket) const {
-        const auto path = root_ / name;
-        auto pending = path;
-        pending += ".pending";
-        require(!std::filesystem::exists(std::filesystem::symlink_status(path))
-            && !std::filesystem::exists(std::filesystem::symlink_status(pending)), "Streaming packet destination must be fresh");
-        std::ofstream output(pending, std::ios::binary);
-        output.exceptions(std::ios::failbit | std::ios::badbit);
-        writePacket(output);
-        output.close();
-        std::filesystem::rename(pending, path);
-    }
-
     std::filesystem::path root_;
     std::uint32_t rate_;
     std::uint32_t samples_;

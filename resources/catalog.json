@@ -139,7 +139,7 @@
     "resources/model-to-performance/audio2face/README.md": "f3411788612559e2db1d26a3e78ee8ba20a761e510d06fb12143f194708db3be",
     "resources/model-to-performance/audio2face/linux_crypto_identity.h": "bdd35db0b67602d4bc3fbde955261637df2d008da2cbc6a0123fb13436eb0f19",
     "resources/model-to-performance/audio2face/pcm_packet.h": "3513136e85b1e2a89a5faf21bde8cce8bdb401067656582d0ab81471cb8bf9ec",
-    "resources/model-to-performance/audio2face/stream_packets.h": "3ef5d828cd6307e8b14f660196653ce5349dffdebe540fa870b80e6db4a6a3f2",
+    "resources/model-to-performance/audio2face/stream_packets.h": "f80fb8861e3cd7a3b124b941a6757857885eed1f847cb2ec9efab1e7d9800bbc",
     "resources/model-to-performance/audio2face/worker.cpp": "54e263b7a987623cb5bb6ac581a0ef2ef7064d695885360c0786632739d596be",
     "resources/model-to-performance/blender/contact_qa.py": "ad516172f1714d70197d1285f7ed90c1899ce481d400de6123f4ba0720caf4fc",
     "resources/model-to-performance/blender/performance.py": "31397dbf1e7a31601d9e49b2288f4252ac5ec63438322b8aeca503054ae33e83",
