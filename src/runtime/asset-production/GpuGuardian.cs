@@ -19,6 +19,8 @@ public static class GpuGuardian
 {
     const string Protocol="bubo-gpu-guardian/v1";
     const string DeferWave="defer-private-wave-inputs";
+    const string AuthorityExpired="GPU launch authority expired";
+    enum StopReason { None, Interrupted, AuthorityDeadline }
     static readonly JsonSerializerOptions Json=new() {PropertyNamingPolicy=JsonNamingPolicy.CamelCase,UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow,MaxDepth=32};
 
     public static async Task Run(HostExecutionContext context,GpuProcessSpec spec,CancellationToken cancellation,Func<CancellationToken,Task>? beforeStart=null)
@@ -130,7 +132,17 @@ public static class GpuGuardian
     {
         GpuGuardianJob? job=null;Workspace? workspace=null;string? state=null;var retired=true;IDisposable? lease=null;IDisposable? compatibility=null;
         using var cancel=new CancellationTokenSource();
-        ConsoleCancelEventHandler signal=(_,e)=>{e.Cancel=true;cancel.Cancel();};Console.CancelKeyPress+=signal;
+        using var authorityDeadline=new CancellationTokenSource();
+        var stopReason=(int)StopReason.None;
+        void Stop(StopReason reason)
+        {
+            // Keep the cause that canceled the owned operation, including when
+            // retirement runs past the deadline after an earlier interruption.
+            Interlocked.CompareExchange(ref stopReason,(int)reason,(int)StopReason.None);
+            cancel.Cancel();
+        }
+        using var expiry=authorityDeadline.Token.Register(()=>Stop(StopReason.AuthorityDeadline));
+        ConsoleCancelEventHandler signal=(_,e)=>{e.Cancel=true;Stop(StopReason.Interrupted);};Console.CancelKeyPress+=signal;
         try
         {
             var options=new Dictionary<string,string>(StringComparer.Ordinal);
@@ -177,8 +189,8 @@ public static class GpuGuardian
                 if(parsed.Process.AuthorityExpiresAt is { } expires)
                 {
                     var remaining=expires-DateTimeOffset.UtcNow;
-                    if(remaining<=TimeSpan.Zero)throw new InvalidOperationException("GPU launch authority expired");
-                    if(remaining.TotalMilliseconds<uint.MaxValue-1)cancel.CancelAfter(remaining);
+                    if(remaining<=TimeSpan.Zero)throw new InvalidOperationException(AuthorityExpired);
+                    if(remaining.TotalMilliseconds<uint.MaxValue-1)authorityDeadline.CancelAfter(remaining);
                 }
                 return verification with
                 {
@@ -190,7 +202,7 @@ public static class GpuGuardian
                 throw new InvalidOperationException("Missing authenticated guardian job");
             Validate(context,job,validateInputs:false,cancellation:cancel.Token);
             var start=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var control=Control(job,start,cancel);
+            var control=Control(job,start,cancel.Token,()=>Stop(StopReason.Interrupted));
             lease=await GpuLease.Acquire(job.Process.MaximumWaitSeconds,cancel.Token);
             Parent(job);Validate(context,job,cancellation:cancel.Token);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Queued guardian job changed");
@@ -219,13 +231,15 @@ public static class GpuGuardian
             var result=new GpuGuardianOutcome(Protocol,job.Id,"succeeded",retired,null);
             SaveOutcome(workspace,state,result);
             try {await Emit(result);}catch(IOException) {workspace.Save(state+"/delivery-failure.json",new {schemaVersion=Protocol,error="Client result pipe closed after native retirement",nativeOutcome="succeeded"});}
-            cancel.Cancel();
+            Stop(StopReason.Interrupted);
             return 0;
         }
         catch(Exception error)
         {
-            cancel.Cancel();
-            var result=new GpuGuardianOutcome(Protocol,job?.Id??"unknown","failed",retired,error.Message);
+            Stop(StopReason.Interrupted);
+            var message=error is OperationCanceledException && Volatile.Read(ref stopReason)==(int)StopReason.AuthorityDeadline
+                ? AuthorityExpired : error.Message;
+            var result=new GpuGuardianOutcome(Protocol,job?.Id??"unknown","failed",retired,message);
             if(workspace is not null && state is not null)
                 try {SaveOutcome(workspace,state,result);}catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidOperationException) { }
             try {await Emit(result);}catch(IOException) { }
@@ -241,7 +255,7 @@ public static class GpuGuardian
         finally {compatibility?.Dispose();lease?.Dispose();Console.CancelKeyPress-=signal;}
     }
 
-    static async Task Control(GpuGuardianJob job,TaskCompletionSource start,CancellationTokenSource cancel)
+    static async Task Control(GpuGuardianJob job,TaskCompletionSource start,CancellationToken cancellation,Action interrupt)
     {
         var messages=Channel.CreateBounded<string>(new BoundedChannelOptions(16) {SingleReader=true,SingleWriter=true});
         // Console.In performs synchronous reads even through ReadAsync. Isolate
@@ -264,15 +278,15 @@ public static class GpuGuardian
         reader.Start();
         try
         {
-            while(!cancel.IsCancellationRequested)
+            while(!cancellation.IsCancellationRequested)
             {
-                var line=await messages.Reader.ReadAsync(cancel.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(15),cancel.Token);
+                var line=await messages.Reader.ReadAsync(cancellation).AsTask().WaitAsync(TimeSpan.FromSeconds(15),cancellation);
                 Parent(job);
                 if(line=="start "+job.Id)start.TrySetResult();
                 else if(line!="heartbeat "+job.Id)throw new InvalidOperationException("Unknown guardian control message");
             }
         }
-        catch(Exception) {cancel.Cancel();}
+        catch(Exception) {interrupt();}
     }
 
     static void SaveOutcome(Workspace workspace,string state,GpuGuardianOutcome value)
@@ -320,7 +334,7 @@ public static class GpuGuardian
     static void RequireCurrentAuthority(GpuProcessSpec spec)
     {
         if(spec.AuthorityExpiresAt is { } expires && expires<=DateTimeOffset.UtcNow)
-            throw new InvalidOperationException("GPU launch authority expired");
+            throw new InvalidOperationException(AuthorityExpired);
     }
 
     internal static void RequireParentWaveAuthority(HostExecutionContext context,GpuProcessSpec spec,Func<CancellationToken,Task>? beforeStart)

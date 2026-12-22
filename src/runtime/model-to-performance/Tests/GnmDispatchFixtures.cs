@@ -718,7 +718,7 @@ internal static class GnmDispatchFixtures
         }
 
         static bool IsAuthorityInterruption(string? error, bool expired) =>
-            error is "The operation was canceled." or "A task was canceled." || (expired && error == "GPU launch authority expired");
+            expired ? error == "GPU launch authority expired" : error is "The operation was canceled." or "A task was canceled.";
     }
 
     static async Task RegistrationChecks(string root, GnmInstallation installation, FileIdentity policy, Action<bool, string> check)
