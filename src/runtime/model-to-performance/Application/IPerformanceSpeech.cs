@@ -7,7 +7,20 @@ public sealed record SpeechRequest(FileIdentity Wav, FileIdentity Authorization,
     FileIdentity Terms, FileIdentity Map, Clock Clock, Tick PlayableStart, Tick PlayableEnd)
 {
     public string? Backend { get; init; }
+    public Audio2EmotionConditioning? Conditioning { get; init; }
 }
+
+public sealed record Audio2EmotionConditioning(string Profile, FileIdentity Installation, FileIdentity Terms);
+
+public sealed record Audio2EmotionInstallation(string SchemaVersion, string ReleaseRevision, string SdkRevision, string Target,
+    string ToolRoot, FileIdentity Model, FileIdentity SourceNetwork, FileIdentity License, FileIdentity[] Files);
+
+public sealed record Audio2EmotionTerms(string SchemaVersion, string Task, string Purpose, string ReleaseRevision,
+    FileIdentity Installation, FileIdentity ConditioningInstallation, FileIdentity Model, FileIdentity SourceNetwork,
+    FileIdentity License, FileIdentity Wav,
+    Tick PlayableStart, Tick PlayableEnd, DateTimeOffset ExpiresAt, bool Authorized);
+
+public sealed record Audio2EmotionNativeInput(Audio2EmotionConditioning Selection, Audio2EmotionInstallation Installation);
 
 public sealed record SpeechInstallation(string SchemaVersion, string SdkRevision, string Target, string Profile,
     string ModelId, string ToolRoot, FileIdentity Worker, FileIdentity Model, FileIdentity[] Files, int SamplingRate)
@@ -28,6 +41,7 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
     public FileIdentity? LiveAdmission { get; init; }
     public SpeechDispatchMetadata? DispatchMetadata { get; init; }
     public DateTimeOffset? LaunchDeadline { get; init; }
+    public Audio2EmotionNativeInput? Conditioning { get; init; }
 
     public SpeechNativeInput BindRegisteredSelection(Workspace workspace, CancellationToken cancellation)
     {
@@ -35,7 +49,7 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
         host.VerifyContextIdentity(cancellation);
         var installation = ReadMetadata<SpeechInstallation>(workspace, host, InstallationRef, "input", 1_048_576, cancellation);
         if (installation.SchemaVersion != "bubo-audio2face-installation/v1" || installation.SdkRevision != PerformanceService.SdkRevision
-            || installation.Profile != "regression" || !PerformanceRequests.Id().IsMatch(installation.ModelId)
+            || installation.Profile is not ("regression" or "diffusion") || !PerformanceRequests.Id().IsMatch(installation.ModelId)
             || installation.SamplingRate is < 8000 or > 96000 || installation.Files is null || Installation.Files is null
             || (installation with { Files = Installation.Files }) != Installation || !installation.Files.SequenceEqual(Installation.Files))
             throw new InvalidOperationException("The supplied speech installation differs from its exact registered descriptor.");
@@ -43,7 +57,7 @@ public sealed record SpeechNativeInput(string Attempt, SpeechInstallation Instal
         if (mapping.Bindings is null || Mapping.Bindings is null
             || (mapping with { Bindings = Mapping.Bindings }) != Mapping || !mapping.Bindings.SequenceEqual(Mapping.Bindings))
             throw new InvalidOperationException("The supplied speech mapping differs from its exact registered descriptor.");
-        Audio2FaceTrack.ValidateMap(mapping, Clock);
+        Audio2FaceTrack.ValidateMap(mapping, Clock, installation.Cadence ?? new FrameRate(60, 1));
         return this with { Installation = installation, Mapping = mapping };
     }
 

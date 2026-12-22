@@ -60,7 +60,9 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
             ["captureSelection"] = CaptureSelectionSchema, ["contactTimingAnnotations"] = ContactTimingAnnotationSchema,
             ["contactTiming"] = ContactTimingSchema, ["rigPreparation"] = RigPreparationSchema,
-            ["audio2FaceLiveOpen"] = Audio2FaceLiveSchema, ["audio2FaceLiveAdmission"] = Audio2FaceLiveAdmissionSchema
+            ["audio2FaceLiveOpen"] = Audio2FaceLiveSchema, ["audio2FaceLiveAdmission"] = Audio2FaceLiveAdmissionSchema,
+            ["audio2EmotionInstallation"] = "bubo-audio2emotion-installation/v1",
+            ["audio2EmotionTerms"] = "bubo-audio2emotion-terms/v1"
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["directoryMove"] = new JsonObject
@@ -90,6 +92,11 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["terminalClaim"] = true,
             ["requiresStreamingWorkerBuild"] = true, ["installed"] = false, ["verified"] = false,
             ["smokeTested"] = false, ["qualified"] = false, ["liveSynthesis"] = false
+        },
+        ["audio2FaceConditioning"] = new JsonObject
+        {
+            ["operation"] = "speech", ["profile"] = ConditioningProfile, ["releaseRevision"] = ConditioningRelease,
+            ["optIn"] = true, ["installed"] = false, ["verified"] = false, ["smokeTested"] = false, ["qualified"] = false
         },
         ["backends"] = new JsonArray(new JsonObject
         {

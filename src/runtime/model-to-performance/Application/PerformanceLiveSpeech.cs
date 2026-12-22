@@ -24,6 +24,8 @@ public sealed partial class PerformanceService
         CancellationToken cancellation)
     {
         var open = Registered<Audio2FaceLiveOpen>(selection.Open, "input", 65_536, cancellation: cancellation);
+        if (open.Speech.Conditioning is not null)
+            throw new InvalidOperationException("Internal Audio2Emotion conditioning is only available for offline Audio2Face speech.");
         if (open.SchemaVersion != Audio2FaceLiveSchema || !open.OptIn || open.Ticket.Session == Guid.Empty
             || open.Ticket.Generation is < 1 or > 9_007_199_254_740_991)
             throw new InvalidOperationException("The registered Audio2Face session must select a valid opted-in actor generation.");

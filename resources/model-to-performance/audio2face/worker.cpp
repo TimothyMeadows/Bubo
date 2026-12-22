@@ -1,4 +1,5 @@
 #include <audio2face/audio2face.h>
+#include <audio2emotion/audio2emotion.h>
 #include <audio2x/cuda_stream.h>
 #include <audio2x/cuda_utils.h>
 
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -151,6 +153,71 @@ void set_neutral(nva2f::IBlendshapeExecutorBundle& bundle, std::vector<float>& s
     check(emotion.Close(), "Close neutral conditioning");
 }
 
+struct DestroyConditioningObject {
+    template<typename T> void operator()(T* value) const noexcept { if (value) value->Destroy(); }
+};
+
+struct ConditioningSink {
+    nva2x::IEmotionAccumulator& target;
+    std::size_t width;
+    cudaStream_t stream;
+    std::size_t count{};
+    std::int64_t last = std::numeric_limits<std::int64_t>::min();
+    bool failed{};
+};
+
+bool condition_face(void* user, const nva2e::IEmotionExecutor::Results& frame) noexcept {
+    auto& sink = *static_cast<ConditioningSink*>(user);
+    if (sink.failed || frame.trackIndex != 0 || frame.emotions.Size() != sink.width || !frame.emotions.Data() || frame.cudaStream != sink.stream
+        || frame.timeStampCurrentFrame <= sink.last || frame.timeStampNextFrame <= frame.timeStampCurrentFrame
+        || sink.count >= kMaxFrames) {
+        sink.failed = true;
+        return false;
+    }
+    // The pinned executor calls synchronously from Execute. Pass its borrowed
+    // device view directly to the face accumulator on the same CUDA stream.
+    sink.failed = bool(sink.target.Accumulate(frame.timeStampCurrentFrame, frame.emotions, frame.cudaStream));
+    if (sink.failed) return false;
+    sink.last = frame.timeStampCurrentFrame;
+    ++sink.count;
+    return true;
+}
+
+void set_internal_conditioning(nva2f::IBlendshapeExecutorBundle& bundle, const char* model, std::uint32_t rate) {
+    using Model = nva2e::IClassifierModel::IEmotionModelInfo;
+    using Executor = nva2e::IEmotionExecutor;
+    std::unique_ptr<Model, DestroyConditioningObject> info(nva2e::ReadClassifierModelInfo(model));
+    require(info != nullptr, "Unable to load the selected internal conditioning model");
+
+    const nva2x::IAudioAccumulator* audio = &bundle.GetAudioAccumulator(0);
+    auto& target = bundle.GetEmotionAccumulator(0);
+    auto& stream = bundle.GetCudaStream();
+    ConditioningSink sink{target, target.GetEmotionSize(), stream.Data()};
+    require(sink.width >= 1 && sink.width <= kMaxWeights, "Unsupported internal conditioning layout");
+    const nva2e::EmotionExecutorCreationParameters parameters{stream.Data(), 1, &audio};
+    // The upstream offline benchmark uses this classifier window and 30 Hz.
+    const auto classifier = info->GetExecutorCreationParameters(60000, 30, 1, 0);
+    std::unique_ptr<Executor, DestroyConditioningObject> executor(nva2e::CreateClassifierEmotionExecutor(parameters, classifier));
+    require(executor && executor->GetNbTracks() == 1 && executor->GetSamplingRate() == rate
+        && executor->GetEmotionsSize() == sink.width, "Internal conditioning clock or output layout differs");
+    try {
+        check(executor->SetResultsCallback(condition_face, &sink), "Bind internal face conditioning");
+        std::size_t executions = 0;
+        while (nva2x::GetNbReadyTracks(*executor) > 0) {
+            require(executions++ < kMaxFrames, "Internal face conditioning did not drain");
+            std::size_t tracks = 0;
+            check(executor->Execute(&tracks), "Run internal face conditioning");
+            require(tracks == 1 && !sink.failed, "Invalid internal conditioning callback");
+        }
+        check(stream.Synchronize(), "Drain internal conditioning stream");
+        require(sink.count != 0 && !target.IsEmpty(), "Internal conditioning produced no face inputs");
+        check(target.Close(), "Close internal conditioning input");
+    } catch (...) {
+        (void)stream.Synchronize();
+        throw;
+    }
+}
+
 void execute_one(nva2f::IBlendshapeExecutor& executor, std::size_t& dispatched, std::size_t limit) {
     require(dispatched++ < limit, "Executor did not drain");
     std::size_t tracks = 0;
@@ -166,14 +233,14 @@ void retire_failed(Bundle& bundle) {
 }
 
 void run_offline(const char* model, const char* pcm, const char* result, std::optional<std::string_view> expected,
-    std::optional<DiffusionProfile> diffusion) {
+    std::optional<DiffusionProfile> diffusion, const char* conditioningModel) {
     const auto audio = read_audio(pcm, expected);
     Collector collector;
     std::vector<float> neutral;
     auto session = open_executor(model, audio.rate, diffusion);
     auto& bundle = session.bundle;
     try {
-        set_neutral(*bundle, neutral);
+        if (!conditioningModel) set_neutral(*bundle, neutral);
         auto& executor = bundle->GetExecutor();
         const auto cuda = bundle->GetCudaStream().Data();
         auto& audioAccumulator = bundle->GetAudioAccumulator(0);
@@ -184,6 +251,7 @@ void run_offline(const char* model, const char* pcm, const char* result, std::op
             check(audioAccumulator.Accumulate(nva2x::HostTensorFloatConstView{audio.samples.data() + start, count}, cuda), "Accumulate PCM");
         }
         check(audioAccumulator.Close(), "Close PCM input");
+        if (conditioningModel) set_internal_conditioning(*bundle, conditioningModel, audio.rate);
         const auto frameCount = executor.GetTotalNbFrames(0);
         require(frameCount > 0 && frameCount <= kMaxFrames && frameCount * session.names.size() <= kMaxValues, "Invalid expected frame budget");
         collector.width = session.names.size();
@@ -292,10 +360,12 @@ int main(int argc, char** argv) {
         }
         const int firstPath = streaming ? 2 : diffusion ? 5 : 1;
         const int required = firstPath + 3;
-        const bool hasDigest = argc == required + 2 && std::string_view(argv[required]) == "--pcm-sha256";
+        const bool conditioned = !streaming && argc == required + 4 && std::string_view(argv[required + 2]) == "--internal-audio2emotion-v2.2";
+        const bool hasDigest = (argc == required + 2 || conditioned) && std::string_view(argv[required]) == "--pcm-sha256";
         require(hasDigest || (!streaming && !diffusion && argc == required),
             "Usage: bubo-audio2face MODEL_JSON PCM_PACKET RESULT_PACKET [--pcm-sha256 SHA256]\n"
             "       bubo-audio2face --diffusion IDENTITY_INDEX FPS_NUMERATOR FPS_DENOMINATOR MODEL_JSON PCM_PACKET RESULT_PACKET --pcm-sha256 SHA256\n"
+            "       offline with explicit PCM digest may add --internal-audio2emotion-v2.2 MODEL_JSON\n"
             "       bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY --pcm-sha256 SHA256");
 #ifdef __linux__
         require_linux_crypto_mapping(std::array{
@@ -311,7 +381,8 @@ int main(int argc, char** argv) {
         const auto explicitDigest = hasDigest ? std::optional<std::string_view>(argv[required + 1]) : std::nullopt;
         const auto expected = streaming ? explicitDigest : offline_pcm_digest(explicitDigest);
         if (streaming) run_stream(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected);
-        else run_offline(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected, profile);
+        else run_offline(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected, profile,
+            conditioned ? argv[required + 3] : nullptr);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Audio2Face worker failed: " << error.what() << '\n';

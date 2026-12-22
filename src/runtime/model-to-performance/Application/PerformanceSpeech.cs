@@ -7,6 +7,9 @@ public sealed partial class PerformanceService
 {
     internal const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
     internal TimeProvider SpeechTime { get; init; } = TimeProvider.System;
+    internal const string ConditioningProfile = "audio2emotion-v2.2";
+    internal const string ConditioningRelease = "ce1358310179ed7f6b6ea63fe4fa9de5694c1b87";
+    const string ConditioningSourceNetwork = "92eab06c234b78ee3d5efe4762d0ac198cf39e085f942fe8e1065120e3d411b7";
     sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
         Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority,
         Func<CancellationToken, Task> Reserve, Func<FileIdentity?> VerifyIssuedClaim)
@@ -20,6 +23,15 @@ public sealed partial class PerformanceService
         var selection = request.Speech!;
         var admitted = AdmitSpeech(selection, request.RequestId, new SpeechDispatchMetadata(requestReference), cancellation);
         var input = admitted.Input;
+        using var conditioningDeadline = input.Conditioning is null ? null : CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        if (conditioningDeadline is not null)
+        {
+            var remaining = admitted.ExpiresAt - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("Audio2Emotion conditioning authority expired before speech.");
+            if (remaining <= TimeSpan.FromMilliseconds(uint.MaxValue - 1))
+                conditioningDeadline.CancelAfter(remaining);
+            cancellation = conditioningDeadline.Token;
+        }
         var projection = await speech.Generate(input, () => admitted.VerifyPlaybackAuthority(cancellation), admitted.Reserve, cancellation);
         admitted.Revalidate(cancellation);
         var claim = admitted.VerifyClaim();
@@ -28,6 +40,10 @@ public sealed partial class PerformanceService
         {
             schemaVersion = "bubo-performance-speech/v1", backend = selection.Backend ?? Audio2FaceRegressionBackend, installation = selection.Installation,
             model = input.Installation.Model, input.Installation.IdentityIndex, sdkRevision = input.Installation.SdkRevision,
+            conditioning = input.Conditioning is { } chosen
+                ? new { chosen.Selection.Profile, releaseRevision = ConditioningRelease, chosen.Selection.Installation,
+                    chosen.Installation.Model, chosen.Installation.SourceNetwork, chosen.Selection.Terms }
+                : null,
             runtimeBuildSha256 = buildSha256, original = selection.Wav,
             authorization = selection.Authorization, terms = selection.Terms, claim,
             selection.PlayableStart, selection.PlayableEnd, selection.Clock, selection.Map, track, projection.Callbacks, projection.ProviderRate,
@@ -89,11 +105,13 @@ public sealed partial class PerformanceService
             throw new InvalidOperationException("Audio2Face requires current speech-analysis rights for the exact WAV take.");
         var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms,
             selection.Backend ?? Audio2FaceRegressionBackend, cancellation);
+        var (conditioning, conditioningExpiry) = selection.Conditioning is not null
+            ? AdmitConditioning(selection, install, cancellation) : (null, null);
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144, cancellation: cancellation);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock, install.Cadence ?? new FrameRate(60, 1));
         var audioContext = PerformanceAudioContext.EnsureWaveCustody(context, cancellation, metadata:
             PerformanceAudioContext.SpeechMetadataBounds(selection.Installation, selection.Map, selection.Authorization,
-                selection.Terms, liveAdmission, dispatch));
+                selection.Terms, liveAdmission, dispatch, conditioning: selection.Conditioning));
         void CheckRights(CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -102,6 +120,8 @@ public sealed partial class PerformanceService
                 throw new InvalidOperationException("The performance source authorization expired.");
             if (terms.ExpiresAt <= now)
                 throw new InvalidOperationException("Audio2Face installation authorization expired.");
+            if (conditioningExpiry <= DateTimeOffset.UtcNow)
+                throw new InvalidOperationException("Audio2Emotion conditioning authorization expired.");
         }
         void Fresh(CancellationToken token)
         {
@@ -120,6 +140,11 @@ public sealed partial class PerformanceService
                 audioContext.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, token);
             audioContext.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, token);
             audioContext.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, token);
+            if (selection.Conditioning is { } chosen)
+            {
+                audioContext.VerifyBoundedReference(chosen.Terms.Path, "rights", chosen.Terms.Sha256, 65_536, token);
+                audioContext.VerifyBoundedReference(chosen.Installation.Path, "input", chosen.Installation.Sha256, 1_048_576, token);
+            }
             CheckRights(token);
             verifyAdditionalAuthority?.Invoke(token);
             CheckRights(token);
@@ -130,7 +155,7 @@ public sealed partial class PerformanceService
         var claims = context.MediaStateRoot + "/model-to-performance/audio2face/" + selection.Wav.Sha256;
         var input = new SpeechNativeInput(attempt, install, selection.Installation, selection.Terms, selection.Wav,
             selection.Authorization, selection.Map, mapping, selection.Clock, selection.PlayableStart, selection.PlayableEnd,
-            terms.MaximumAttempts) { LiveAdmission = liveAdmission, DispatchMetadata = dispatch };
+            terms.MaximumAttempts) { LiveAdmission = liveAdmission, DispatchMetadata = dispatch, Conditioning = conditioning };
         var reservationWrite = new object();
         FileIdentity? reserved = null;
         Task Reserve(CancellationToken providerCancellation)
@@ -158,6 +183,7 @@ public sealed partial class PerformanceService
                 reserved = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
                 {
                     task = context.TaskId, attempt, RequestId = requestId, selection.Wav, selection.Installation, selection.Terms,
+                    conditioning = selection.Conditioning,
                     runtimeBuildSha256 = buildSha256, reservedAt = DateTimeOffset.UtcNow
                 });
             }
@@ -170,8 +196,44 @@ public sealed partial class PerformanceService
             if (claim is not null) _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
             return claim;
         }
-        return new AdmittedSpeech(input, grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt,
+        var expiresAt = grant.ExpiresAt < terms.ExpiresAt ? grant.ExpiresAt : terms.ExpiresAt;
+        if (conditioningExpiry is { } expiry && expiry < expiresAt) expiresAt = expiry;
+        return new AdmittedSpeech(input, expiresAt,
             Fresh, VerifyPlaybackAuthority, Reserve, VerifyIssuedClaim);
+    }
+
+    (Audio2EmotionNativeInput? Input, DateTimeOffset? ExpiresAt) AdmitConditioning(
+        SpeechRequest speech, SpeechInstallation audio2Face, CancellationToken cancellation)
+    {
+        var selection = speech.Conditioning!;
+        if (selection.Profile != ConditioningProfile)
+            throw new InvalidOperationException("Select the exact optional Audio2Emotion v2.2 internal conditioning profile.");
+        var installation = Registered<Audio2EmotionInstallation>(selection.Installation, "input", 1_048_576, cancellation: cancellation);
+        PerformanceJson.ValidateIdentity(installation.Model);
+        PerformanceJson.ValidateIdentity(installation.License);
+        var modelFolder = installation.ToolRoot + "/";
+        var speechFolder = audio2Face.ToolRoot + "/";
+        var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (modelFolder.StartsWith(speechFolder, pathComparison) || speechFolder.StartsWith(modelFolder, pathComparison))
+            throw new InvalidOperationException("Audio2Emotion conditioning requires its own closed tool directory.");
+        if (installation.SchemaVersion != "bubo-audio2emotion-installation/v1" || installation.SdkRevision != SdkRevision
+            || installation.ReleaseRevision != ConditioningRelease || installation.Target != audio2Face.Target
+            || installation.Model.Path != modelFolder + "model.json"
+            || installation.SourceNetwork != new FileIdentity(modelFolder + "network.onnx", ConditioningSourceNetwork)
+            || installation.License.Path != modelFolder + "LICENSE"
+            || installation.Files is null || !new[] { installation.Model, installation.SourceNetwork, installation.License }
+                .All(installation.Files.Contains))
+            throw new InvalidOperationException("Audio2Emotion v2.2 requires the exact source network and local model in its separate closed installation.");
+
+        var terms = Registered<Audio2EmotionTerms>(selection.Terms, "rights", 65_536, cancellation: cancellation);
+        if (terms.SchemaVersion != "bubo-audio2emotion-terms/v1" || terms.Task != context.TaskId
+            || terms.Purpose != "offline-audio2face-internal-conditioning" || terms.ReleaseRevision != ConditioningRelease
+            || terms.Installation != speech.Installation || terms.ConditioningInstallation != selection.Installation
+            || terms.Model != installation.Model || terms.SourceNetwork != installation.SourceNetwork || terms.License != installation.License
+            || terms.Wav != speech.Wav || terms.PlayableStart != speech.PlayableStart || terms.PlayableEnd != speech.PlayableEnd
+            || !terms.Authorized || terms.ExpiresAt <= DateTimeOffset.UtcNow)
+            throw new InvalidOperationException("Current Audio2Emotion v2.2 terms must authorize this exact installation, model and playable take for offline facial animation.");
+        return (new Audio2EmotionNativeInput(selection, installation), terms.ExpiresAt);
     }
 
     (SpeechInstallation Installation, SpeechTerms Terms) ReadSpeechInstallation(FileIdentity installation, FileIdentity termsRef,

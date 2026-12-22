@@ -61,15 +61,22 @@ internal static class Audio2FaceOfflineGuardianFixture
 
     internal static int Worker(string[] arguments)
     {
-        if (arguments is not [var model, var pcm, var output])
+        var conditioned = arguments is [_, _, _, "--pcm-sha256", _, "--internal-audio2emotion-v2.2", _];
+        if (arguments.Length != 3 && !conditioned)
         {
-            Console.Error.WriteLine("The offline fixture requires exactly MODEL PCM RESULT.");
+            Console.Error.WriteLine("The offline fixture requires its selected exact offline argument form.");
             return 43;
         }
+        var model = arguments[0];
+        var pcm = arguments[1];
+        var output = arguments[2];
         using var descriptor = JsonDocument.Parse(File.ReadAllBytes(model));
         var mode = descriptor.RootElement.ValueKind == JsonValueKind.String
             ? descriptor.RootElement.GetString() : descriptor.RootElement.GetProperty("fixtureMode").GetString();
         var digest = Environment.GetEnvironmentVariable(DigestVariable);
+        if (conditioned != (mode == "conditioned") || conditioned
+            && (arguments[4] != digest || File.ReadAllText(arguments[6]) != "synthetic conditioning model"))
+            return 44;
         var before = Workspace.Hash(pcm);
         if (mode is "disagreement" or "legacy")
         {
@@ -117,7 +124,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-offline-guardian-");
         try
         {
-            foreach (var mode in new[] { "exact", "disagreement", "legacy", "oversized-wav", "cancel-wav",
+            foreach (var mode in new[] { "exact", "disagreement", "legacy", "conditioned", "oversized-wav", "cancel-wav",
                 "initial-withdrawal", "initial-eof-withdrawal", "leased-withdrawal", "leased-partial-withdrawal",
                 "child-final-admission-expiry", "wave-as-grant", "wave-as-installation", "metadata-decode-alias",
                 "metadata-decode-alternate-handle", "metadata-decode-single-link-wav", "metadata-decode-foreign-regular",
@@ -252,18 +259,36 @@ internal static class Audio2FaceOfflineGuardianFixture
         var observedMetadataPath = Path.GetFullPath(mode == "public-speech-request-descriptor" ? request.Path : installationRef.Path, root);
         var originalMetadataLength = new FileInfo(observedMetadataPath).Length;
         object Reference(FileIdentity file, string kind) => new { file.Path, file.Sha256, kind };
+        var references = new List<object> { Reference(policy, "policy"), Reference(installationRef, "input"), Reference(terms, "rights"),
+            Reference(authorization, "rights"), Reference(source, "input"), Reference(unrelated, "input"), Reference(map, "input"),
+            Reference(request, "input"), Reference(liveAdmission, "rights"), Reference(liveRig, "input") };
+        if (independentControl) references.Add(Reference(independent, "input"));
+        Audio2EmotionNativeInput? conditioning = null;
+        if (mode == "conditioned")
+        {
+            const string separateRoot = "tools/conditioned";
+            Directory.CreateDirectory(Path.Combine(root, separateRoot));
+            File.WriteAllText(Path.Combine(root, separateRoot, "model.json"), "synthetic conditioning model");
+            var conditioningModel = Identity(separateRoot + "/model.json");
+            var selectedModel = new Audio2EmotionInstallation("bubo-audio2emotion-installation/v1", PerformanceService.ConditioningRelease,
+                installation.SdkRevision, installation.Target, separateRoot, conditioningModel, conditioningModel, conditioningModel, [conditioningModel]);
+            var selection = new Audio2EmotionConditioning(PerformanceService.ConditioningProfile,
+                Json("inputs/conditioning-installation.json", selectedModel), Json("inputs/conditioning-terms.json", new { fixture = true }));
+            conditioning = new Audio2EmotionNativeInput(selection, selectedModel);
+            references.Add(Reference(selection.Installation, "input"));
+            references.Add(Reference(selection.Terms, "rights"));
+            inventory = [.. inventory, conditioningModel];
+        }
         var context = Json("context.json", new
         {
             schemaVersion = "bubo-host-context/v1", projectRoot = root, task = TaskId,
-            roots = new { state = State, staging = "staging", mediaState = "media", tools = new[] { ToolRoot },
+            roots = new { state = State, staging = "staging", mediaState = "media",
+                tools = conditioning is null ? new[] { ToolRoot } : new[] { ToolRoot, conditioning.Installation.ToolRoot },
                 inputs = new[] { "inputs" }, outputs = Array.Empty<string>() },
             policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy,
                 engine = new { effectiveEngine = "THREEJS", selectionSource = "default",
                     definitionSha256 = policy.Sha256, registrySha256 = policy.Sha256 }, libraries = Array.Empty<string>() },
-            references = new[] { Reference(policy, "policy"), Reference(installationRef, "input"), Reference(terms, "rights"),
-                Reference(authorization, "rights"), Reference(source, "input"), Reference(unrelated, "input"), Reference(map, "input"),
-                Reference(request, "input"), Reference(liveAdmission, "rights"), Reference(liveRig, "input") }
-                .Concat(independentControl ? [Reference(independent, "input")] : []),
+            references,
             tools = new[] { new { path = Path.Combine(root, worker.Path), worker.Sha256, kind = "audio2face" } },
             budgets = new { timeoutSeconds = 30, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
         });
@@ -573,7 +598,7 @@ internal static class Audio2FaceOfflineGuardianFixture
 
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
-            clock, new Tick(0), new Tick(2), 1);
+            clock, new Tick(0), new Tick(2), 1) { Conditioning = conditioning };
         if (mode == "public-speech-reservation" || mode.StartsWith(reservationPrefix, StringComparison.Ordinal))
         {
             var mutate = mode == "public-speech-reservation-mutated";
@@ -948,14 +973,22 @@ internal static class Audio2FaceOfflineGuardianFixture
         var observed = JsonSerializer.Deserialize<Observed>(File.ReadAllBytes(Path.Combine(directory, Observation)), Workspace.Json)!;
         var resultPath = workspace.ResolveWrite(result);
         string[] expected = [workspace.Resolve(model.Path), pcmPath, resultPath];
+        if (conditioning is not null)
+        {
+            expected = [.. expected, "--pcm-sha256", pcm.Sha256, "--internal-audio2emotion-v2.2",
+                workspace.Resolve(conditioning.Installation.Model.Path)];
+            check(new[] { conditioning.Selection.Installation, conditioning.Selection.Terms, conditioning.Installation.Model }
+                .All(identity => execution.Process.Inputs!.Any(item => item.Path == identity.Path && item.Sha256 == identity.Sha256)),
+                "the real offline guardian binds the selected synthetic conditioning model, installation and terms");
+        }
         check(reservations == 1 && observed.Arguments.SequenceEqual(expected) && execution.Process.Arguments.SequenceEqual(expected)
             && execution.Process.Environment?[DigestVariable] == pcm.Sha256 && observed.AdmittedSha256 == pcm.Sha256
             && observed.InitialSha256 == pcm.Sha256 && execution.Process.Inputs!.Any(item => item.Path == pcm.Path && item.Sha256 == pcm.Sha256)
             && execution.Process.ParentVerifiedWave == new GpuInputIdentity(source.Path, source.Sha256),
-            "The real offline guardian delivers three positional paths and the exact prepared PCM digest to the CPU worker: " + mode);
+            "The real offline guardian delivers the selected paths and exact prepared PCM digest to the CPU worker: " + mode);
         check(outcome.NativeRetired && successful == (mode != "disagreement")
             && outcome.Status == (successful ? "succeeded" : "failed") && File.Exists(resultPath) == successful
-            && (observed.ConsumedSha256 == pcm.Sha256) == (mode is "exact" or "public-loader"),
+            && (observed.ConsumedSha256 == pcm.Sha256) == (mode is "exact" or "public-loader" or "conditioned"),
             "The real offline guardian retires the exact, changed or legacy CPU worker with the expected outcome: " + mode);
         if (mode == "disagreement")
             check(File.ReadAllText(Path.Combine(directory, "worker.log")).Contains("PCM differs from the admitted packet digest", StringComparison.Ordinal),
