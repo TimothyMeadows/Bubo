@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Bubo.Performance.Domain;
 
 public static partial class Mixer
@@ -6,7 +8,7 @@ public static partial class Mixer
     public const string RecipeV2 = "bubo-performance-recipe/v2";
     public const string ResidualSchema = "bubo-performance-expression-residual/v1";
     public const int MaximumResidualRules = 32;
-    const double MinimumClosureSpan = .001;
+    const decimal MinimumClosureSpan = .001m;
     const double MaximumResidualInterpolationError = .00025;
 
     static void ValidateResidualProfile(Recipe recipe)
@@ -45,7 +47,7 @@ public static partial class Mixer
                 throw new InvalidOperationException("The declared speech closure signal must support the selected threshold above calibrated neutral.");
             // Avoid turning the float precision of the delivered weight into a
             // large discontinuity in the residual mask near calibrated neutral.
-            if (rule.ClosureThreshold < closure.Neutral + MinimumClosureSpan)
+            if (rule.ClosureThreshold < MinimumClosureThreshold(closure.Neutral))
                 throw new InvalidOperationException("The speech closure threshold must be at least 0.001 above calibrated neutral.");
             if (!sources.TryGetValue(rule.ExpressionSource, out var expression)
                 || !expression.Channels.TryGetValue(rule.Channel, out var expressionTrack))
@@ -57,6 +59,14 @@ public static partial class Mixer
             result.Add(rule.Channel, new BoundResidual(rule, closure, speech, closureTrack, speechTrack, expression, expressionTrack));
         }
         return result;
+    }
+
+    static double MinimumClosureThreshold(double neutral)
+    {
+        // Add the calibration span to the round-trippable decimal neutral, then round the sum once.
+        var culture = CultureInfo.InvariantCulture;
+        var minimum = decimal.Parse(neutral.ToString("R", culture), NumberStyles.Float, culture) + MinimumClosureSpan;
+        return double.Parse(minimum.ToString(culture), culture);
     }
 
     static bool UnsignedShape(RigChannel channel, string region) => channel.Region == region
