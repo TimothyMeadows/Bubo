@@ -153,8 +153,11 @@ public static class NativeFileCustody
         return new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);
     }
 
-    internal readonly record struct FileStamp(ulong Device, ulong Index, long Size,
-        long Changed, uint ChangedFraction, long Written, uint WrittenFraction);
+    internal readonly record struct FileStamp(ulong Device, ulong IndexLow, ulong IndexHigh, long Size,
+        long Changed, uint ChangedFraction, long Written, uint WrittenFraction)
+    {
+        internal (ulong, ulong, ulong) PhysicalId => (Device, IndexLow, IndexHigh);
+    }
 
     internal static FileStamp ReadFileStamp(string source)
     {
@@ -169,15 +172,24 @@ public static class NativeFileCustody
             if (!GetFileInformationByHandle(file, out var identity) || (identity.Attributes & 0x410) != 0 || identity.Links == 0
                 || !GetFileInformationByHandleEx(file, 0 /* FileBasicInfo */, out var times, (uint)Marshal.SizeOf<WindowsFileTimes>()))
                 throw new IOException("The tool member needs a physical regular Windows file with observable change time.");
-            return new(identity.VolumeSerial, ((ulong)identity.IndexHigh << 32) | identity.IndexLow,
-                checked((long)(((ulong)identity.SizeHigh << 32) | identity.SizeLow)), times.Changed, 0, times.Written, 0);
+            var queried = GetWindowsFileId(file, 18 /* FileIdInfo */, out var id, (uint)Marshal.SizeOf<WindowsFileId>());
+            return WindowsFileStamp(identity, times, queried ? id : null);
         }
         const uint required = 0x3c5; // type, link count, write/change time, inode, size
         if (StatX(file, "", 0x1000 /* AT_EMPTY_PATH */, required, out var stat) != 0 || (stat.Mask & required) != required
             || (stat.Mode & 0xf000) != 0x8000 || stat.LinkCount == 0)
             throw new IOException("The tool member needs a physical regular Linux file with observable change time.");
-        return new(((ulong)stat.DeviceMajor << 32) | stat.DeviceMinor, stat.Inode,
+        return new(((ulong)stat.DeviceMajor << 32) | stat.DeviceMinor, stat.Inode, 0,
             checked((long)stat.Size), stat.ChangeSeconds, stat.ChangeNanoseconds, stat.WriteSeconds, stat.WriteNanoseconds);
+    }
+
+    internal static FileStamp WindowsFileStamp(WindowsFileInfo file, WindowsFileTimes times, WindowsFileId? id)
+    {
+        // A legacy file index cannot resolve the full identity on ReFS.
+        if (id is not { } physical || (physical.IndexLow == 0 && physical.IndexHigh == 0))
+            throw new IOException("The tool member needs an available full Windows physical file ID.");
+        return new(physical.VolumeSerial, physical.IndexLow, physical.IndexHigh,
+            checked((long)(((ulong)file.SizeHigh << 32) | file.SizeLow)), times.Changed, 0, times.Written, 0);
     }
 
     static (ulong Device, ulong Index, uint Links) OpenedFileIdentity(SafeFileHandle handle)
@@ -333,10 +345,16 @@ public static class NativeFileCustody
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct WindowsFileTimes
+    internal struct WindowsFileTimes
     {
         internal long Created, Accessed, Written, Changed;
         internal uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct WindowsFileId
+    {
+        internal ulong VolumeSerial, IndexLow, IndexHigh;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -390,6 +408,9 @@ public static class NativeFileCustody
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out WindowsFileTimes info, uint size);
+    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetWindowsFileId(SafeFileHandle handle, int infoClass, out WindowsFileId id, uint size);
     [DllImport("ntdll.dll")]
     static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes, out IoStatusBlock status,
         IntPtr allocationSize, uint fileAttributes, uint share, uint disposition, uint options, IntPtr eaBuffer, uint eaLength);

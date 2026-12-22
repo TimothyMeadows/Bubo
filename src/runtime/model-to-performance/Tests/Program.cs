@@ -16,8 +16,9 @@ if (args is ["--gnm-closed-tool-fixture", var closedToolMarker])
 if (args is ["-I", "-B", "-S", _, "3.12.1", _, _, _, var gnmRequest, var gnmTrack, var gnmEvidence, var gnmRequestSha]
     && Path.GetFileName(gnmRequest) == "worker-request.json" && Path.GetFileName(gnmTrack) == "worker-track.json"
     && Path.GetFileName(gnmEvidence) == "worker-evidence.json"
-    && Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(gnmRequest))) == "production-owner"
-    && Workspace.Hash(gnmRequest) == gnmRequestSha && File.ReadAllText(gnmRequest) == "{}")
+    && (Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(gnmRequest))) == "production-owner"
+        || gnmRequest.Replace('\\', '/').Contains("/tasks/" + GnmDispatchFixtures.ReservedClosureTask + "/performance-inference/gnm/attempts/", StringComparison.Ordinal))
+    && Workspace.Hash(gnmRequest) == gnmRequestSha)
 {
     File.WriteAllText(gnmTrack, "{\"fixture\":\"native owned\"}");
     File.WriteAllText(gnmEvidence, "{}");

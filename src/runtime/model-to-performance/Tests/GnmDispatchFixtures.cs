@@ -11,6 +11,7 @@ internal static class GnmDispatchFixtures
     const string MediaState = ".hephaera/.cache/local-media/shared-state";
     const string ClosurePolicy = "inputs/guardian-closure-policy.json";
     const string ClosureReservation = "reservation-fixture.txt";
+    internal const string ReservedClosureTask = "gnm-reserved-closure";
     const string FinalValidationReached = "final-validation-fixture.txt";
     const string FinalValidationRelease = "release-validation-fixture.txt";
     static readonly string Build = new('b', 64);
@@ -25,6 +26,7 @@ internal static class GnmDispatchFixtures
         Directory.CreateDirectory(root);
         try
         {
+            TestWindowsFileStamp(check);
             await TestClosedInstallation(root, check);
             await TestGuardianLaunchClosure(root, check);
             var firstSource = Write(root, "inputs/source.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose));
@@ -240,6 +242,28 @@ internal static class GnmDispatchFixtures
             File.ReadAllBytes(GuardianFiles(task, "result.json").Single()), Workspace.Json)!;
     }
 
+    static void TestWindowsFileStamp(Action<bool, string> check)
+    {
+        var legacy = new NativeFileCustody.WindowsFileInfo { VolumeSerial = 2, IndexLow = 42, SizeLow = 3 };
+        var times = new NativeFileCustody.WindowsFileTimes { Changed = 7, Written = 6 };
+        var id = new NativeFileCustody.WindowsFileId { VolumeSerial = 0x300000002, IndexLow = 42, IndexHigh = 8 };
+        var actual = NativeFileCustody.WindowsFileStamp(legacy, times, id);
+        id.IndexHigh++;
+        var otherFile = NativeFileCustody.WindowsFileStamp(legacy, times, id);
+        id.VolumeSerial = 0x400000002;
+        var otherVolume = NativeFileCustody.WindowsFileStamp(legacy, times, id);
+        check(actual.PhysicalId == (0x300000002UL, 42UL, 8UL) && actual.Size == 3 && actual.Changed == 7 && actual.Written == 6
+            && actual != otherFile && otherFile != otherVolume,
+            "Windows tool stamps distinguish full 128-bit file IDs and full 64-bit volume serials with identical legacy IDs");
+        foreach (var unavailable in new NativeFileCustody.WindowsFileId?[] { null, default(NativeFileCustody.WindowsFileId) })
+        {
+            var refused = false;
+            try { _ = NativeFileCustody.WindowsFileStamp(legacy, times, unavailable); }
+            catch (IOException error) when (error.Message.Contains("full Windows physical file ID", StringComparison.Ordinal)) { refused = true; }
+            check(refused, "Windows tool stamps fail closed without a supported full file ID");
+        }
+    }
+
     static async Task TestClosedInstallation(string root, Action<bool, string> check)
     {
         const string toolRoot = "local-tools/gnm-closure";
@@ -248,7 +272,7 @@ internal static class GnmDispatchFixtures
         var files = new[] { runtime + "/python.exe", runtime + "/python312.dll", runtime + "/python312.zip",
             site + "/gnm/gnm_specs.py", site + "/numpy/__init__.py", site + "/jax/__init__.py", site + "/ai_edge_litert/__init__.py",
             toolRoot + "/NOTICE", toolRoot + "/head.npz", toolRoot + "/mapper.tflite", toolRoot + "/metadata.json", toolRoot + "/decoder.npz" }
-            .Select(file => Write(root, file, new { fixture = true })).ToArray();
+            .Select(file => file == toolRoot + "/metadata.json" ? WriteMapperMetadata(root, file) : Write(root, file, new { fixture = true })).ToArray();
         var install = new GnmInstallation("bubo-gnm-installation/v1", PerformanceService.GnmSourceRevision, "win-x64", "gnm-head", "fixture",
             "3.12.1", toolRoot, files[0], site, files[7], new GnmModels(files[8], files[9], files[11]), files);
         var policy = Write(root, "inputs/closure-policy.json", new { fixture = true });
@@ -497,6 +521,110 @@ internal static class GnmDispatchFixtures
             && File.ReadAllText(Path.Combine(root, result.Track.Path)) == "{\"fixture\":\"native owned\"}"
             && result.Track == Identity(result.Track.Path) && result.Evidence == Identity(result.Evidence.Path),
             "The actual guardian retires the scoped callback independently, owns the child, and returns its exact retained output");
+        if (OperatingSystem.IsWindows())
+            await TestProductionReservationClaim(root, installation, policy, bundle, catalogue, check);
+        else
+            Console.WriteLine("NOT RUN: the real GNM persisted-claim custody fixture requires Windows committed-memory enforcement.");
+    }
+
+    static async Task TestProductionReservationClaim(string root, GnmInstallation installation, FileIdentity policy,
+        string bundle, FileIdentity catalogue, Action<bool, string> check)
+    {
+        const string task = ReservedClosureTask;
+        const string state = ".hephaera/.cache/tasks/" + task + "/performance-inference";
+        const string inputRoot = "inputs/" + task;
+        const string reason = "The installed tool member's verified physical identity changed across reservation.";
+        var expiry = DateTimeOffset.UtcNow.AddMinutes(2);
+        var source = Write(root, inputRoot + "/source.json", new GnmSource("bubo-gnm-source/v1", Clock, Bindings, Pose with { Seed = "3994" }));
+        var selected = Write(root, inputRoot + "/installation.json", installation);
+        var terms = Write(root, inputRoot + "/terms.json", new GnmTerms("bubo-gnm-terms/v1", task, "local-gnm-inference", "gnm-head",
+            installation.ModelId, selected, MediaState, expiry, true, 1));
+        var grant = Write(root, inputRoot + "/grant.json", new GnmAuthorization("bubo-gnm-source-authorization/v1", task,
+            "model-to-performance", "gnm-pose", source, expiry, true));
+        var request = Write(root, inputRoot + "/request.json", new PerformanceRequest("bubo-performance-request/v1", task, "poses",
+            Gnm: new GnmRequest("gnm-head", selected, terms, source, grant)));
+        var contextFile = Write(root, state + "/context.json", new
+        {
+            schemaVersion = "bubo-host-context/v1", projectRoot = root, task,
+            roots = new { state, staging = "staging/" + task, mediaState = MediaState, tools = new[] { installation.ToolRoot },
+                inputs = new[] { "inputs", bundle }, outputs = Array.Empty<string>() },
+            policy = new { pipeline = "LOCAL", styleSha256 = policy.Sha256, media = policy,
+                engine = new { effectiveEngine = "THREEJS", selectionSource = "default", definitionSha256 = new string('a', 64), registrySha256 = Build },
+                libraries = Array.Empty<string>() },
+            references = new[] { Reference(policy, "policy"), Reference(source, "input"), Reference(selected, "input"),
+                Reference(terms, "rights"), Reference(grant, "rights"), Reference(request, "input") },
+            tools = new[] { new { path = Path.Combine(root, installation.Python.Path), installation.Python.Sha256, kind = "python" } },
+            budgets = new { timeoutSeconds = 45, maxLogBytes = 32768, maxPrivateBytes = 1_073_741_824 }
+        });
+        var host = HostExecutionContext.Load(root, contextFile.Path);
+        var workspace = new Workspace(root, host);
+        var audited = new AuditedResources(Path.Combine(root, bundle), catalogue.Sha256);
+        var notice = Path.Combine(root, installation.Notices.Path);
+        var displaced = Path.Combine(root, state, "original-tool-notice.txt");
+        string? attempt = null;
+        string? originalClaim = null;
+        string? originalClaimSha = null;
+        var replacement = new AfterGnmReservation(workspace, host, audited, input =>
+        {
+            attempt = input.Attempt;
+            originalClaim = ClaimFiles(root, "gnm-head", source).Single();
+            originalClaimSha = Workspace.Hash(originalClaim);
+            using var document = JsonDocument.Parse(File.ReadAllBytes(originalClaim));
+            var claim = document.RootElement;
+            check(Path.GetFileName(originalClaim) == "claim-" + Path.GetFileName(input.Attempt) + ".json"
+                && claim.GetProperty("task").GetString() == task && claim.GetProperty("attempt").GetString() == input.Attempt
+                && claim.GetProperty("requestId").GetString() == task && claim.GetProperty("backend").GetString() == "gnm-head"
+                && claim.GetProperty("runtimeBuildSha256").GetString() == Build
+                && claim.GetProperty("source").Deserialize<FileIdentity>(Workspace.Json) == source
+                && claim.GetProperty("original").Deserialize<FileIdentity>(Workspace.Json) == source
+                && claim.GetProperty("authorization").Deserialize<FileIdentity>(Workspace.Json) == grant
+                && claim.GetProperty("terms").Deserialize<FileIdentity>(Workspace.Json) == terms
+                && claim.GetProperty("installation").Deserialize<FileIdentity>(Workspace.Json) == selected,
+                "The actual GNM reservation commits one exact production claim before the file replacement");
+            var stamp = NativeFileCustody.ReadFileStamp(notice);
+            File.Move(notice, displaced);
+            File.Copy(displaced, notice);
+            check(Workspace.Hash(notice) == installation.Notices.Sha256 && NativeFileCustody.ReadFileStamp(notice).PhysicalId != stamp.PhysicalId,
+                "The GNM callback replaces the tool notice with a distinct Windows file having the same authorized bytes");
+        });
+        var other = new Worker(root);
+        var service = new PerformanceService(workspace, host, Build, other, other, replacement);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(50));
+        try
+        {
+            check(ClaimFiles(root, "gnm-head", source).Length == 0, "The production GNM custody fixture begins with an unused allowance");
+            await Reject(() => service.Execute("poses", request.Path, safety.Token), reason);
+            var guardianRoot = Path.Combine(root, state, "gpu-guardian");
+            var result = Directory.EnumerateFiles(guardianRoot, "result.json", SearchOption.AllDirectories).Single();
+            var outcome = JsonSerializer.Deserialize<GpuGuardianOutcome>(File.ReadAllBytes(result), Workspace.Json)!;
+            check(attempt is not null && originalClaim is not null
+                && ClaimFiles(root, "gnm-head", source).SequenceEqual(new[] { originalClaim })
+                && Workspace.Hash(originalClaim) == originalClaimSha
+                && File.Exists(Path.Combine(root, attempt, "worker-request.json"))
+                && !File.Exists(Path.Combine(root, attempt, "worker.log"))
+                && !File.Exists(Path.Combine(root, attempt, "worker-track.json")) && !File.Exists(Path.Combine(root, attempt, "receipt.json"))
+                && outcome.NativeRetired && outcome.Status == "failed" && outcome.Error == reason,
+                "A real GNM same-byte substitution preserves its one original immutable claim, launches no worker and records the durable refusal");
+        }
+        finally
+        {
+            if (File.Exists(displaced))
+            {
+                File.Delete(notice);
+                File.Move(displaced, notice);
+            }
+        }
+    }
+
+    sealed class AfterGnmReservation(Workspace workspace, HostExecutionContext host, AuditedResources resources,
+        Action<GnmNativeInput> afterReserve) : IPerformanceGnm
+    {
+        public Task<GnmWorkerResult> Generate(GnmNativeInput input, Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+            => new GnmPerformanceWorker(workspace, host, resources).GenerateOwned(input, async token =>
+            {
+                await reserve(token);
+                afterReserve(input);
+            }, new HostNativeProcess(host, new NativeProcess()), cancellation);
     }
 
     sealed class HashObservingWorkspace(string root, HostExecutionContext host, Action<string> afterHash) : Workspace(root, host)
@@ -652,7 +780,7 @@ internal static class GnmDispatchFixtures
                     File.Move(notice, displaced);
                     File.Copy(displaced, notice);
                     var replacement = NativeFileCustody.ReadFileStamp(notice);
-                    check(Workspace.Hash(notice) == noticeSha && (replacement.Device, replacement.Index) != (original.Device, original.Index),
+                    check(Workspace.Hash(notice) == noticeSha && replacement.PhysicalId != original.PhysicalId,
                         "The actual reservation replaces an ordinary closed member with exact bytes and a distinct file identity");
                 }
                 return Task.CompletedTask;
@@ -899,12 +1027,7 @@ internal static class GnmDispatchFixtures
         const string modelRoot = "inputs/model";
         var head = Write(root, modelRoot + "/head.npz", new { fixture = "head" });
         var mapper = Write(root, modelRoot + "/mapper.tflite", new { fixture = "mapper" });
-        var mapperMetadata = Write(root, modelRoot + "/metadata.json", new
-        {
-            gnm_shape_version = "V4_0", gnm_shape_variant = "HEAD", input_dimension = 383, output_dimension = 68,
-            input_expression_names = Enumerable.Range(0, 383).Select(i => "input_" + i).ToArray(),
-            output_expression_names = OpenxrNames
-        });
+        var mapperMetadata = WriteMapperMetadata(root, modelRoot + "/metadata.json");
         FileIdentity[] modelFiles = [head, mapper, mapperMetadata];
         GnmModels models;
         if (capture is not null)
@@ -959,6 +1082,12 @@ internal static class GnmDispatchFixtures
 
     static object Reference(FileIdentity identity, string kind) => new { identity.Path, identity.Sha256, kind };
     static readonly string[] OpenxrNames = ["eyes_closed_l", ..Enumerable.Range(1, 67).Select(i => "fixture_" + i)];
+    static FileIdentity WriteMapperMetadata(string root, string path) => Write(root, path, new
+    {
+        gnm_shape_version = "V4_0", gnm_shape_variant = "HEAD", input_dimension = 383, output_dimension = 68,
+        input_expression_names = Enumerable.Range(0, 383).Select(i => "input_" + i).ToArray(),
+        output_expression_names = OpenxrNames
+    });
 
     static FileIdentity Write<T>(string root, string relative, T value)
     {
