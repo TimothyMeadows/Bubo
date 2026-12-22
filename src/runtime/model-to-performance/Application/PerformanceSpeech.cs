@@ -6,7 +6,7 @@ public sealed partial class PerformanceService
 {
     const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
     sealed record AdmittedSpeech(SpeechNativeInput Input, DateTimeOffset ExpiresAt,
-        Action Revalidate, Action VerifyPlaybackAuthority, Func<CancellationToken, Task> Reserve);
+        Action<CancellationToken> Revalidate, Action<CancellationToken> VerifyPlaybackAuthority, Func<CancellationToken, Task> Reserve);
 
     async Task<object> GenerateSpeech(PerformanceRequest request, CancellationToken cancellation)
     {
@@ -14,7 +14,7 @@ public sealed partial class PerformanceService
         var admitted = AdmitSpeech(selection, request.RequestId, cancellation);
         var input = admitted.Input;
         var projection = await speech.Generate(input, admitted.Reserve, cancellation);
-        admitted.Revalidate();
+        admitted.Revalidate(cancellation);
         var track = PerformanceJson.Write(workspace, input.Attempt + "/speech-track.json", projection.Track);
         var evidence = PerformanceJson.Write(workspace, input.Attempt + "/receipt.json", new
         {
@@ -46,32 +46,32 @@ public sealed partial class PerformanceService
         var (install, terms) = ReadSpeechInstallation(selection.Installation, selection.Terms, cancellation);
         var mapping = Registered<Audio2FaceMap>(selection.Map, "input", 262_144, cancellation: cancellation);
         Audio2FaceTrack.ValidateMap(mapping, selection.Clock);
-        void CheckRights()
+        void CheckRights(CancellationToken token)
         {
-            cancellation.ThrowIfCancellationRequested();
+            token.ThrowIfCancellationRequested();
             RequireUnexpired(grant);
             if (terms.ExpiresAt <= DateTimeOffset.UtcNow)
                 throw new InvalidOperationException("Audio2Face installation authorization expired.");
         }
-        void Fresh()
+        void Fresh(CancellationToken token)
         {
-            VerifyPlaybackAuthority();
+            VerifyPlaybackAuthority(token);
             context.VerifyBoundedReference(selection.Wav.Path, "input", selection.Wav.Sha256, PcmWave.MaximumBytes,
-                cancellation, minimumBytes: 44);
-            context.ValidateFresh(cancellation);
-            CheckRights();
+                token, minimumBytes: 44);
+            context.ValidateFresh(token);
+            CheckRights(token);
         }
-        void VerifyPlaybackAuthority()
+        void VerifyPlaybackAuthority(CancellationToken token)
         {
-            CheckRights();
-            context.VerifyContextIdentity(cancellation);
+            CheckRights(token);
+            context.VerifyContextIdentity(token);
             foreach (var policy in context.References.Where(reference => reference.Kind == "policy"))
-                context.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, cancellation);
-            context.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, cancellation);
-            context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, cancellation);
-            CheckRights();
+                context.VerifyBoundedReference(policy.Path, policy.Kind, policy.Sha256, 1_048_576, token);
+            context.VerifyBoundedReference(selection.Authorization.Path, "rights", selection.Authorization.Sha256, 65_536, token);
+            context.VerifyBoundedReference(selection.Terms.Path, "rights", selection.Terms.Sha256, 65_536, token);
+            CheckRights(token);
         }
-        Fresh();
+        Fresh(cancellation);
         var id = Guid.NewGuid().ToString("N");
         var attempt = context.StateRoot + "/audio2face/attempts/" + id;
         var claims = context.MediaStateRoot + "/model-to-performance/audio2face/" + selection.Wav.Sha256;
@@ -80,10 +80,11 @@ public sealed partial class PerformanceService
             terms.MaximumAttempts);
         Task Reserve(CancellationToken token)
         {
+            Fresh(token);
             token.ThrowIfCancellationRequested();
-            Fresh();
             Directory.CreateDirectory(workspace.ResolveWrite(claims));
             using var ownership = workspace.Lock(claims + "/claim.lock");
+            token.ThrowIfCancellationRequested();
             var allowance = claims + "/allowance.json";
             if (!File.Exists(workspace.Resolve(allowance)))
                 _ = PerformanceJson.Write(workspace, allowance, input.MaximumAttempts);
@@ -91,6 +92,7 @@ public sealed partial class PerformanceService
             if (original is < 1 or > 16 || Directory.EnumerateFiles(workspace.Resolve(claims), "claim-*.json")
                     .Take(Math.Min(original, input.MaximumAttempts)).Count() >= Math.Min(original, input.MaximumAttempts))
                 throw new InvalidOperationException("The immutable Audio2Face attempt allowance for this source is exhausted.");
+            token.ThrowIfCancellationRequested();
             _ = PerformanceJson.Write(workspace, claims + "/claim-" + id + ".json", new
             {
                 task = context.TaskId, attempt, RequestId = requestId, selection.Wav, selection.Installation, selection.Terms,

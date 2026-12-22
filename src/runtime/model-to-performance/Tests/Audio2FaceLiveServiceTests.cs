@@ -26,7 +26,7 @@ internal static class Audio2FaceLiveServiceTests
         var root = Directory.CreateDirectory(Path.Combine(".bubo", "live-service", Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large" })
+            foreach (var scenario in new[] { "profile", "open", "scope", "play", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large", "cancel-reservation" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
         }
@@ -38,10 +38,11 @@ internal static class Audio2FaceLiveServiceTests
         var endpoint = BufferedPerformancePipe.CreateEndpoint();
         var openedWaves = 0;
         var readWaves = 0;
+        Action? afterWaveRead = null;
         var fixture = Prepare(root, endpoint, scenario, path =>
         {
             openedWaves++;
-            return new ObservedWave(path, () => readWaves++);
+            return new ObservedWave(path, () => { readWaves++; Volatile.Read(ref afterWaveRead)?.Invoke(); });
         });
         check(openedWaves == 0 && readWaves == 0, "host context loading defers protected WAV bodies until exact authorization");
         if (scenario == "wave-too-large")
@@ -49,7 +50,7 @@ internal static class Audio2FaceLiveServiceTests
             using var file = File.OpenWrite(fixture.Workspace.Resolve(fixture.Speech.Wav.Path));
             file.SetLength(PcmWave.MaximumBytes + 1);
         }
-        var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos");
+        var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos", deferReservation: scenario == "cancel-reservation");
         var service = new PerformanceService(fixture.Workspace, fixture.Context, Build, null!, worker);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
@@ -89,6 +90,32 @@ internal static class Audio2FaceLiveServiceTests
             }
 
             var open = await client.Require("open", request: fixture.Open);
+            if (scenario == "cancel-reservation")
+            {
+                using var releaseRead = new ManualResetEventSlim();
+                var hashingClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var hashes = 0;
+                Volatile.Write(ref afterWaveRead, () =>
+                {
+                    if (Interlocked.Increment(ref hashes) != 2) return;
+                    hashingClaim.TrySetResult();
+                    releaseRead.Wait(token);
+                });
+                worker.AllowReservation();
+                try
+                {
+                    await hashingClaim.Task.WaitAsync(token);
+                    check(Status(await client.Require("cancel")) == "accepted", "the active actor can cancel while the claim's WAV is being hashed");
+                }
+                finally { releaseRead.Set(); }
+                await worker.Stopping.WaitAsync(token);
+                worker.AllowRetirement();
+                var result = await serving.WaitAsync(token);
+                AssertTerminal(result, fixture, worker, "canceled", 0, 0, 0, check);
+                check(Claims(fixture.Workspace) == 0 && hashes == 2,
+                    "a canceled reservation retires without accepting the rest of the WAV or publishing an attempt claim");
+                return;
+            }
             var info = Data(open).GetProperty("info");
             var input = worker.Input!;
             check(Status(open) == "accepted" && worker.Calls == 1 && worker.ProviderSamples == 1_600
@@ -470,7 +497,7 @@ internal static class Audio2FaceLiveServiceTests
         }
     }
 
-    sealed class CallbackFixture(Workspace workspace, bool malformedEnd) : IPerformanceSpeech
+    sealed class CallbackFixture(Workspace workspace, bool malformedEnd, bool deferReservation = false) : IPerformanceSpeech
     {
         static readonly long[] Ticks = [-267, 0, 267, 533, 800, 1067, 1333, 1600];
         static readonly float[] Weights = [0f, .1f, .4f, .8f, .5f, .3f, .2f];
@@ -480,6 +507,7 @@ internal static class Audio2FaceLiveServiceTests
         readonly TaskCompletionSource finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource retire = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource reservation = new(TaskCreationOptions.RunContinuationsAsynchronously);
         float[]? samples;
         int calls, retired, closedVerifications;
         public int Calls => Volatile.Read(ref calls);
@@ -498,6 +526,7 @@ internal static class Audio2FaceLiveServiceTests
             finish.TrySetResult();
         }
         public void AllowRetirement() => retire.TrySetResult();
+        public void AllowReservation() => reservation.TrySetResult();
         public void Fail() => finish.TrySetException(new InvalidOperationException("Synthetic provider failure under backpressure."));
 
         public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
@@ -529,6 +558,7 @@ internal static class Audio2FaceLiveServiceTests
         {
             try
             {
+                if (deferReservation) await reservation.Task.WaitAsync(cancellation);
                 await reserve(cancellation);
                 await finish.Task.WaitAsync(cancellation);
             }

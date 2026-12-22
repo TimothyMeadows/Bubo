@@ -29,7 +29,7 @@ public sealed class HostExecutionContext
     readonly Dictionary<string, HostFileReference> tools;
     readonly ReferenceVerification? verification;
 
-    public sealed record ReferenceVerification(long MaximumBytes, Func<string, Stream> OpenFile,
+    public sealed record ReferenceVerification(long DeferredMaximumBytes, Func<string, Stream> OpenFile,
         Predicate<HostFileReference> DeferUntilAuthorized);
 
     public string Root { get; }
@@ -63,7 +63,7 @@ public sealed class HostExecutionContext
         CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        if (verification is not null) ArgumentOutOfRangeException.ThrowIfNegativeOrZero(verification.MaximumBytes);
+        if (verification is not null) ArgumentOutOfRangeException.ThrowIfNegativeOrZero(verification.DeferredMaximumBytes);
         var root = CanonicalRoot(projectRoot);
         var relative = ProjectRelative(root, contextPath);
         var full = Full(root, relative);
@@ -290,9 +290,25 @@ public sealed class HostExecutionContext
     }
 
     string VerifyReference(HostFileReference reference, CancellationToken cancellation,
-        long maximumBytes = long.MaxValue, long minimumBytes = 0) =>
-        VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference", cancellation,
-            Math.Min(maximumBytes, verification?.MaximumBytes ?? long.MaxValue), minimumBytes, verification?.OpenFile);
+        long maximumBytes = long.MaxValue, long minimumBytes = 0)
+    {
+        if (verification is not null && verification.DeferUntilAuthorized(reference))
+            maximumBytes = Math.Min(maximumBytes, verification.DeferredMaximumBytes);
+        return VerifyFile(Full(Root, reference.Path), reference.Sha256, "Host reference", cancellation,
+            maximumBytes, minimumBytes, verification?.OpenFile);
+    }
+
+    /// <summary>Open the registered bytes through the same file policy used for admission.</summary>
+    public Stream OpenRegisteredReference(string path, string kind, string expected, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var relative = ProjectRelative(Root, path);
+        if (!references.TryGetValue(relative, out var reference) || reference.Kind != kind || reference.Sha256 != expected)
+            throw Invalid("A matching registered host reference is required");
+        var full = Full(Root, reference.Path);
+        CheckComponents(full, false);
+        return verification is null ? File.OpenRead(full) : verification.OpenFile(full);
+    }
 
     public void EnsureReadAllowed(string path) => _ = ResolveReadPath(path);
 

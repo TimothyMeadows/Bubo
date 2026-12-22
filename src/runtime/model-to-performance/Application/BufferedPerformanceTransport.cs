@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using Bubo.Performance.Domain;
 using Hephaera.AssetProduction;
 
@@ -94,15 +93,23 @@ public sealed class BufferedPerformanceTransport : IDisposable
         PerformanceJson.ValidateIdentity(request.Wav);
         if (!request.Wav.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The selected buffered WAV differs from its registered input identity.");
-        context.VerifyBoundedReference(request.Wav.Path, "input", request.Wav.Sha256, PcmWave.MaximumBytes,
-            cancellation, minimumBytes: 44);
-        using var stream = new FileStream(workspace.Resolve(request.Wav.Path), FileMode.Open, FileAccess.Read, FileShare.Read);
-        CheckWave(stream, request.Wav.Sha256);
+        void VerifyAdmission()
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (admission.ExpiresAt <= time.GetUtcNow())
+                throw new InvalidOperationException("Buffered playback authorization expired while the exact audio was loaded.");
+            context.VerifyContextIdentity(cancellation);
+            context.VerifyBoundedReference(request.Admission.Path, "rights", request.Admission.Sha256, 65_536, cancellation);
+        }
+        VerifyAdmission();
+        using var stream = context.OpenRegisteredReference(request.Wav.Path, "input", request.Wav.Sha256, cancellation);
+        if (stream.Length is < 44 or > PcmWave.MaximumBytes)
+            throw new InvalidOperationException("The private buffered WAV exceeds its byte bounds.");
+        long? decodeBudget = context.MaxPrivateBytes is null ? null : memory.Remaining + length * sizeof(float);
         var loaded = DecodeWave(stream, request.PlayableStart.Value, request.PlayableEnd.Value,
-            admission.ExpiresAt, time, cancellation);
+            admission.ExpiresAt, time, cancellation, request.Wav.Sha256, VerifyAdmission, decodeBudget);
         try
         {
-            CheckWave(stream, request.Wav.Sha256);
             if (loaded.Rate != take.Clock.Rate || loaded.Channels != 1 || loaded.Samples.LongLength != length)
                 throw new InvalidOperationException("The exact prepared face clock and decoded mono WAV interval differ.");
             context.ValidateFresh(cancellation);
@@ -124,7 +131,8 @@ public sealed class BufferedPerformanceTransport : IDisposable
     }
 
     internal static DecodedWave DecodeWave(Stream stream, long start, long end, DateTimeOffset expiresAt,
-        TimeProvider time, CancellationToken cancellation)
+        TimeProvider time, CancellationToken cancellation, string? sha256 = null, Action? revalidate = null,
+        long? memoryBudget = null)
     {
         cancellation.ThrowIfCancellationRequested();
         var remaining = expiresAt - time.GetUtcNow();
@@ -133,7 +141,8 @@ public sealed class BufferedPerformanceTransport : IDisposable
         var timerLimit = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
         using var expiry = new CancellationTokenSource(remaining <= timerLimit ? remaining : Timeout.InfiniteTimeSpan, time);
         using var decoding = CancellationTokenSource.CreateLinkedTokenSource(cancellation, expiry.Token);
-        return PcmWave.Decode(stream, start, end, decoding.Token);
+        return sha256 is null ? PcmWave.Decode(stream, start, end, decoding.Token)
+            : PcmWave.DecodeAuthenticated(stream, sha256, start, end, memoryBudget, decoding.Token, revalidate);
     }
 
     /// <summary>Queue an exact slice of the admitted source; retries after backpressure keep the same sequence.</summary>
@@ -342,6 +351,7 @@ public sealed class BufferedPerformanceTransport : IDisposable
     {
         readonly long limit;
         long reserved;
+        internal long Remaining => limit - reserved;
 
         internal WorkingMemory(long? limit)
         {
@@ -357,13 +367,4 @@ public sealed class BufferedPerformanceTransport : IDisposable
         }
     }
 
-    static void CheckWave(Stream stream, string digest)
-    {
-        if (stream.Length is < 44 or > PcmWave.MaximumBytes)
-            throw new InvalidOperationException("The private buffered WAV exceeds its byte bounds.");
-        stream.Position = 0;
-        if (Convert.ToHexStringLower(SHA256.HashData(stream)) != digest)
-            throw new InvalidOperationException("The exact private buffered WAV changed while reading.");
-        stream.Position = 0;
-    }
 }

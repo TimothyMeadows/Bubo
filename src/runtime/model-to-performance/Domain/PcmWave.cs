@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 
 namespace Bubo.Performance.Domain;
 
@@ -9,6 +10,42 @@ public static class PcmWave
 {
     public const int MaximumSeconds = 100;
     public const long MaximumBytes = 80L * 1024 * 1024;
+
+    public static DecodedWave DecodeAuthenticated(Stream wave, string sha256, long start, long end, long? memoryBudget,
+        CancellationToken cancellation, Action? revalidate = null)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!wave.CanSeek || wave.Position != 0)
+            throw new InvalidOperationException("The exact WAV snapshot needs a seekable source at its beginning.");
+        var length = wave.Length;
+        if (length is < 44 or > MaximumBytes
+            || start < 0 || end <= start || end - start > 96_000L * MaximumSeconds)
+            throw new InvalidOperationException("The exact WAV size or playable interval is outside its bounds.");
+        if (memoryBudget is long budget && length + sizeof(float) * (end - start) > budget)
+            throw new InvalidOperationException("The bounded WAV snapshot and decoded samples exceed the declared memory budget.");
+
+        var bytes = new byte[(int)length];
+        try
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            for (var offset = 0; offset < bytes.Length;)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var block = bytes.AsSpan(offset, Math.Min(65_536, bytes.Length - offset));
+                wave.ReadExactly(block);
+                cancellation.ThrowIfCancellationRequested();
+                hash.AppendData(block);
+                offset += block.Length;
+            }
+            if (wave.ReadByte() != -1 || Convert.ToHexStringLower(hash.GetHashAndReset()) != sha256)
+                throw new InvalidOperationException("The exact WAV bytes differ from the authorized identity.");
+            cancellation.ThrowIfCancellationRequested();
+            revalidate?.Invoke();
+            using var snapshot = new MemoryStream(bytes, writable: false);
+            return Decode(snapshot, start, end, cancellation);
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
 
     public static DecodedWave Decode(Stream input, long playableStart, long playableEnd,
         CancellationToken cancellation = default)

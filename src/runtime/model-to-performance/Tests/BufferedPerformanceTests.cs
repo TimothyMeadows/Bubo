@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
+using Bubo.Performance.Infrastructure;
 using Hephaera.AssetProduction;
 using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
@@ -44,7 +45,8 @@ internal static class BufferedPerformanceTests
             approval, new Tick(2), new Tick(14), limits);
 
         (Workspace Workspace, FileIdentity Request, FileIdentity? Launch) Prepare(BufferedPerformanceOpen selection,
-            bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null, int timeoutSeconds = 30)
+            bool includeAdmission = true, string? endpoint = null, long? maxPrivateBytes = null, int timeoutSeconds = 30,
+            Func<string, Stream>? openWave = null, FileIdentity? otherInput = null)
         {
             var requestRef = Save("inputs/open.json", selection);
             var refs = new List<object>
@@ -55,6 +57,7 @@ internal static class BufferedPerformanceTests
                 new { requestRef.Path, requestRef.Sha256, kind = "input" }
             };
             if (includeAdmission) refs.Add(new { selection.Admission.Path, selection.Admission.Sha256, kind = "rights" });
+            if (otherInput is not null) refs.Add(new { otherInput.Path, otherInput.Sha256, kind = "input" });
             FileIdentity? launch = null;
             if (endpoint is not null)
             {
@@ -77,7 +80,11 @@ internal static class BufferedPerformanceTests
                 references = refs, tools = Array.Empty<string>(), budgets,
                 permissions = new { promotion = false, provisioning = false }
             });
-            var workspace = new Workspace(root, HostExecutionContext.Load(root, contextPath));
+            var verification = new HostExecutionContext.ReferenceVerification(PcmWave.MaximumBytes,
+                file => file.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
+                    ? openWave?.Invoke(file) ?? OpenFixtureWave(file) : File.OpenRead(file),
+                reference => reference.Kind == "input" && reference.Path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+            var workspace = new Workspace(root, HostExecutionContext.Load(root, contextPath, verification, default));
             return (workspace, requestRef, launch);
         }
 
@@ -114,6 +121,29 @@ internal static class BufferedPerformanceTests
         var alteredApproval = Save("inputs/expired.json", Admit(wav, face) with { ExpiresAt = clock.GetUtcNow() });
         reject(() => Open(request with { Admission = alteredApproval }), "expired prepared voice/face authorization blocks receiving");
 
+        const string largerFile = "inputs/unrelated.glb";
+        using (var file = File.Create(fixture.Resolve(largerFile))) file.SetLength(PcmWave.MaximumBytes + 4096);
+        var largerRef = new FileIdentity(largerFile, fixture.HashProjectFile(largerFile));
+        var largerContext = Prepare(request, otherInput: largerRef);
+        using (var buffered = BufferedPerformanceTransport.Open(largerContext.Workspace, largerContext.Request, clock))
+            check(buffered.Info.Ticket == ticket, "a registered nonaudio artifact can exceed the private WAV byte limit");
+
+        var waveOpens = 0;
+        var substituted = Prepare(request, openWave: file =>
+        {
+            waveOpens++;
+            File.WriteAllBytes(file, WriteWave(exactPcm.Select(sample => -sample).ToArray(), channels: 1));
+            return OpenFixtureWave(file);
+        });
+        try
+        {
+            check(waveOpens == 0, "loading the exact prepared host context does not open the private WAV");
+            reject(() => BufferedPerformanceTransport.Open(substituted.Workspace, substituted.Request, clock),
+                "prepared playback rejects an otherwise valid replacement at the physical decoding open");
+            check(waveOpens == 1, "prepared playback uses the protected physical opener before snapshot decoding");
+        }
+        finally { File.WriteAllBytes(fixture.Resolve(wav.Path), WriteWave(exactPcm, channels: 1)); }
+
         var invalidWave = WriteWave(exactPcm, channels: 1);
         invalidWave[0] = 0;
         const string InvalidPath = "inputs/invalid-wave.wav";
@@ -126,7 +156,7 @@ internal static class BufferedPerformanceTests
         try { using var unused = BufferedPerformanceTransport.Open(expiresWhileLoading.Workspace, expiresWhileLoading.Request, loadingClock); }
         catch (InvalidOperationException error)
         {
-            expiredBeforeDecode = error.Message.Contains("expired before private audio decoding", StringComparison.Ordinal);
+            expiredBeforeDecode = error.Message.Contains("authorization expired", StringComparison.Ordinal);
         }
         check(expiredBeforeDecode, "expiry during face and WAV verification prevents parsing even an invalid WAV");
 
@@ -228,6 +258,9 @@ internal static class BufferedPerformanceTests
             check(rejected, "prepared playback enforces the host memory budget for " + use);
         }
     }
+
+    static Stream OpenFixtureWave(string file) => OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
+        ? NativePerformanceDirectoryMover.OpenSingleLinkInput(file) : File.OpenRead(file);
 
     static async Task OutcomeCheck(Workspace workspace, FileIdentity open, FileIdentity launch,
         BufferedPerformanceTicket ticket, string endpoint, string behavior, Action<bool, string> check)

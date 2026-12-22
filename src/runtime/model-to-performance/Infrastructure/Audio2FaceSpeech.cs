@@ -88,9 +88,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         var wavePath = workspace.Resolve(input.Wav.Path);
         DecodedWave decoded;
         revalidate?.Invoke();
-        using (var wave = keepPlayableAudio
-            ? NativePerformanceDirectoryMover.OpenPhysicalReadFile(wavePath, requireSingleLink: true)
-            : new FileStream(wavePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var wave = NativePerformanceDirectoryMover.OpenPhysicalReadFile(wavePath, requireSingleLink: true))
             decoded = DecodeOwnedWave(wave, input.Wav.Sha256, input.PlayableStart.Value, input.PlayableEnd.Value,
                 host.MaxPrivateBytes, cancellation, revalidate);
         try
@@ -119,30 +117,8 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     }
 
     internal static DecodedWave DecodeOwnedWave(Stream wave, string sha256, long start, long end, long? memoryBudget,
-        CancellationToken cancellation, Action? revalidate = null)
-    {
-        cancellation.ThrowIfCancellationRequested();
-        if (!wave.CanSeek || wave.Position != 0)
-            throw new InvalidOperationException("The exact WAV snapshot needs a seekable source at its beginning.");
-        var length = wave.Length;
-        if (length is < 44 or > PcmWave.MaximumBytes
-            || start < 0 || end <= start || end - start > 96_000L * PcmWave.MaximumSeconds)
-            throw new InvalidOperationException("The exact WAV size or playable interval is outside its bounds.");
-        if (memoryBudget is long budget && length + sizeof(float) * (end - start) > budget)
-            throw new InvalidOperationException("The bounded WAV snapshot and decoded samples exceed the declared memory budget.");
-
-        var bytes = new byte[(int)length];
-        try
-        {
-            if (!ReadExactSnapshot(wave, bytes, cancellation) || Convert.ToHexStringLower(SHA256.HashData(bytes)) != sha256)
-                throw new InvalidOperationException("The exact WAV bytes differ from the authorized identity.");
-            cancellation.ThrowIfCancellationRequested();
-            revalidate?.Invoke();
-            using var snapshot = new MemoryStream(bytes, writable: false);
-            return PcmWave.Decode(snapshot, start, end, cancellation);
-        }
-        finally { CryptographicOperations.ZeroMemory(bytes); }
-    }
+        CancellationToken cancellation, Action? revalidate = null) =>
+        PcmWave.DecodeAuthenticated(wave, sha256, start, end, memoryBudget, cancellation, revalidate);
 
     static bool ReadExactSnapshot(Stream input, byte[] bytes, CancellationToken cancellation)
     {
