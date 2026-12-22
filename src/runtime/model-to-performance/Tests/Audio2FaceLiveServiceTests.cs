@@ -98,7 +98,7 @@ internal static class Audio2FaceLiveServiceTests
                 var hashes = 0;
                 Volatile.Write(ref afterWaveRead, () =>
                 {
-                    if (Interlocked.Increment(ref hashes) != 2) return;
+                    if (Interlocked.Increment(ref hashes) != 1) return;
                     hashingClaim.TrySetResult();
                     releaseRead.Wait(token);
                 });
@@ -113,7 +113,7 @@ internal static class Audio2FaceLiveServiceTests
                 worker.AllowRetirement();
                 var result = await serving.WaitAsync(token);
                 AssertTerminal(result, fixture, worker, "canceled", 0, 0, 0, check);
-                check(Claims(fixture.Workspace) == 0 && hashes == 2,
+                check(Claims(fixture.Workspace) == 0 && hashes == 1,
                     "a canceled reservation retires without accepting the rest of the WAV or publishing an attempt claim");
                 return;
             }

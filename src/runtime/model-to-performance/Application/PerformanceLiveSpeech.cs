@@ -63,7 +63,7 @@ public sealed partial class PerformanceService
             authorityWatcher = WatchAuthority(admitted.VerifyPlaybackAuthority, retirement.Token);
             var startedWorker = speech.StartLive(input, () => admitted.Revalidate(retirement.Token), reserveToken =>
             {
-                admitted.Revalidate(reserveToken);
+                admitted.VerifyPlaybackAuthority(reserveToken);
                 return admitted.Speech.Reserve(reserveToken);
             }, retirement.Token);
             worker = startedWorker;
