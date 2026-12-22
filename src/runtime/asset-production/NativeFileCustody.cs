@@ -134,20 +134,50 @@ public static class NativeFileCustody
 
     static (ulong Device, ulong Index) ReadPhysicalIdentity(string source)
     {
+        using var file = OpenFileIdentity(source);
+        var identity = OpenedFileIdentity(file);
+        return (identity.Device, identity.Index);
+    }
+
+    static SafeFileHandle OpenFileIdentity(string source)
+    {
         if (OperatingSystem.IsWindows())
         {
             using var parents = new WindowsAncestors(source, source, null);
-            using var handle = OpenWindowsChild(parents.Source, Path.GetFileName(source), WindowsOpen.FileIdentity);
-            var identity = OpenedFileIdentity(handle);
-            return (identity.Device, identity.Index);
+            return OpenWindowsChild(parents.Source, Path.GetFileName(source), WindowsOpen.FileIdentity);
         }
         using var parent = OpenLinuxParent(Path.GetDirectoryName(source)!, null);
         const int pathOnly = 0x200000, closeOnExec = 0x80000;
         var descriptor = OpenAt(parent.DangerousGetHandle(), Path.GetFileName(source), LinuxNoFollow() | pathOnly | closeOnExec);
         if (descriptor < 0) throw MoveError("Linux physical reference could not be inspected", Marshal.GetLastPInvokeError());
-        using var file = new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);
-        var sourceIdentity = OpenedFileIdentity(file);
-        return (sourceIdentity.Device, sourceIdentity.Index);
+        return new SafeFileHandle(new IntPtr(descriptor), ownsHandle: true);
+    }
+
+    internal readonly record struct FileStamp(ulong Device, ulong Index, long Size,
+        long Changed, uint ChangedFraction, long Written, uint WrittenFraction);
+
+    internal static FileStamp ReadFileStamp(string source)
+    {
+        using var file = OpenFileIdentity(source);
+        return ReadFileStamp(file);
+    }
+
+    internal static FileStamp ReadFileStamp(SafeFileHandle file)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (!GetFileInformationByHandle(file, out var identity) || (identity.Attributes & 0x410) != 0 || identity.Links == 0
+                || !GetFileInformationByHandleEx(file, 0 /* FileBasicInfo */, out var times, (uint)Marshal.SizeOf<WindowsFileTimes>()))
+                throw new IOException("The tool member needs a physical regular Windows file with observable change time.");
+            return new(identity.VolumeSerial, ((ulong)identity.IndexHigh << 32) | identity.IndexLow,
+                checked((long)(((ulong)identity.SizeHigh << 32) | identity.SizeLow)), times.Changed, 0, times.Written, 0);
+        }
+        const uint required = 0x3c5; // type, link count, write/change time, inode, size
+        if (StatX(file, "", 0x1000 /* AT_EMPTY_PATH */, required, out var stat) != 0 || (stat.Mask & required) != required
+            || (stat.Mode & 0xf000) != 0x8000 || stat.LinkCount == 0)
+            throw new IOException("The tool member needs a physical regular Linux file with observable change time.");
+        return new(((ulong)stat.DeviceMajor << 32) | stat.DeviceMinor, stat.Inode,
+            checked((long)stat.Size), stat.ChangeSeconds, stat.ChangeNanoseconds, stat.WriteSeconds, stat.WriteNanoseconds);
     }
 
     static (ulong Device, ulong Index, uint Links) OpenedFileIdentity(SafeFileHandle handle)
@@ -303,6 +333,13 @@ public static class NativeFileCustody
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    struct WindowsFileTimes
+    {
+        internal long Created, Accessed, Written, Changed;
+        internal uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct IoStatusBlock
     {
         internal IntPtr Status;
@@ -350,6 +387,9 @@ public static class NativeFileCustody
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetFileInformationByHandle(SafeFileHandle handle, out WindowsFileInfo info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out WindowsFileTimes info, uint size);
     [DllImport("ntdll.dll")]
     static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes, out IoStatusBlock status,
         IntPtr allocationSize, uint fileAttributes, uint share, uint disposition, uint options, IntPtr eaBuffer, uint eaLength);

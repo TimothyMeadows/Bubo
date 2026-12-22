@@ -15,22 +15,25 @@ internal static class ClosedToolInventory
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (workspace.Relative(root) != root)
             throw new InvalidOperationException("A closed tool root needs a canonical project-relative path.");
-        var files = new HashSet<string>(paths);
+        var files = new Dictionary<string, NativeFileCustody.FileStamp>(paths);
         var directories = new HashSet<string>(paths) { root };
         long bytes = 0;
         foreach (var file in inventory)
         {
             cancellation.ThrowIfCancellationRequested();
             if (file.Path is null || !file.Path.StartsWith(root + "/", comparison) || workspace.Relative(file.Path) != file.Path
-                || !files.Add(file.Path) || file.Sha256 is not { Length: 64 } || !file.Sha256.All(char.IsAsciiHexDigit))
+                || files.ContainsKey(file.Path) || file.Sha256 is not { Length: 64 } || !file.Sha256.All(char.IsAsciiHexDigit))
                 throw new InvalidOperationException("The installed tool inventory has a duplicate or invalid member.");
             for (var parent = Parent(file.Path); !paths.Equals(parent, root) && directories.Add(parent); parent = Parent(parent)) { }
             var info = new FileInfo(workspace.Resolve(file.Path));
-            if (!info.Exists || info.Length > 8 * Gib || (bytes += info.Length) > 32 * Gib
-                || workspace.HashProjectFile(file.Path) != file.Sha256)
+            if (!info.Exists)
                 throw new InvalidOperationException("The installed tool closure differs from its exact inventory or size bound.");
+            var (digest, stamp) = workspace.HashClosedToolFile(file.Path, Math.Min(8 * Gib, 32 * Gib - bytes), cancellation);
+            if (digest != file.Sha256)
+                throw new InvalidOperationException("The installed tool closure differs from its exact inventory or size bound.");
+            files.Add(file.Path, stamp);
+            bytes += stamp.Size;
         }
-        var remainingFiles = new HashSet<string>(files, paths);
         var remainingDirectories = new HashSet<string>(directories, paths);
         remainingDirectories.Remove(root);
         foreach (var folder in directories)
@@ -46,11 +49,20 @@ internal static class ClosedToolInventory
                 var attributes = File.GetAttributes(item);
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new InvalidOperationException("The installed tool closure contains an unexpected linked entry.");
-                var seen = (attributes & FileAttributes.Directory) != 0 ? remainingDirectories.Remove(path) : remainingFiles.Remove(path);
-                if (!seen) throw new InvalidOperationException("The installed tool closure contains an unexpected entry or entry kind.");
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    if (remainingDirectories.Remove(path)) continue;
+                }
+                else if (files.Remove(path, out var expected))
+                {
+                    if (NativeFileCustody.ReadFileStamp(item) != expected)
+                        throw new InvalidOperationException("The installed tool member's verified physical identity or change time differs.");
+                    continue;
+                }
+                throw new InvalidOperationException("The installed tool closure contains an unexpected entry or entry kind.");
             }
         }
-        if (remainingFiles.Count != 0 || remainingDirectories.Count != 0)
+        if (files.Count != 0 || remainingDirectories.Count != 0)
             throw new InvalidOperationException("The installed tool closure is missing an expected entry.");
         return directories;
     }

@@ -13,6 +13,16 @@ if (args is ["--gnm-closed-tool-fixture", var closedToolMarker])
     File.WriteAllText(closedToolMarker, "launched");
     return 0;
 }
+if (args is ["-I", "-B", "-S", _, "3.12.1", _, _, _, var gnmRequest, var gnmTrack, var gnmEvidence, var gnmRequestSha]
+    && Path.GetFileName(gnmRequest) == "worker-request.json" && Path.GetFileName(gnmTrack) == "worker-track.json"
+    && Path.GetFileName(gnmEvidence) == "worker-evidence.json"
+    && Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(gnmRequest))) == "production-owner"
+    && Workspace.Hash(gnmRequest) == gnmRequestSha && File.ReadAllText(gnmRequest) == "{}")
+{
+    File.WriteAllText(gnmTrack, "{\"fixture\":\"native owned\"}");
+    File.WriteAllText(gnmEvidence, "{}");
+    return 0;
+}
 if (args is ["--capture-process-fixture", var captureScenario])
     return await PreparedCaptureProcessFixtures.Worker(captureScenario);
 if (args is ["--gnm-child-fixture"])
