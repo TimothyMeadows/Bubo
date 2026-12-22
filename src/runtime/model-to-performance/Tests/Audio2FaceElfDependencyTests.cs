@@ -9,7 +9,7 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
 static class Audio2FaceElfDependencyTests
 {
-    const int Dynamic = 192, Strings = 320;
+    const int Dynamic = 240, Strings = 368, Notes = 432;
 
     internal static void Run(Action<bool, string> check)
     {
@@ -21,17 +21,24 @@ static class Audio2FaceElfDependencyTests
             return Audio2FaceElfDependencies.RequiresOpenSsl3(image, Digest(bytes), requireElf, default);
         }
 
-        check(!Inspect(legacy) && Inspect(rebuilt), "ELF DT_NEEDED independently distinguishes the rebuilt OpenSSL worker from legacy speech");
+        check(!Inspect(legacy) && Inspect(rebuilt), "ELF DT_NEEDED and PT_NOTE distinguish the guarded OpenSSL worker from legacy speech");
         var sentinel = "#!/bin/sh\nexit 0\n"u8.ToArray();
         check(!Inspect(sentinel, requireElf: false), "offline Audio2Face registration accepts an inert non-ELF sentinel without launching it");
         Reject(() => Inspect(sentinel), "ELF dependency metadata", check);
         Reject(() => Inspect(Elf(crypto: true, unsafeRPath: true)), "RPATH", check);
+        Reject(() => Inspect(Elf(crypto: true, guard: false)), "OpenSSL mapping guard", check);
+        var futureGuard = rebuilt.ToArray();
+        BinaryPrimitives.WriteUInt32LittleEndian(futureGuard.AsSpan(Notes + 24), 2);
+        Reject(() => Inspect(futureGuard), "ELF dependency metadata", check);
         var broken = rebuilt.ToArray();
         BinaryPrimitives.WriteUInt64LittleEndian(broken.AsSpan(Dynamic + 40), 0x7fff_ffff_ffff_ffff);
         Reject(() => Inspect(broken), "ELF dependency metadata", check);
 
         using (var rewritten = new RestoreOnDigest(rebuilt, legacy))
             Reject(() => Audio2FaceElfDependencies.RequiresOpenSsl3(rewritten, Digest(rebuilt), requireElf: true, default),
+                "ELF dependency metadata", check);
+        using (var forgedGuard = new RestoreOnDigest(futureGuard, rebuilt))
+            Reject(() => Audio2FaceElfDependencies.RequiresOpenSsl3(forgedGuard, Digest(futureGuard), requireElf: true, default),
                 "ELF dependency metadata", check);
 
         if (PerformanceDirectoryMove.NativePlatformSupported) CheckInstallation(legacy, rebuilt, check);
@@ -98,22 +105,29 @@ static class Audio2FaceElfDependencyTests
         finally { root.Delete(recursive: true); }
     }
 
-    static byte[] Elf(bool crypto, bool unsafeRPath = false)
+    static byte[] Elf(bool crypto, bool unsafeRPath = false, bool guard = true)
     {
-        var image = new byte[384];
+        var image = new byte[480];
         "\u007fELF\x02\x01\x01"u8.CopyTo(image);
         void W16(int offset, ushort value) => BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(offset), value);
         void W32(int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(offset), value);
         void W64(int offset, ulong value) => BinaryPrimitives.WriteUInt64LittleEndian(image.AsSpan(offset), value);
         void Tag(int offset, ulong tag, ulong value) { W64(offset, tag); W64(offset + 8, value); }
         const ulong address = 0x40_0000;
-        W16(16, 3); W16(18, 62); W32(20, 1); W64(32, 64); W16(52, 64); W16(54, 56); W16(56, 2);
+        W16(16, 3); W16(18, 62); W32(20, 1); W64(32, 64); W16(52, 64); W16(54, 56);
+        W16(56, crypto && guard ? (ushort)3 : (ushort)2);
         W32(64, 1); W64(80, address); W64(96, (ulong)image.Length);
         W32(120, 2); W64(128, Dynamic); W64(136, address + Dynamic); W64(152, 96);
         Tag(Dynamic, 1, 1); Tag(Dynamic + 16, crypto ? 1UL : 21UL, 15);
         Tag(Dynamic + 32, 5, address + Strings); Tag(Dynamic + 48, 10, 64);
         if (unsafeRPath) Tag(Dynamic + 64, 15, 30);
         "\0libaudio2x.so\0libcrypto.so.3\0/other/lib\0"u8.CopyTo(image.AsSpan(Strings));
+        if (crypto && guard)
+        {
+            W32(176, 4); W64(184, Notes); W64(192, address + Notes); W64(208, 28); W64(224, 4);
+            W32(Notes, 9); W32(Notes + 4, 4); W32(Notes + 8, 0xb0a20001); W32(Notes + 24, 1);
+            "BUBO-A2F\0"u8.CopyTo(image.AsSpan(Notes + 12));
+        }
         return image;
     }
 

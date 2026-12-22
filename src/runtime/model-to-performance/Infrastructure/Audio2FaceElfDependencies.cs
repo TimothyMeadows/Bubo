@@ -9,7 +9,7 @@ internal static class Audio2FaceElfDependencies
     const int HeaderSize = 64, ProgramSize = 56, DynamicSize = 16;
     const int MaxPrograms = 256, MaxDynamicBytes = 64 * 1024, MaxStringBytes = 1024 * 1024;
     const ulong Needed = 1, StringTable = 5, StringSize = 10, RPath = 15, RunPath = 29;
-    const uint LoadSegment = 1, DynamicSegment = 2;
+    const uint LoadSegment = 1, DynamicSegment = 2, NoteSegment = 4, CryptoGuardNote = 0xb0a20001;
 
     readonly record struct Segment(ulong FileOffset, ulong Address, ulong FileBytes);
 
@@ -32,6 +32,7 @@ internal static class Audio2FaceElfDependencies
         if (count is < 1 or > MaxPrograms) throw Invalid();
         var programs = snapshot.Read(U64(header, 32), count * ProgramSize);
         var loads = new List<Segment>();
+        var notes = new List<Segment>();
         Segment? dynamic = null;
         for (var index = 0; index < programs.Length; index += ProgramSize)
         {
@@ -46,11 +47,41 @@ internal static class Audio2FaceElfDependencies
                     if (dynamic is not null) throw Invalid();
                     dynamic = segment;
                     break;
+                case NoteSegment when U64(entry, 48) == 4:
+                    notes.Add(segment);
+                    break;
             }
         }
         var requiresCrypto = dynamic is { } segmentTable && ReadDynamic(snapshot, segmentTable, loads);
+        if (requiresCrypto && notes.Sum(note => CountCryptoGuards(snapshot, note)) != 1)
+            throw new InvalidOperationException("Rebuild the Linux Audio2Face worker with the inventoried OpenSSL mapping guard.");
         snapshot.Verify(expectedSha256);
         return requiresCrypto;
+    }
+
+    static int CountCryptoGuards(MetadataSnapshot snapshot, Segment segment)
+    {
+        const int noteHeader = 12;
+        if (segment.FileBytes is < noteHeader or > MaxDynamicBytes) throw Invalid();
+        var notes = snapshot.Read(segment.FileOffset, (int)segment.FileBytes);
+        var count = 0;
+        for (var offset = 0; offset < notes.Length;)
+        {
+            var record = notes.AsSpan(offset);
+            if (record.Length < noteHeader) throw Invalid();
+            var ownerLength = U32(record, 0);
+            var descriptionLength = U32(record, 4);
+            var description = noteHeader + (((ulong)ownerLength + 3) & ~3UL);
+            var next = description + (((ulong)descriptionLength + 3) & ~3UL);
+            if (next > (ulong)record.Length) throw Invalid();
+            if (U32(record, 8) == CryptoGuardNote && record.Slice(noteHeader, (int)ownerLength).SequenceEqual("BUBO-A2F\0"u8))
+            {
+                if (descriptionLength != sizeof(uint) || U32(record, (int)description) != 1) throw Invalid();
+                ++count;
+            }
+            offset += (int)next;
+        }
+        return count;
     }
 
     static bool ReadDynamic(MetadataSnapshot snapshot, Segment segment, List<Segment> loads)

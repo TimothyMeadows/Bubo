@@ -14,7 +14,7 @@ The SDK output directory must contain `include` and the exact `lib/audio2x` link
 
 ### PCM digest dependency
 
-Windows uses the system CNG `bcrypt.dll`. Linux requires OpenSSL 3 headers and shared `libcrypto` for this worker build. Include the approved real `libcrypto.so.3` file beside the Linux live worker and record its digest in the installation inventory. Inspect that exact binary's `NEEDED` entries and include any redistributable additional runtime libraries required by the selected OpenSSL build in the verified closure. Distribution builds may depend on zlib and zstd as well as the target's compatible system loader and C runtime. Keep their notices with the installation. Bubo checks the Linux crypto library's inventory before the worker preparation opens the WAV.
+Windows uses the system CNG `bcrypt.dll`. Linux requires OpenSSL 3 headers and shared `libcrypto` for this worker build. Include the approved real `libcrypto.so.3` file beside the Linux worker and record its digest in the installation inventory. Inspect that exact binary's `NEEDED` entries and include any redistributable additional runtime libraries required by the selected OpenSSL build in the verified closure. Distribution builds may depend on zlib and zstd as well as the target's compatible system loader and C runtime. Keep their notices with the installation. Bubo checks the companion's inventory and the worker's ELF guard marker before preparation opens the WAV. On startup the Linux worker checks that its OpenSSL functions map to the companion's device and inode through `/proc/self/maps`. A mismatched mapping stops buffered and live inference before either opens its input or starts the solver. Legacy buffered Linux workers built without OpenSSL remain compatible.
 
 ## Protected speech operation
 
@@ -62,3 +62,5 @@ Run the standalone PCM custody test with an installed OpenSSL 3 development pack
 c++ -std=c++20 tests/test-audio2face-pcm.cpp -lcrypto -o .bubo/audio2face-pcm-test
 .bubo/audio2face-pcm-test
 ```
+
+On Linux, run `bash tests/test-audio2face-linux-crypto-loader.sh` with a C++20 compiler and Python 3 to check actual loader fallback using a harmless fixture library. The test requires neither OpenSSL nor the NVIDIA SDK.

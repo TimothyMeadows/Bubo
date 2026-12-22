@@ -3,6 +3,7 @@
 #include <audio2x/cuda_utils.h>
 
 #include "pcm_packet.h"
+#include "linux_crypto_identity.h"
 
 #include <algorithm>
 #include <array>
@@ -285,6 +286,17 @@ int main(int argc, char** argv) {
         require(hasDigest || (!streaming && argc == required),
             "Usage: bubo-audio2face MODEL_JSON PCM_PACKET RESULT_PACKET [--pcm-sha256 SHA256]\n"
             "       bubo-audio2face --stream MODEL_JSON PCM_PACKET NEW_RESULT_DIRECTORY --pcm-sha256 SHA256");
+#ifdef __linux__
+        require_linux_crypto_mapping(std::array{
+            reinterpret_cast<std::uintptr_t>(&OPENSSL_init_crypto),
+            reinterpret_cast<std::uintptr_t>(&EVP_MD_CTX_new),
+            reinterpret_cast<std::uintptr_t>(&EVP_MD_CTX_free),
+            reinterpret_cast<std::uintptr_t>(&EVP_sha256),
+            reinterpret_cast<std::uintptr_t>(&EVP_DigestInit_ex),
+            reinterpret_cast<std::uintptr_t>(&EVP_DigestUpdate),
+            reinterpret_cast<std::uintptr_t>(&EVP_DigestFinal_ex),
+        });
+#endif
         const auto expected = hasDigest ? std::optional<std::string_view>(argv[required + 1]) : std::nullopt;
         const auto execute = streaming ? run_stream : run_offline;
         execute(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected);

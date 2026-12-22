@@ -19,6 +19,8 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(OPENSSL_VERSION VERSION_GREATER_EQUAL 4.0 OR NOT OPENSSL_CRYPTO_LIBRARY MATCHES "\\.so(\\.[0-9]+)*$")
         message(FATAL_ERROR "Linux Audio2Face requires the selected OpenSSL 3 shared libcrypto library")
     endif()
+    # Inspect actual OpenSSL function addresses, not executable PLT stubs.
+    target_compile_options(bubo-audio2face PRIVATE -fPIC)
     target_link_libraries(bubo-audio2face PRIVATE OpenSSL::Crypto)
 endif()
 

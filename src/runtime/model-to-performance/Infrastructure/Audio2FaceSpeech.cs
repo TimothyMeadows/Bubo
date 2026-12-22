@@ -241,7 +241,7 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             if ((usesCrypto || incremental) && (!closure.TryGetValue(crypto, out var entry) || entry.Path != crypto))
                 throw new InvalidOperationException("The OpenSSL 3 runtime library must be inventoried next to the Audio2Face worker.");
             if (incremental && !usesCrypto)
-                throw new InvalidOperationException("Select a Linux incremental Audio2Face worker linked to the inventoried OpenSSL 3 runtime library.");
+                throw new InvalidOperationException("Select a Linux incremental Audio2Face worker with the inventoried OpenSSL 3 mapping guard.");
         }
         if (verifyBytes) CheckRegressionModel(install.Model, closure);
         return install.Files;
