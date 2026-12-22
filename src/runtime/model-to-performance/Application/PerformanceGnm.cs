@@ -150,10 +150,11 @@ public sealed partial class PerformanceService
             producer = expectedProducer, workerRequest = result.WorkerRequest, workerTrack = result.Track,
             qualification = "needs-native-and-runtime-qualification"
         });
-        CurrentAuthority();
-        _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536);
-        var receipt = new FileIdentity(attempt + "/receipt.json", provisional.Sha256);
-        File.Move(workspace.Resolve(provisional.Path), workspace.ResolveWrite(receipt.Path));
+        var receipt = PublishProviderReceipt(provisional, attempt, () =>
+        {
+            CurrentAuthority();
+            _ = PerformanceJson.Load<JsonObject>(workspace, claim, 65_536, cancellation: authority.Token);
+        }, authority.Token);
         return new { operation = request.Operation, stage = "inferred-track", track = canonical, evidence = receipt, qualified = false };
     }
 

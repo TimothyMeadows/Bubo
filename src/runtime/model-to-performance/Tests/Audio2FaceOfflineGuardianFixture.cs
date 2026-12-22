@@ -108,6 +108,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 "metadata-decode-unverifiable-wrapper", "metadata-independent-file", "public-speech-installation-descriptor",
                 "public-speech-request-descriptor", "public-speech-decode-ceiling",
                 "public-speech-reservation", "public-speech-reservation-mutated",
+                "public-speech-reservation-incomplete-receipt", "public-speech-reservation-unavailable-claim",
                 "guardian-dependency-alias", "guardian-dependency-distinct",
                 "public-loader", "public-loader-oversized", "deferred-noop-oversized", "public-service", "public-service-hardlink",
                 "guardian-meta-installation", "guardian-meta-map", "guardian-meta-authorization", "guardian-meta-terms",
@@ -272,6 +273,10 @@ internal static class Audio2FaceOfflineGuardianFixture
         var genericReadsAfterWaveEof = 0;
         var metadataEof = 0;
         var leasedFileClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? receiptAttempt = null;
+        const string reservationPrefix = "public-speech-reservation-";
+        var receiptScenario = mode.StartsWith(reservationPrefix, StringComparison.Ordinal) ? mode[reservationPrefix.Length..] : "";
+        var receiptFixture = new ProviderReceiptFixture(() => receiptAttempt, receiptScenario);
         void WithdrawAuthorization() => File.WriteAllText(Path.Combine(root, authorization.Path), "{}");
         void WithdrawLiveAdmission() => File.WriteAllText(Path.Combine(root, liveAdmission.Path), "{}");
         var verification = new HostExecutionContext.ReferenceVerification(growthCap ? new FileInfo(sourcePath).Length : PcmWave.MaximumBytes, file =>
@@ -329,7 +334,7 @@ internal static class Audio2FaceOfflineGuardianFixture
                 if (mode == "initial-eof-withdrawal" && initialEof != 0 && file == Path.GetFullPath(installationRef.Path, root))
                     genericReadsAfterWaveEof++;
                 if (!observeMetadataGrowth || metadataGrowth.Item1 is not { } selected || file != Path.GetFullPath(selected.Path, root))
-                    return File.OpenRead(file);
+                    return receiptFixture.Open(file);
                 return new ObservedReference(file, share: FileShare.ReadWrite, eof: () =>
                     {
                         if (++metadataEof != 3) return;
@@ -520,7 +525,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         const string attempt = State + "/attempt", result = attempt + "/result.bin";
         var input = new SpeechNativeInput(attempt, installation, installationRef, terms, source, authorization, map, mapping,
             clock, new Tick(0), new Tick(2), 1);
-        if (mode is "public-speech-reservation" or "public-speech-reservation-mutated")
+        if (mode == "public-speech-reservation" || mode.StartsWith(reservationPrefix, StringComparison.Ordinal))
         {
             var mutate = mode == "public-speech-reservation-mutated";
             var claims = workspace.Resolve("media/model-to-performance/audio2face/" + source.Sha256);
@@ -530,6 +535,7 @@ internal static class Audio2FaceOfflineGuardianFixture
             {
                 await reserve(token);
                 attemptRoot = workspace.ResolveWrite(speechInput.Attempt);
+                receiptAttempt = attemptRoot;
                 Directory.CreateDirectory(attemptRoot);
                 var claim = Directory.GetFiles(claims, "claim-*.json").Single();
                 originalClaim = Identity(Path.GetRelativePath(root, claim).Replace('\\', '/'));
@@ -555,6 +561,21 @@ internal static class Audio2FaceOfflineGuardianFixture
                     && !File.Exists(Path.Combine(attemptRoot, "receipt.json")),
                     "speech refuses a changed post-reservation claim after worker completion and preserves the charged attempt");
             }
+            else if (receiptScenario is ProviderReceiptFixture.Incomplete or ProviderReceiptFixture.UnavailableClaim)
+            {
+                var refused = false;
+                try { _ = await service.Execute("speech", request.Path, safety.Token); }
+                catch (InvalidOperationException error) when (receiptScenario == ProviderReceiptFixture.Incomplete
+                    && error.Message.Contains("Performance input byte budget exceeded", StringComparison.Ordinal)) { refused = true; }
+                catch (IOException error) when (receiptScenario == ProviderReceiptFixture.UnavailableClaim
+                    && error.Message == ProviderReceiptFixture.ClaimFailure) { refused = true; }
+                check(refused && originalClaim is not null && attemptRoot is not null && receiptFixture.PendingReads == 1
+                    && receiptFixture.PublishedClaimReads == (receiptScenario == ProviderReceiptFixture.UnavailableClaim ? 1 : 0)
+                    && Directory.GetFiles(claims, "claim-*.json").Length == 1 && Identity(originalClaim.Path) == originalClaim
+                    && File.Exists(Path.Combine(attemptRoot, "receipt.pending.json"))
+                    && !File.Exists(Path.Combine(attemptRoot, "receipt.json")),
+                    "speech refuses an incomplete receipt or unavailable published reservation and retains the exact charged attempt: " + receiptScenario);
+            }
             else
             {
                 var output = await service.Execute("speech", request.Path, safety.Token);
@@ -563,7 +584,8 @@ internal static class Audio2FaceOfflineGuardianFixture
                 using var receipt = JsonDocument.Parse(File.ReadAllBytes(workspace.Resolve(evidence.Path)));
                 var retained = receipt.RootElement.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json);
                 check(originalClaim is not null && originalClaim == retained && Identity(originalClaim.Path) == retained
-                    && Identity(evidence.Path) == evidence && payload.RootElement.EnumerateObject().Count() == 5,
+                    && Identity(evidence.Path) == evidence && payload.RootElement.EnumerateObject().Count() == 5
+                    && receiptFixture.PendingReads == 1 && receiptFixture.PublishedReads == 1 && receiptFixture.PublishedClaimReads == 1,
                     "speech binds the original reservation inside the exact receipt and keeps the five-field host result");
             }
             return;

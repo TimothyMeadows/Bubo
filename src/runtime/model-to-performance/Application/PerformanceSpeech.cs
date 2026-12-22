@@ -34,11 +34,43 @@ public sealed partial class PerformanceService
             finalCallbackEnd = new Tick(projection.FinalCallbackEnd), projection.UnmappedNames, resampler = "centered-hann-sinc-v1",
             filterDelay = new Tick(0), timingQualification = "needs-reviewed-visible-event-measurement"
         });
-        admitted.VerifyPlaybackAuthority(cancellation);
-        _ = admitted.VerifyClaim();
-        var evidence = new FileIdentity(input.Attempt + "/receipt.json", provisional.Sha256);
-        File.Move(workspace.Resolve(provisional.Path), workspace.ResolveWrite(evidence.Path));
+        var evidence = PublishProviderReceipt(provisional, input.Attempt, () =>
+        {
+            admitted.VerifyPlaybackAuthority(cancellation);
+            _ = admitted.VerifyClaim();
+        }, cancellation);
         return new { operation = "speech", stage = "inferred-track", track, evidence, qualified = false };
+    }
+
+    FileIdentity PublishProviderReceipt(FileIdentity pending, string attempt, Action verifyAuthorityAndClaim,
+        CancellationToken cancellation)
+    {
+        const int maximumReceiptBytes = 2_097_152;
+        var published = new FileIdentity(attempt + "/receipt.json", pending.Sha256);
+        verifyAuthorityAndClaim();
+        _ = PerformanceJson.Load<JsonObject>(workspace, pending, maximumReceiptBytes, cancellation: cancellation);
+        File.Move(workspace.Resolve(pending.Path), workspace.ResolveWrite(published.Path));
+        try
+        {
+            verifyAuthorityAndClaim();
+            _ = PerformanceJson.Load<JsonObject>(workspace, published, maximumReceiptBytes, cancellation: cancellation);
+            return published;
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                // Only the exact receipt we wrote may return to staging. A conflicting
+                // file or a failure during retirement must keep the original error intact.
+                _ = PerformanceJson.Load<JsonObject>(workspace, published, maximumReceiptBytes);
+                File.Move(workspace.Resolve(published.Path), workspace.ResolveWrite(pending.Path));
+            }
+            catch (Exception retirement)
+            {
+                failure.Data["bubo-provider-receipt-retirement-failure"] = retirement.GetType().Name;
+            }
+            throw;
+        }
     }
 
     AdmittedSpeech AdmitSpeech(SpeechRequest selection, string requestId, CancellationToken cancellation,
