@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("test-performance-unreal.py").resolve()
@@ -97,31 +98,74 @@ class UnrealQualificationStaging(unittest.TestCase):
             with self.assertRaises((ValueError, TypeError)):
                 unreal.validate_routes(edited, *inputs)
 
+    def test_staged_source_inventory_rejects_unlisted_cpp(self):
+        project = self.root / "project"
+        expected = unreal.FIXTURE_FILES + tuple(f"Source/{unreal.NAME}/{name}" for name in unreal.RECEIVER_FILES)
+        for name in expected:
+            file = project / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(name.encode("ascii"))
+        identity = unreal.fixture_source_digest(project)
+        unexpected = project / "Source" / unreal.NAME / "Extra.cpp"
+        unexpected.write_text("// UBT discovers this file", encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "Unexpected staged Unreal Source inventory"):
+            unreal.fixture_source_digest(project)
+        unexpected.unlink()
+        self.assertEqual(unreal.fixture_source_digest(project), identity)
+        unexpected.parent.with_name("ExtraModule").mkdir()
+        with self.assertRaisesRegex(ValueError, "Unexpected staged Unreal Source inventory"):
+            unreal.fixture_source_digest(project)
+
+    def test_converter_and_reader_drift_before_receipt_are_rejected(self):
+        engines = self.root / "converter" / "engines"
+        for relative in unreal.CONVERTER_FILES.values():
+            file = engines.parent / relative
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"fixture source")
+        with patch.object(unreal, "ENGINES", engines):
+            identity = unreal.converter_digests()
+            for relative in unreal.CONVERTER_FILES.values():
+                with self.subTest(relative=relative):
+                    changed = engines.parent / relative
+                    with patch.object(unreal.staging, "run", side_effect=lambda *_: changed.write_bytes(b"mutated")):
+                        with self.assertRaisesRegex(ValueError, "converter or its GLB reader changed"):
+                            unreal.convert_package(self.root, "1" * 64, self.root / "curves", self.root / "log")
+                    with self.assertRaisesRegex(ValueError, "converter or its GLB reader changed"):
+                        unreal.verify_converter_digests(identity)
+                    changed.write_bytes(b"fixture source")
+                    unreal.verify_converter_digests(identity)
+
     def test_duplicate_json_is_rejected(self):
         file = self.root / "duplicate.json"
         file.write_text('{"a": 0, "a": 1}', encoding="ascii")
         with self.assertRaisesRegex(ValueError, "Duplicate JSON field"):
             unreal.strict_json(file)
 
-    def test_requires_fresh_named_native_result_with_observations(self):
-        basis = {"packageSha256": "1" * 64, "editorSha256": "9" * 64}
+    def editor_report(self):
+        basis = {"packageSha256": "1" * 64, "editorSha256": "9" * 64,
+                 "root": "Root", "hand": "HandR", "prop": "Hammer"}
         nonce = "a" * 32
         observed = {
             "sourceImportVerified": True, "twoActors": True, "sectionDeltas": True,
-            "bodyPreserved": True, "unbound": True, "leftPeak": 0.825, "rightPeak": 0.16,
-            "otherLeft": 0.075, "otherRight": 0, "leftMid": 0.45, "rightMid": 0.08,
-            "leftReset": 0.075, "rightReset": 0, "jawRadians": 0.3, "handMotionCm": 4.2,
+            "bodyPreserved": True, "unbound": True, "bodyPreservedAfterUnbind": True,
+            "leftPeak": 0.825, "rightPeak": 0.16, "otherLeft": 0.075, "otherRight": 0,
+            "leftMid": 0.45, "rightMid": 0.08, "leftReset": 0.075, "rightReset": 0,
+            "jawRadians": 0.3, "handMotionCm": 4.2, "propMotionCm": 4.2,
+            "propAttachmentPath": ["Hammer", "HandR"],
         }
         receipt = {"schemaVersion": "bubo-unreal-editor-qualification/v1", "nonce": nonce,
                    "basis": basis, "observations": observed}
-        automation = {"failed": 0, "notRun": 0,
-                      "tests": [{"fullTestPath": unreal.TEST_NAME, "state": "Success"}]}
+        automation = {
+            "succeeded": 1, "succeededWithWarnings": 0, "failed": 0, "notRun": 0, "inProcess": 0,
+            "tests": [{"fullTestPath": unreal.TEST_NAME, "state": "Success", "errors": 0, "warnings": 0,
+                       "entries": [{"event": {"type": "Info", "message": "fixture finished"}}]}],
+        }
+        return automation, receipt, basis, nonce
+
+    def test_requires_fresh_named_native_result_with_observations(self):
+        automation, receipt, basis, nonce = self.editor_report()
         unreal.verify_editor_report(automation, receipt, basis, nonce)
-        for edited in (automation | {"tests": []}, automation | {"failed": 1},
-                       automation | {"notRun": 1},
-                       automation | {"tests": [{"fullTestPath": "Other.Test", "state": "Success"}]}):
-            with self.assertRaisesRegex(ValueError, "did not complete successfully"):
-                unreal.verify_editor_report(edited, receipt, basis, nonce)
+        observed = receipt["observations"]
         for edited in (
             receipt | {"nonce": "b" * 32},
             receipt | {"basis": basis | {"editorSha256": "f" * 64}},
@@ -132,6 +176,56 @@ class UnrealQualificationStaging(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 unreal.verify_editor_report(automation, edited, basis, nonce)
+
+    def test_rejects_contradictory_unreal_automation_outcomes(self):
+        automation, receipt, basis, nonce = self.editor_report()
+        case = automation["tests"][0]
+        for mutation in (
+            {"tests": []}, {"failed": 1}, {"notRun": 1}, {"inProcess": 1},
+            {"failed": False}, {"notRun": "0"}, {"inProcess": 0.0},
+            {"succeeded": True}, {"succeeded": 0}, {"succeeded": 2}, {"succeededWithWarnings": 1},
+            {"tests": [case | {"fullTestPath": "Other.Test"}]},
+            {"tests": [case | {"state": "InProcess"}]},
+            {"tests": [case | {"errors": 1}]},
+            {"tests": [case | {"warnings": 1}]},
+            {"tests": [case | {"errors": False}]},
+        ):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "did not complete successfully"):
+                unreal.verify_editor_report(automation | mutation, receipt, basis, nonce)
+        missing = copy.deepcopy(automation)
+        del missing["inProcess"]
+        with self.assertRaisesRegex(ValueError, "did not complete successfully"):
+            unreal.verify_editor_report(missing, receipt, basis, nonce)
+        for events in (None, [{"event": {"type": "Error"}}], [{"event": {"type": "Warning"}}],
+                       [{"event": {"type": "Unknown"}}], [{"event": {}}], [{"type": "Error"}]):
+            modified = automation | {"tests": [case | {"entries": events}]}
+            with self.subTest(events=events), self.assertRaisesRegex(ValueError, "malformed events"):
+                unreal.verify_editor_report(modified, receipt, basis, nonce)
+
+    def test_requires_measured_prop_ownership_motion_and_teardown(self):
+        automation, receipt, basis, nonce = self.editor_report()
+        observed = receipt["observations"]
+        for mutation in (
+            {"propAttachmentPath": ["Hammer", "Spine"]}, {"propAttachmentPath": ["Helmet", "HandR"]},
+            {"propAttachmentPath": ["Hammer", "Root", "HandR"]}, {"propAttachmentPath": ["Hammer", "Hammer", "HandR"]},
+            {"propAttachmentPath": []}, {"propMotionCm": 0}, {"propMotionCm": True}, {"propMotionCm": float("inf")},
+            {"bodyPreservedAfterUnbind": False},
+        ):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                unreal.verify_editor_report(automation, receipt | {"observations": observed | mutation}, basis, nonce)
+
+    def test_windows_editor_uses_quoted_unreal_parameter_values(self):
+        editor = r"C:\UE 5.6\Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
+        project = r"C:\Synthetic Actor\project.uproject"
+        report = r"C:\Synthetic Actor\test report"
+        digests = {"editorSha256": "a" * 64, "ubtSha256": "b" * 64}
+        command = unreal.editor_command(editor, project, report, "c" * 32, "d" * 64, digests)
+        self.assertTrue(command.startswith(f'"{editor}" "{project}" '))
+        self.assertIn(f'-ExecCmds="Automation RunTests {unreal.TEST_NAME}"', command)
+        self.assertIn('-TestExit="Automation Test Queue Empty"', command)
+        self.assertIn(f'-ReportExportPath="{report}"', command)
+        with self.assertRaisesRegex(ValueError, "cannot be quoted"):
+            unreal.editor_command(editor, project, report + '"', "c" * 32, "d" * 64, digests)
 
     def test_prepares_existing_blender_package_without_native_evidence(self):
         selected = os.environ.get("BUBO_UNREAL_CPU_FIXTURE_PACKAGE")

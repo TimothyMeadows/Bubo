@@ -11,6 +11,7 @@ IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, BuboPerformanceFixture, "B
 #include "Dom/JsonObject.h"
 #include "EditorFramework/AssetImportData.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
@@ -137,6 +138,30 @@ namespace
     FTransform Pose(USkeletalMeshComponent* Mesh, FName BoneOrSocket)
     {
         return Mesh->GetSocketTransform(BoneOrSocket, RTS_Component);
+    }
+
+    TArray<TSharedPtr<FJsonValue>> PropAttachmentPath(const USkeletalMeshComponent* Mesh, FName Prop, FName Hand)
+    {
+        if (Prop == Hand)
+            return {};
+        const FReferenceSkeleton& Skeleton = Mesh->GetSkeletalMeshAsset()->GetRefSkeleton();
+        TArray<TSharedPtr<FJsonValue>> Path;
+        const USkeletalMeshSocket* Socket = Mesh->GetSocketByName(Prop);
+        int32 Bone = Skeleton.FindBoneIndex(Socket ? Socket->BoneName : Prop);
+        if (Socket)
+            Path.Add(MakeShared<FJsonValueString>(Socket->SocketName.ToString()));
+        while (Bone > 0 && Path.Num() < 128)
+        {
+            const FName Name = Skeleton.GetBoneName(Bone);
+            Path.Add(MakeShared<FJsonValueString>(Name.ToString()));
+            if (Name == Hand)
+                return Path;
+            const int32 Parent = Skeleton.GetParentIndex(Bone);
+            if (Parent >= Bone)
+                return {};
+            Bone = Parent;
+        }
+        return {};
     }
 
     bool ReadWeights(USkeletalMeshComponent* Mesh, TConstArrayView<FBuboPerformanceFaceRoute> Routes,
@@ -270,10 +295,15 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
     ON_SCOPE_EXIT { World->DestroyWorld(false); };
     const FFixtureActor First = SpawnFixtureActor(World, Imported);
     const FFixtureActor Other = SpawnFixtureActor(World, Imported);
-    if (!First.Driver || !Other.Driver || First.Actor == Other.Actor ||
-        (!First.Mesh->DoesSocketExist(Prop) && First.Mesh->GetBoneIndex(Prop) == INDEX_NONE))
+    if (!First.Driver || !Other.Driver || First.Actor == Other.Actor)
     {
-        AddError(TEXT("The reviewed prop attachment or independent actor instance is absent."));
+        AddError(TEXT("An independent actor instance is absent."));
+        return false;
+    }
+    const auto Attachment = PropAttachmentPath(First.Mesh, Prop, Hand);
+    if (Attachment.IsEmpty() || First.Mesh->GetSocketByName(Root) || First.Mesh->GetSocketByName(Hand))
+    {
+        AddError(TEXT("The imported prop must attach below the reviewed hand, with unambiguous root and hand bones."));
         return false;
     }
 
@@ -296,6 +326,7 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
     First.Mesh->TickAnimation(0, false);
     First.Mesh->RefreshBoneTransforms(nullptr);
     const FTransform HandStart = Pose(First.Mesh, Hand);
+    const FTransform PropStart = Pose(First.Mesh, Prop);
     First.Mesh->SetPosition(Idle->GetPlayLength() * 0.5f, false);
     First.Mesh->TickAnimation(0, false);
     First.Mesh->RefreshBoneTransforms(nullptr);
@@ -303,11 +334,18 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
     const FTransform HeldRoot = Pose(First.Mesh, Root);
     const FTransform HeldProp = Pose(First.Mesh, Prop);
     const double HandMotion = FVector::Distance(HandStart.GetLocation(), HeldHand.GetLocation());
-    if (!FMath::IsFinite(HandMotion) || HandMotion <= 0.01 || HandMotion >= 5000)
+    const double PropMotion = FVector::Distance(PropStart.GetLocation(), HeldProp.GetLocation());
+    if (!FMath::IsFinite(HandMotion) || HandMotion <= 0.01 || HandMotion >= 5000 ||
+        !FMath::IsFinite(PropMotion) || PropMotion <= 0.01 || PropMotion >= 5000)
     {
-        AddError(TEXT("The glTF body animation did not animate the protected hand."));
+        AddError(TEXT("The glTF body animation did not move the protected hand and its prop."));
         return false;
     }
+    auto HeldBodyIsStable = [&]()
+    {
+        return HeldRoot.Equals(Pose(First.Mesh, Root), 0.001) && HeldHand.Equals(Pose(First.Mesh, Hand), 0.001)
+            && HeldProp.Equals(Pose(First.Mesh, Prop), 0.001);
+    };
 
     double LeftPeak = 0, RightPeak = 0, OtherLeft = 0, OtherRight = 0, LeftMid = 0, RightMid = 0;
     FRotator Rotation;
@@ -326,8 +364,7 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
     if (!FMath::IsNearlyEqual(JawAngle, 0.3, 0.001) || !(Vector - JawAxis * Projection).IsNearlyZero(0.001) ||
         !First.Driver->ApplyAtSample(12000) || !ReadWeights(First.Mesh, Routes, 0.45, 0.08, LeftMid, RightMid) ||
         First.Driver->ApplyAtSample(-1) || First.Driver->ApplyAtSample(48001) ||
-        !HeldRoot.Equals(Pose(First.Mesh, Root), 0.001) || !HeldHand.Equals(Pose(First.Mesh, Hand), 0.001) ||
-        !HeldProp.Equals(Pose(First.Mesh, Prop), 0.001))
+        !HeldBodyIsStable())
     {
         AddError(TEXT("The signed jaw, sampled weights or protected body transforms changed unexpectedly."));
         return false;
@@ -338,16 +375,16 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
     double LeftReset = 0, RightReset = 0;
     if (!ReadWeights(First.Mesh, Routes, 0.075, 0, LeftReset, RightReset) ||
         First.Driver->ApplyAtSample(0) || First.Driver->GetFaceBoneRotation(Jaw.ImportedTarget, Rotation) ||
-        !Other.Driver->ApplyAtSample(24000))
+        !Other.Driver->ApplyAtSample(24000) || !HeldBodyIsStable())
     {
-        AddError(TEXT("Actor teardown did not preserve neutral pose and independent playback."));
+        AddError(TEXT("Actor teardown changed the protected body, neutral pose or independent playback."));
         return false;
     }
     Other.Driver->Unbind();
 
     const auto Observations = MakeShared<FJsonObject>();
     for (const TCHAR* Key : {TEXT("sourceImportVerified"), TEXT("twoActors"), TEXT("sectionDeltas"),
-                            TEXT("bodyPreserved"), TEXT("unbound")})
+                            TEXT("bodyPreserved"), TEXT("unbound"), TEXT("bodyPreservedAfterUnbind")})
         Observations->SetBoolField(Key, true);
     Observations->SetNumberField(TEXT("leftPeak"), LeftPeak);
     Observations->SetNumberField(TEXT("rightPeak"), RightPeak);
@@ -359,6 +396,8 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
     Observations->SetNumberField(TEXT("rightReset"), RightReset);
     Observations->SetNumberField(TEXT("jawRadians"), JawAngle);
     Observations->SetNumberField(TEXT("handMotionCm"), HandMotion);
+    Observations->SetNumberField(TEXT("propMotionCm"), PropMotion);
+    Observations->SetArrayField(TEXT("propAttachmentPath"), Attachment);
     Basis->SetStringField(TEXT("editorSha256"), EditorDigest);
     Basis->SetStringField(TEXT("ubtSha256"), UbtDigest);
     const auto Report = MakeShared<FJsonObject>();

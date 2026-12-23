@@ -33,6 +33,8 @@ FIXTURE_FILES = (
     "Source/BuboPerformanceFixture/ImportedActor.cpp",
 )
 RECEIVER_FILES = ("BuboPerformanceFaceComponent.h", "BuboPerformanceFaceComponent.cpp")
+CONVERTER_FILES = {"converterSha256": "engines/export-native-curves.py",
+                   "converterSupportSha256": "blender/performance_glb.py"}
 EXPECTED_ROUTES = {
     ("blink.left", 10, "SmithFace", "BlinkLeft", 0, 0),
     ("blink.left", 10, "SmithFace", "BlinkLeft", 1, 0),
@@ -215,9 +217,39 @@ def get_tool_paths(engine, expected_version):
     return editor, ubt
 
 
+def fixed_file_digest(path):
+    path = staging.checked_path(path)
+    info = path.stat()
+    require(info.st_nlink == 1 and 0 < info.st_size <= 256 * 1024, f"Linked or oversized fixture file: {path}")
+    return inventory_entry(path, path.name, info)["sha256"]
+
+
 def fixture_source_digest(project):
     paths = FIXTURE_FILES + tuple(f"Source/{NAME}/{name}" for name in RECEIVER_FILES)
-    return sha(canonical({path: staging.digest(staging.checked_path(project / path)) for path in paths}))
+    source = staging.checked_path(project / "Source", directory=True)
+    module = staging.checked_path(source / NAME, directory=True)
+    require({p.name for p in source.iterdir()} == {NAME, f"{NAME}Editor.Target.cs"}
+            and {p.name for p in module.iterdir()} == {Path(p).name for p in paths if Path(p).parent.name == NAME},
+            "Unexpected staged Unreal Source inventory.")
+    return sha(canonical({path: fixed_file_digest(project / path) for path in paths}))
+
+
+def converter_digests():
+    return {key: fixed_file_digest(ENGINES.parent / path) for key, path in CONVERTER_FILES.items()}
+
+
+def verify_converter_digests(basis):
+    require(converter_digests() == {key: basis[key] for key in CONVERTER_FILES},
+            "The shared native converter or its GLB reader changed during qualification.")
+
+
+def convert_package(package, expected, curves, log):
+    identity = converter_digests()
+    converter = ENGINES.parent / CONVERTER_FILES["converterSha256"]
+    staging.run([sys.executable, "-I", "-B", str(converter), "--package", str(package),
+                 "--package-sha256", expected, "--output", str(curves)], ROOT, log, 60)
+    verify_converter_digests(identity)
+    return identity
 
 
 def stage_inputs(args, output):
@@ -233,10 +265,7 @@ def stage_inputs(args, output):
     inputs = project / INPUTS
     inputs.mkdir()
     curves = inputs / "curves.json"
-    converter = ENGINES / "export-native-curves.py"
-    staging.run([sys.executable, "-B", str(converter), "--package", str(package),
-                 "--package-sha256", args.package_sha256, "--output", str(curves)],
-                ROOT, output / "converter.log", 60)
+    conversion_source = convert_package(package, args.package_sha256, curves, output / "converter.log")
     converted = strict_json(curves, 8 * 1024 * 1024)
     require(converted["schemaVersion"] == "hephaera-performance-native-curves/v1"
             and converted["packageSha256"] == args.package_sha256,
@@ -256,7 +285,7 @@ def stage_inputs(args, output):
         "packageSha256": args.package_sha256,
         "contentSha256": args.content_sha256,
         "fixtureSourceSha256": fixture_source_digest(project),
-        "converterSha256": staging.digest(converter),
+        **conversion_source,
         "routesSha256": args.routes_sha256,
         "curvesSha256": staging.digest(curves),
         "glbSha256": glb_hash,
@@ -264,6 +293,9 @@ def stage_inputs(args, output):
         "clip": converted["clip"],
         "mesh": receipt["mesh"],
         "body": receipt["body"],
+        "root": receipt["root"],
+        "hand": receipt["hand"],
+        "prop": receipt["prop"],
     }
     staging.write_json(inputs / "basis.json", basis)
     return project, basis, content
@@ -273,26 +305,57 @@ def close_number(value, expected, tolerance=0.001):
     return (type(value) in (int, float) and math.isfinite(value) and abs(value - expected) <= tolerance)
 
 
+def counters_match(report, expected):
+    return all(type(report.get(key)) is int and report[key] == value for key, value in expected.items())
+
+
 def verify_editor_report(automation, native, basis, nonce):
     cases = automation.get("tests")
-    require(type(cases) is list and len(cases) == 1 and isinstance(cases[0], dict)
+    require(type(cases) is list and len(cases) == 1 and type(cases[0]) is dict
             and cases[0].get("fullTestPath") == TEST_NAME and cases[0].get("state") == "Success"
-            and automation.get("failed") == 0 and automation.get("notRun") == 0,
+            and counters_match(automation, {"succeeded": 1, "succeededWithWarnings": 0,
+                                            "failed": 0, "notRun": 0, "inProcess": 0})
+            and counters_match(cases[0], {"errors": 0, "warnings": 0}),
             "The named Unreal automation test did not complete successfully.")
+    entries = cases[0].get("entries")
+    require(type(entries) is list and all(type(entry) is dict and type(entry.get("event")) is dict
+                                         and entry["event"].get("type") == "Info" for entry in entries),
+            "The Unreal automation report contains malformed events, warnings or errors.")
     require(native.get("schemaVersion") == "bubo-unreal-editor-qualification/v1" and native.get("nonce") == nonce
             and native.get("basis") == basis, "Unreal observation belongs to a different launch or source.")
     measures = native.get("observations")
     require(isinstance(measures, dict)
             and all(measures.get(key) is True for key in
-                    ("sourceImportVerified", "twoActors", "sectionDeltas", "bodyPreserved", "unbound")),
+                    ("sourceImportVerified", "twoActors", "sectionDeltas", "bodyPreserved",
+                     "unbound", "bodyPreservedAfterUnbind")),
             "Missing Unreal imported actor observations.")
     for key, expected in {"leftPeak": 0.825, "rightPeak": 0.16, "otherLeft": 0.075, "otherRight": 0.0,
                           "leftMid": 0.45, "rightMid": 0.08, "leftReset": 0.075, "rightReset": 0.0,
                           "jawRadians": 0.3}.items():
         require(close_number(measures.get(key), expected), f"Unexpected Unreal measurement: {key}")
-    hand = measures.get("handMotionCm")
-    require(type(hand) in (int, float) and math.isfinite(hand) and 0.01 < hand < 5000,
-            "The imported body animation did not move the hand.")
+    path = measures.get("propAttachmentPath")
+    require(type(path) is list and 2 <= len(path) <= 128
+            and all(type(name) is str and SAFE_NAME.fullmatch(name) for name in path),
+            "The imported prop has no measured attachment path.")
+    identities = [name.lower() for name in path]
+    require(identities[0] == basis["prop"].lower() and identities[-1] == basis["hand"].lower()
+            and basis["root"].lower() not in identities and len(set(identities)) == len(identities),
+            "The imported prop attachment does not descend from the reviewed hand.")
+    for key in ("handMotionCm", "propMotionCm"):
+        motion = measures.get(key)
+        require(type(motion) in (int, float) and math.isfinite(motion) and 0.01 < motion < 5000,
+                f"The imported body animation did not produce bounded movement for {key}.")
+
+
+def editor_command(editor, descriptor, report, nonce, basis_hash, engine_hashes):
+    require(not any(char in str(report) for char in '\"\r\n'), "The report path cannot be quoted for Unreal.")
+    prefix = subprocess.list2cmdline([str(editor), str(descriptor), "-unattended", "-nosplash", "-NoSound", "-NullRHI",
+                                      "-nop4", "-stdout", "-FullStdOutLogOutput", "-ddc=noshared"])
+    # Unreal parses quoted parameter values from the raw Windows command line.
+    flags = [f'-ExecCmds="Automation RunTests {TEST_NAME}"', '-TestExit="Automation Test Queue Empty"',
+             f'-ReportExportPath="{report}"', f"-BuboNonce={nonce}", f"-BuboBasisSha256={basis_hash}",
+             f"-BuboEditorSha256={engine_hashes['editorSha256']}", f"-BuboUbtSha256={engine_hashes['ubtSha256']}"]
+    return " ".join([prefix, *flags])
 
 
 def execute_editor(args, output, project, basis, content, editor, ubt):
@@ -303,28 +366,29 @@ def execute_editor(args, output, project, basis, content, editor, ubt):
     basis = basis | engine_hashes
     nonce = secrets.token_hex(16)
     budget = args.timeout
+    verify_converter_digests(basis)
+    require(basis["fixtureSourceSha256"] == fixture_source_digest(project),
+            "Staged Unreal Source changed before build.")
     staging.run([str(ubt), NAME + "Editor", "Win64", "Development",
                  f"-Project={descriptor}", "-NoHotReloadFromIDE", "-NoUBTMakefiles", "-WaitMutex"],
                 project, output / "build.log", budget)
     require(content == inspect_content(project / "Content")
-            and basis["fixtureSourceSha256"] == fixture_source_digest(project) and input_hashes == {p.name: staging.digest(staging.checked_path(p)) for p in inputs.iterdir()},
+            and basis["fixtureSourceSha256"] == fixture_source_digest(project)
+            and input_hashes == {p.name: staging.digest(staging.checked_path(p)) for p in inputs.iterdir()},
             "The Unreal build changed fixture inputs.")
     report = output / "automation"
     report.mkdir()
-    staging.run([str(editor), str(descriptor), "-unattended", "-nosplash", "-NoSound", "-NullRHI",
-                 "-nop4", "-stdout", "-FullStdOutLogOutput", "-ddc=noshared",
-                 f"-ExecCmds=Automation RunTests {TEST_NAME}", "-TestExit=Automation Test Queue Empty",
-                 f"-ReportExportPath={report}", f"-BuboNonce={nonce}",
-                 f"-BuboBasisSha256={input_hashes['basis.json']}", f"-BuboEditorSha256={engine_hashes['editorSha256']}",
-                 f"-BuboUbtSha256={engine_hashes['ubtSha256']}"],
+    staging.run(editor_command(editor, descriptor, report, nonce, input_hashes["basis.json"], engine_hashes),
                 project, output / "editor.log", budget)
     strict_basis = strict_json(inputs / "basis.json") | engine_hashes
     require(strict_basis == basis and content == inspect_content(project / "Content")
-            and basis["fixtureSourceSha256"] == fixture_source_digest(project) and input_hashes == {p.name: staging.digest(staging.checked_path(p)) for p in inputs.iterdir()}
+            and basis["fixtureSourceSha256"] == fixture_source_digest(project)
+            and input_hashes == {p.name: staging.digest(staging.checked_path(p)) for p in inputs.iterdir()}
             and engine_hashes == {"editorSha256": staging.digest(editor), "ubtSha256": staging.digest(ubt)},
             "Unreal qualification inputs or tools changed during execution.")
     native = strict_json(project / "Saved/BuboPerformanceObservation.json", 65_536)
     verify_editor_report(strict_json(report / "index.json"), native, basis, nonce)
+    verify_converter_digests(basis)
     staging.write_json(output / "qualification.json", native)
 
 
