@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import re
 import sys
+from typing import NamedTuple
 
 
 SCHEMA = "bubo-performance-timed-visemes/v1"
@@ -14,6 +15,10 @@ MAX_VISEMES = 512
 MAX_KEYS = 600_000
 SEMANTIC_ID = re.compile(r"(?=.{1,64}\Z)[a-z][a-z0-9]*(?:[-._][a-z0-9]+)*")
 SAMPLE = re.compile(r"0|[1-9][0-9]{0,12}")
+
+
+class DecimalToken(NamedTuple):
+    text: str
 
 
 def unique_properties(pairs):
@@ -35,13 +40,6 @@ def bounded_integer(value):
     return int(value)
 
 
-def exact_decimal(value):
-    try:
-        return Decimal(value)
-    except InvalidOperation:
-        raise ValueError("The input contains an unsupported JSON decimal.") from None
-
-
 def fields(value, keys, label):
     if not isinstance(value, dict) or value.keys() != keys:
         raise ValueError(f"{label} requires exactly {', '.join(sorted(keys))}.")
@@ -60,9 +58,11 @@ def control_map(value, label, minimum):
     for channel, weight in value.items():
         if not SEMANTIC_ID.fullmatch(channel):
             raise ValueError(f"{label} has an invalid semantic channel ID.")
-        if type(weight) not in (float, int, Decimal) or not -1 <= weight <= 1:
+        if isinstance(weight, DecimalToken):
+            weight = float(weight.text)
+        if type(weight) not in (float, int) or not -1 <= weight <= 1:
             raise ValueError(f"{label} requires finite control values between -1 and 1.")
-        controls[channel] = float(weight) if isinstance(weight, Decimal) else weight
+        controls[channel] = weight
     return controls
 
 
@@ -74,6 +74,11 @@ def compile_track(document):
     clock = document["clock"]
     fields(clock, {"rate", "length"}, "Clock")
     declared_rate = clock["rate"]
+    if isinstance(declared_rate, DecimalToken):
+        try:
+            declared_rate = Decimal(declared_rate.text)
+        except InvalidOperation:
+            raise ValueError("Clock rate is outside the supported integer range.") from None
     if (type(declared_rate) not in (int, Decimal) or not 1 <= declared_rate <= 1_000_000_000
             or declared_rate != int(declared_rate)):
         raise ValueError("Clock rate must be an integer from 1 to 1000000000 samples per second.")
@@ -140,7 +145,7 @@ def main():
             raise ValueError("The cue sheet exceeds the 4 MiB input limit.")
         document = json.loads(
             raw.decode("utf-8"), object_pairs_hook=unique_properties,
-            parse_constant=bad_constant, parse_int=bounded_integer, parse_float=exact_decimal,
+            parse_constant=bad_constant, parse_int=bounded_integer, parse_float=DecimalToken,
         )
         track = compile_track(document)
         serialized = json.dumps(track, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)

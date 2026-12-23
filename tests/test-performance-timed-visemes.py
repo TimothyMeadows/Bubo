@@ -113,6 +113,14 @@ class TimedVisemes(unittest.TestCase):
         self.assertEqual((fractional.returncode, fractional.stdout), (2, b""))
         self.assertIn(b"Clock rate", fractional.stderr)
 
+    def test_control_weights_keep_previous_float_conversion(self):
+        raw = json.dumps(cue_sheet()).encode()
+        original = b'"lip-seal": 0.1'
+        expected = run(raw.replace(original, b'"lip-seal": 0.0'))
+        tiny = run(raw.replace(original, b'"lip-seal": 1e-9999999999999999999'))
+        self.assertEqual(expected.returncode, 0)
+        self.assertEqual((tiny.returncode, tiny.stdout), (0, expected.stdout))
+
 
 if __name__ == "__main__":
     unittest.main()
