@@ -63,7 +63,9 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["morphGeometry"] = "bubo-performance-morph-geometry/v1",
             ["audio2FaceLiveOpen"] = Audio2FaceLiveSchema, ["audio2FaceLiveAdmission"] = Audio2FaceLiveAdmissionSchema,
             ["audio2EmotionInstallation"] = "bubo-audio2emotion-installation/v1",
-            ["audio2EmotionTerms"] = "bubo-audio2emotion-terms/v1"
+            ["audio2EmotionTerms"] = "bubo-audio2emotion-terms/v1",
+            ["providerBundle"] = ProviderBundle.Schema, ["providerBundleTerms"] = BundleTermsSchema,
+            ["providerBundleAuthorization"] = BundleAuthorizationSchema
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
         ["contactProbeKinds"] = new JsonArray(ContactTiming.LipContactKind, "deformation", "tooth-clearance", ContactTiming.LipToothContactKind),
@@ -77,6 +79,11 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         {
             ["operation"] = "provision", ["mode"] = "verify-existing-local", ["canDownload"] = false,
             ["canInstall"] = false, ["permitsInference"] = false
+        },
+        ["providerBundleProvision"] = new JsonObject
+        {
+            ["operation"] = "provision", ["mode"] = BundleProvisionMode, ["canDownload"] = false,
+            ["canInstall"] = PerformanceDirectoryMove.NativePlatformSupported, ["permitsInference"] = false
         },
         ["phaserAtlasBake"] = new JsonObject
         {
@@ -173,6 +180,8 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
         PerformanceRequests.Validate(request.Value, operation);
         var data = operation switch
         {
+            "setup" or "provision" when request.Value.BundleProvision is not null =>
+                ProvisionBundle(request.Value, request.Identity, execute, cancellation),
             "setup" or "provision" when request.Value.Registration is not null =>
                 RegisterInstallation(request.Value, request.Identity, execute, cancellation),
             "doctor" or "setup" => Diagnostics(operation),

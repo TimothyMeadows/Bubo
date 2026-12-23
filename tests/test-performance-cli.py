@@ -154,6 +154,12 @@ def main():
             return
         assert invoke("setup")["provisioning"] is False
         assert capability["performance"]["providerRegistration"]["mode"] == "verify-existing-local"
+        bundle_capability = capability["performance"]["providerBundleProvision"]
+        assert versions["providerBundle"] == "bubo-performance-provider-bundle/v1"
+        assert bundle_capability["mode"] == "materialize-local-bundle" and bundle_capability["operation"] == "provision"
+        assert not bundle_capability["canDownload"] and not bundle_capability["permitsInference"]
+        if bundle_capability["canInstall"]:
+            provider_bundle_fixture(project, context, references, policy, admit, save, ref, invoke, validator)
         invoke("provision", expected="operation-inapplicable fields")
         invoke("provision", extra=("--execute",), expected="operation-inapplicable fields")
         invoke("setup", extra=("--execute",), expected="Unknown or inapplicable option")
@@ -329,6 +335,108 @@ def gnm_producer_admission(project, context, policy, clock, admit, save, invoke)
         print("PASS: protected GNM CLI rejects explicit null registration notices and mapper or channel-order substitutions.")
     finally:
         context.update(original_context)
+
+
+
+def provider_bundle_fixture(project, context, references, policy, admit, save, ref, invoke, validator):
+    original_context, original_refs = context.copy(), references.copy()
+    source = "bundle-payload"
+    store = ".hephaera/.cache/tools/model-to-performance"
+    destination = store + "/gnm-head/win-x64/v1-fixture"
+    notice, payload = b"Synthetic fixture notice.\n", b"Test-only payload, never loaded or executed."
+    files = [
+        {"path": "notices/fixture.txt", "sha256": hashlib.sha256(notice).hexdigest(), "bytes": len(notice)},
+        {"path": "bin/fixture", "sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload), "executable": True},
+    ]
+    manifest = {"schemaVersion": "bubo-performance-provider-bundle/v1", "backend": "gnm-head", "target": "win-x64",
+                "version": "v1-fixture", "sourceRevision": "c665e65c75c016c48e118fa160d2d3db5fcf3de4",
+                "modelRevision": "synthetic-fixture", "modelId": "fixture", "sourceRoot": source,
+                "environment": {"abi": "test only", "toolchain": "fixture", "dependencies": [{"id": "fixture", "version": "1"}],
+                                "buildSettings": ["inert metadata"], "cacheLayout": "offline-fixture"},
+                "notices": [files[0]["path"]], "files": files}
+    bundle = admit(save("inputs/provider-bundle.json", manifest))
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    terms_document = {"schemaVersion": "bubo-performance-provider-bundle-terms/v1", "task": "fixture",
+                      "bundle": bundle, "notices": [{"path": files[0]["path"], "sha256": files[0]["sha256"]}],
+                      "accepted": True, "expiresAt": expiry}
+    terms = admit(save("inputs/provider-bundle-terms.json", terms_document), "rights")
+    evidence = admit(save("inputs/provider-bundle-evidence.json", {"fixture": "no vendor terms or asset"}), "rights")
+    authorized = {"schemaVersion": "bubo-performance-provider-bundle-authorization/v1", "task": "fixture",
+                  "purpose": "materialize-local-bundle", "bundle": bundle, "terms": terms, "destination": destination,
+                  "authorized": True, "expiresAt": expiry, "evidence": evidence}
+    authorization = admit(save("inputs/provider-bundle-authority.json", authorized), "rights")
+    selected = {"bundle": bundle, "authorization": authorization}
+    if validator:
+        for document in (manifest, terms_document, authorized,
+                         {"schemaVersion": "bubo-performance-request/v1", "requestId": "fixture",
+                          "operation": "provision", "bundleProvision": selected}):
+            validator.validate(document)
+    roots = {**context["roots"], "mediaState": ".hephaera/.cache/local-media/shared-state", "tools": [store]}
+    context.update(roots=roots, policy={**context["policy"], "pipeline": "LOCAL", "media": policy})
+    try:
+        plan = invoke("setup", bundleProvision={"bundle": bundle})
+        assert plan["stage"] == "bundle-plan" and plan["mode"] == "materialize-local-bundle"
+        assert plan["plan"]["fileCount"] == 2 and plan["plan"]["installBytes"] == len(notice) + len(payload)
+        assert plan["plan"]["downloadBytes"] == 0 and plan["plan"]["toolRoot"] == destination + "/payload"
+        assert not (project / source).exists() and not (project / store).exists()
+        invoke("provision", bundleProvision=selected, extra=("--execute",), expected="protected setup authority")
+        invoke("setup", bundleProvision=selected, registration={"backend": "gnm-head", "installation": bundle, "terms": terms},
+               expected="operation-inapplicable fields")
+        context["permissions"] = {**context["permissions"], "provisioning": True}
+        context["roots"] = {**roots, "inputs": [*roots["inputs"], source]}
+        denied = admit(save("inputs/provider-bundle-denied.json", {**authorized, "authorized": False}), "rights")
+        invoke("provision", bundleProvision={**selected, "authorization": denied}, extra=("--execute",),
+               expected="must be current")
+        empty_path = "inputs/provider-bundle-empty-evidence.txt"
+        (project / empty_path).write_bytes(b"")
+        empty = admit(ref(empty_path), "rights")
+        empty_grant = admit(save("inputs/provider-bundle-empty-authority.json", {**authorized, "evidence": empty}), "rights")
+        invoke("provision", bundleProvision={**selected, "authorization": empty_grant}, extra=("--execute",),
+               expected="outside its verified byte bounds")
+        context["roots"] = {**roots, "outputs": [source]}
+        invoke("provision", bundleProvision=selected, extra=("--execute",), expected="input-only root")
+        context["roots"] = {**roots, "inputs": [*roots["inputs"], source]}
+        for item, content in zip(files, (notice, b"changed payload")):
+            file = project / source / item["path"]
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(content)
+        invoke("provision", bundleProvision=selected, extra=("--execute",), expected="exact inventory")
+        assert not (project / destination).exists()
+        (project / source / files[1]["path"]).write_bytes(payload)
+        (project / destination).mkdir()
+        invoke("provision", bundleProvision=selected, extra=("--execute",), expected="without a matching installation receipt")
+        assert not list((project / destination).iterdir())
+        (project / destination).rmdir()
+        done = invoke("provision", bundleProvision=selected, extra=("--execute",))
+        assert done["stage"] == "installation-materialized" and done["plan"] == plan["plan"]
+        assert done["receipt"] == ref(destination + "/receipt.json")
+        contents = json.loads((project / done["receipt"]["path"]).read_bytes())
+        assert contents["plan"] == done["plan"] and contents["authorization"] == authorization and contents["terms"] == terms
+        assert contents["materialized"] is True and not any(contents[key] for key in ("registered", "smokeTested", "qualified"))
+        assert {part.name for part in (project / destination).iterdir()} == {"receipt.json", "payload"}
+        for item in files:
+            assert ref(destination + "/payload/" + item["path"])["sha256"] == item["sha256"]
+        if os.name != "nt":
+            assert (project / destination / "payload/bin/fixture").stat().st_mode & 0o777 == 0o700
+        assert invoke("provision", bundleProvision=selected, extra=("--execute",)) == done
+        receipt_file = project / done["receipt"]["path"]
+        original = receipt_file.read_bytes()
+        receipt_file.write_bytes(original + b" ")
+        invoke("provision", bundleProvision=selected, extra=("--execute",), expected="different installation receipt")
+        receipt_file.write_bytes(original)
+        extra = project / destination / "unexpected.txt"
+        extra.write_bytes(b"not part of the installed version")
+        invoke("provision", bundleProvision=selected, extra=("--execute",), expected="unexpected version-directory inventory")
+        extra.unlink()
+        (project / destination / "payload/bin/fixture").write_bytes(b"mutated installed bytes")
+        invoke("provision", bundleProvision=selected, extra=("--execute",), expected="exact inventory")
+        assert (project / source / files[1]["path"]).read_bytes() == payload
+        print("PASS: protected provider bundle plan, authority, digest verification, atomic version and exact replay.")
+    finally:
+        context.clear()
+        context.update(original_context)
+        references.clear()
+        references.update(original_refs)
 
 
 def residual_fixture(project, output, fingerprint, admit, save, invoke, *, source=None, blender=None, rig_grant=None, validator=None):

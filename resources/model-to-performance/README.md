@@ -16,7 +16,7 @@ The host registers the request and each source identity in an art context with t
 | Operation | Input and result |
 | --- | --- |
 | `doctor`, `setup` | Report available operations and prerequisites. `setup` with a provider selection checks an existing local inventory. Both operations are read-only. |
-| `provision` | Check an existing local provider inventory. With `--execute` and protected provisioning authority, record the verification in private task state. See [provider registration](../../docs/PERFORMANCE_PROVIDER_REGISTRATION.md). |
+| `provision` | Plan or materialize an authorized, versioned local provider bundle, or verify and record an existing installation. Execute requires protected provisioning authority. See [provider registration](../../docs/PERFORMANCE_PROVIDER_REGISTRATION.md). |
 | `move-directory` | Host-internal atomic no-replacement move for a performance publication or its recovery. Requires exact physical directory identity, scoped write permission, and explicit promotion authority. |
 | `init` | Register a recipe at a fresh task, asset, and version. A revision can retain its previous manifest. |
 | `inspect`, `status` | Show declared channel coverage and current stage identities. |
