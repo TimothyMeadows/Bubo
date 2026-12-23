@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.ComponentModel;
 using System.Buffers.Binary;
 using Bubo.Performance.Application;
 using Bubo.Performance.Domain;
@@ -15,6 +16,7 @@ static class Audio2FacePacketCaptureFixtures
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-packets-");
         try
         {
+            if (OperatingSystem.IsWindows()) await VerifyWindowsSharing(root.FullName, check);
             VerifyOwnedWave(root.FullName, check);
             VerifyOfflineCallbackBoundaries(check);
             var shared = Directory.CreateDirectory(Path.Combine(root.FullName, "shared")).FullName;
@@ -383,6 +385,46 @@ static class Audio2FacePacketCaptureFixtures
             EndChecks++;
             return physical.ReadByte();
         }
+    }
+
+    static async Task VerifyWindowsSharing(string root, Action<bool, string> check)
+    {
+        var attempt = Directory.CreateDirectory(Path.Combine(root, "publication-sharing"));
+        var packets = Path.Combine(attempt.FullName, "packets");
+        var capture = new Audio2FacePacketCapture(packets);
+        Directory.CreateDirectory(packets);
+        var packet = Path.Combine(packets, "open.bin");
+        Task<byte[]?> read;
+        using (var publication = new FileStream(packet + ".pending", FileMode.CreateNew, FileAccess.Write,
+                   FileShare.Read | FileShare.Delete))
+        {
+            publication.WriteByte(7);
+            publication.Flush();
+            File.Move(packet + ".pending", packet);
+            using var stop = new CancellationTokenSource();
+            var canceled = capture.Read(Audio2FacePacketKind.Open, 0, stop.Token);
+            check(!canceled.IsCompleted, "a visible packet with a live writer waits for compatible Windows sharing");
+            stop.Cancel();
+            try { await canceled; throw new Exception("Packet sharing wait ignored cancellation."); }
+            catch (OperationCanceledException error) when (error.CancellationToken == stop.Token)
+            { check(true, "a canceled Windows sharing wait preserves the caller's cancellation"); }
+            try
+            {
+                await capture.Read(Audio2FacePacketKind.Open, 0, default);
+                throw new Exception("A persistent packet sharing conflict was accepted.");
+            }
+            catch (IOException error) when (error.InnerException is Win32Exception { NativeErrorCode: 32 })
+            { check(true, "a persistent packet sharing conflict returns the original Windows error"); }
+            read = capture.Read(Audio2FacePacketKind.Open, 0, default);
+            check(!read.IsCompleted, "the conflicting publication handle is still held before the successful retry");
+        }
+        check(await read is [7], "the held-directory retry reads the original packet after the writer closes");
+        File.WriteAllBytes(Path.Combine(packets, FirstFrame), [2]);
+        File.WriteAllBytes(Path.Combine(packets, "complete.bin"), [3]);
+        await capture.Read(Audio2FacePacketKind.Frames, 0, default);
+        await capture.VerifyClosed(1, default);
+        check(await capture.Read(Audio2FacePacketKind.Complete, 0, default) is [3],
+            "the retried packet participates in the complete retired inventory and digest checks");
     }
 
     static async Task<(Audio2FacePacketCapture Capture, string Packets)> Capture(string root, string session, Action<bool, string> check)

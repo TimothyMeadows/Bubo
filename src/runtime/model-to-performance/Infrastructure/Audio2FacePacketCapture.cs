@@ -113,7 +113,7 @@ internal sealed class Audio2FacePacketCapture
     static async Task<byte[]?> ReadPacket(PhysicalPacketDirectory directory, string name, int maximum,
         CancellationToken cancellation)
     {
-        using var stream = directory.TryRead(name);
+        using var stream = await directory.TryOpenRead(name, cancellation);
         if (stream is null) return null;
         var size = stream.Length;
         if (size is < 1 || size > maximum) throw new InvalidOperationException("An Audio2Face stream packet exceeds its byte bound.");
