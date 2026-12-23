@@ -45,7 +45,7 @@ if command -v node >/dev/null 2>&1; then
   node tests/test-performance-live-browser.mjs --self-test
   node tests/test-performance-web-adapters.mjs
   node tests/test-performance-review-preview.mjs
-  node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs
+  node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs tests/test-performance-contact-job.mjs
 fi
 python3 tests/test-floor-plan-authoring.py
 python3 tests/test-floor-plan-export-geometry.py
