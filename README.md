@@ -89,17 +89,17 @@ The last argument also accepts `babylon` or `phaser`. Both paths check the trust
 
 ### Opt-in Godot playback qualification
 
-Use the same `PORTABLE` fixture and digest with the selected Godot 4 editor. Add `--pack` to exercise an exported PCK in the editor executable. On Windows ARM64, the following also exports and launches a standalone debug player with its own PCK from a clean working directory. Supply the exact debug template and its SHA-256 from the same Godot build. The runner uses the selected local executable and template files.
+Use the same `PORTABLE` fixture and digest with the selected Godot 4 editor. Add `--pack` to exercise an exported PCK in the editor executable. On Windows ARM64, the following also exports and launches a standalone release player with its own PCK from a clean working directory. Supply the exact release template and its SHA-256 from the same Godot build. The runner uses the selected local executable and template files.
 
 ```bash
 python tests/test-performance-godot.py --godot GODOT_EDITOR --package PORTABLE \
   --package-sha256 PACKAGE_SHA256 --evidence NEW_EVIDENCE_DIRECTORY \
   --audio-driver WASAPI --require-hardware-audio --expect-architecture arm64 --pack \
-  --windows-arm64-debug-template WINDOWS_DEBUG_ARM64_EXE --template-sha256 TEMPLATE_SHA256 \
+  --windows-arm64-release-template WINDOWS_RELEASE_ARM64_EXE --template-sha256 TEMPLATE_SHA256 \
   --check-seek-rejections
 ```
 
-The `qualification.json` report binds the playable package, executable, decoded audio and rendered evidence. The standalone fixture uses a debug export to keep its engine-side assertions active. Its tests cover two independent actors, split morphs, the body-owned hammer, pause, seek, interruption and reinstantiation. The optional seek controls require both the editor and standalone player to reject deliberately incorrect audio offsets. A release build and production assets need project-specific acceptance on the intended device.
+The `qualification.json` report binds the playable package, export mode, executable, decoded audio and rendered evidence. The fixture tests two independent actors, split morphs, the body-owned hammer, pause, seek, interruption and reinstantiation. The release player must also refuse a deliberately incorrect diagnostic audio identity to prove its fixture checks run in release mode. The optional seek controls require both the editor and standalone player to reject deliberately incorrect audio offsets. To qualify a debug export, select `--windows-arm64-debug-template` and its corresponding digest. Production assets need project-specific acceptance on the intended device.
 
 Workflows are `proof-to-model`, `model-to-animation`, `model-to-action`, `blender-inspection`, `media`, dimension-driven `floor-plan-to-model` design/construction/export and `schematic-to-model` design, independent parts, mechanical assembly, sampled readiness and portable export. `capabilities --api-version 2` advertises the supported API/backends and exact build/resource identities without a host project. API v2 results are JSON on stdout; logs are on stderr and bounded task-local files. The result's `data` contains workflow status data; exported motion/action package formats use their new Hephaera identities. API 1 is rejected; existing historical packages and approvals are not silently relabeled.
 

@@ -90,16 +90,18 @@ def diagnostic_wav(path):
 def run(command, directory, log, timeout=75, expected_failure=None, runtime_log=None):
     with log.open("xb") as output:
         result = subprocess.run(command, cwd=directory, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
-    text = log.read_text(encoding="utf-8", errors="replace")
+    captured = log.read_text(encoding="utf-8", errors="replace")
+    text = captured
     if runtime_log is not None:
         if not runtime_log.is_file():
             raise RuntimeError(f"The exported player did not produce its own log. Inspect {log}.")
         text = runtime_log.read_text(encoding="utf-8", errors="replace")
     if expected_failure is not None:
-        if result.returncode == 0 or expected_failure not in text or any(line.startswith(REPORT_PREFIX) for line in text.splitlines()):
+        has_report = any(line.startswith(REPORT_PREFIX) for source in (captured, text) for line in source.splitlines())
+        if result.returncode != 1 or expected_failure not in text or has_report:
             raise RuntimeError(f"{log.name} did not reject as expected. Inspect {log}.\n{text[-5000:]}")
         return text
-    if result.returncode != 0 or "ERROR:" in text:
+    if result.returncode != 0 or "ERROR:" in captured or "ERROR:" in text:
         raise RuntimeError(f"{log.name} failed. Inspect {log}.\n{text[-5000:]}")
     return text
 
@@ -114,7 +116,8 @@ def git(*arguments):
     return subprocess.check_output(["git", *arguments], cwd=ROOT, text=True, timeout=5).strip()
 
 
-def playback(godot, project_args, workdir, evidence, options, engine, expected_engine_digest, *, standalone=False):
+def playback(godot, project_args, workdir, evidence, options, engine, expected_engine_digest, *, export_mode=None):
+    standalone = export_mode is not None
     evidence.mkdir()
     flags, script_args = [], []
     if options.audio_driver:
@@ -137,8 +140,8 @@ def playback(godot, project_args, workdir, evidence, options, engine, expected_e
     if (not Path(observed["runtime_executable"]).samefile(engine)
             or observed["runtime_sha256"] != expected_engine_digest or digest(engine) != expected_engine_digest
             or (architecture and observed["runtime_architecture"] != architecture)
-            or observed["export_template"] is not standalone or observed["debug_build"] is not True):
-        raise RuntimeError("The running Godot binary or architecture differs from the selected engine.")
+            or observed["export_template"] is not standalone or observed["debug_build"] is not (export_mode != "release")):
+        raise RuntimeError("The running Godot binary, architecture or build mode differs from the selection.")
     images = {name.name: digest(name) for name in evidence.glob("*.png")}
     if not options.headless_display and set(images) != {"two-actors.png", "paused.png", "held.png"}:
         raise RuntimeError("Godot did not produce each requested rendered frame.")
@@ -147,14 +150,14 @@ def playback(godot, project_args, workdir, evidence, options, engine, expected_e
     return {"images": images, "log_sha256": digest(runtime_log or evidence / "playback.log"), "observed": observed}
 
 
-def standalone_player(godot, project, evidence, options, inputs, template, editor_version):
+def standalone_player(godot, project, evidence, options, inputs, template, export_mode, editor_version):
     runtime = evidence / "windows-arm64-game"
     runtime.mkdir()
     empty = evidence / "standalone-empty-cwd"
     empty.mkdir()
     player = runtime / "synthetic-performance.exe"
     pack = player.with_suffix(".pck")
-    staged_template = evidence / "windows_debug_arm64.exe"
+    staged_template = evidence / f"windows_{export_mode}_arm64.exe"
     shutil.copyfile(template, staged_template)
     if digest(staged_template) != options.template_sha256:
         raise ValueError("The staged Godot export template differs from the selected digest.")
@@ -164,26 +167,33 @@ def standalone_player(godot, project, evidence, options, inputs, template, edito
     standalone_inputs = {**inputs, "engine_sha256": options.template_sha256, "expected_architecture": "arm64"}
     (source / "fixture-inputs.json").write_text(json.dumps(standalone_inputs, indent=2) + "\n", encoding="utf-8")
     (source / "export_presets.cfg").write_text(EXPORT_PRESET + '\n' + '\n'.join([
-        f'custom_template/debug={json.dumps(staged_template.as_posix(), ensure_ascii=False)}',
+        f'custom_template/{export_mode}={json.dumps(staged_template.as_posix(), ensure_ascii=False)}',
         'application/modify_resources=false',
         'binary_format/embed_pck=false',
         'debug/export_console_wrapper=0',
         '']), encoding="utf-8")
     run(godot + ["--headless", "--path", str(source), "--editor", "--import"], source, evidence / "import-player.log")
-    run(godot + ["--headless", "--path", str(source), "--export-debug", "Synthetic Windows ARM64", str(player)],
+    run(godot + ["--headless", "--path", str(source), f"--export-{export_mode}", "Synthetic Windows ARM64", str(player)],
         source, evidence / "export-player.log")
     if set(runtime.iterdir()) != {player, pack} or digest(player) != options.template_sha256:
         raise RuntimeError("Expected exactly the verified template executable and its separate exported PCK.")
     pack_sha256 = digest(pack)
     result = playback([str(player)], [], empty, evidence / "standalone-playback", options, player,
-        options.template_sha256, standalone=True)
+        options.template_sha256, export_mode=export_mode)
+    if export_mode == "release":
+        runtime_log = evidence / "release-wrong-audio-player.log"
+        marker = "The diagnostic WAV differs from the admitted bytes."
+        run([str(player), "--display-driver", "headless", "--audio-driver", "Dummy", "--log-file", str(runtime_log),
+            "--quit-after", "240", "--", "--negative-audio-identity"], empty, evidence / "release-wrong-audio.log",
+            expected_failure=marker, runtime_log=runtime_log)
+        result["wrong_audio_identity_rejected"] = {"log_sha256": digest(runtime_log), "diagnostic": marker}
     if options.check_seek_rejections:
         negatives = evidence / "standalone-negative-controls"
         negatives.mkdir()
         result["wrong_trim_rejected"] = seek_negatives([str(player)], [], empty, negatives, options, standalone=True)
-    if result["observed"]["engine"] != editor_version or digest(pack) != pack_sha256:
-        raise RuntimeError("The exported pack or the Godot build identity changed.")
-    return {"executable_sha256": options.template_sha256, "pack_sha256": pack_sha256,
+    if result["observed"]["engine"] != editor_version or digest(pack) != pack_sha256 or digest(player) != options.template_sha256:
+        raise RuntimeError("The exported pack, executable or Godot build identity changed.")
+    return {"export_mode": export_mode, "executable_sha256": options.template_sha256, "pack_sha256": pack_sha256,
         "pack_bytes": pack.stat().st_size, **result}
 
 
@@ -218,20 +228,24 @@ def main():
     parser.add_argument("--require-hardware-audio", action="store_true", help="Require a non-Dummy output driver")
     parser.add_argument("--headless-display", action="store_true", help="Use a headless display while retaining the selected audio driver")
     parser.add_argument("--pack", action="store_true", help="Also export a Windows ARM64 PCK and play it from an empty directory")
-    parser.add_argument("--windows-arm64-debug-template", type=Path, help="Also run a full Windows ARM64 debug export")
-    parser.add_argument("--template-sha256", help="Exact SHA-256 of the selected Windows ARM64 debug template")
+    templates = parser.add_mutually_exclusive_group()
+    templates.add_argument("--windows-arm64-debug-template", type=Path, help="Also run a full Windows ARM64 debug export")
+    templates.add_argument("--windows-arm64-release-template", type=Path, help="Also run a full Windows ARM64 release export")
+    parser.add_argument("--template-sha256", help="Exact SHA-256 of the selected Windows ARM64 export template")
     parser.add_argument("--expect-architecture", default="", help="Expected Godot binary architecture such as arm64")
     parser.add_argument("--check-seek-rejections", action="store_true", help="Verify both seek paths reject a full trim error")
     options = parser.parse_args()
     template = None
-    if options.windows_arm64_debug_template is not None:
+    selected_template = options.windows_arm64_release_template or options.windows_arm64_debug_template
+    export_mode = "release" if options.windows_arm64_release_template is not None else "debug"
+    if selected_template is not None:
         if sys.platform != "win32" or not re.fullmatch(r"[0-9a-f]{64}", options.template_sha256 or ""):
             parser.error("A standalone export requires Windows and an exact --template-sha256.")
-        template = options.windows_arm64_debug_template.resolve(strict=True)
+        template = selected_template.resolve(strict=True)
         if not template.is_file() or digest(template) != options.template_sha256:
             parser.error("The selected Godot export template differs from its digest.")
     elif options.template_sha256 is not None:
-        parser.error("--template-sha256 requires --windows-arm64-debug-template.")
+        parser.error("--template-sha256 requires a Windows ARM64 export template.")
     executable = options.godot.resolve(strict=True)
     engine = executable
     if executable.name.lower().endswith("_console.exe"):
@@ -281,7 +295,7 @@ def main():
     if options.check_seek_rejections:
         report["wrong_trim_rejected"] = seek_negatives(godot, ["--path", str(project)], project, evidence, options)
     if template is not None:
-        report["standalone"] = standalone_player(godot, project, evidence, options, inputs, template,
+        report["standalone"] = standalone_player(godot, project, evidence, options, inputs, template, export_mode,
             report["project"]["observed"]["engine"])
     for lane in ("project", "pack", "standalone"):
         if lane in report and any(report[lane]["observed"][key] != inputs[key]
