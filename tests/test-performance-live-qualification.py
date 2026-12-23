@@ -244,23 +244,38 @@ def supervise(apphost, client, deadline):
         time.sleep(min(0.01, remaining(deadline)))
 
 
-def retire_failed_client(client, apphost):
-    # Retire only the directly owned observer first. EOF lets the apphost and
-    # guardian retire their own worker without releasing the GPU lease early.
+class LiveRunFailure(ValueError):
+    def __init__(self, error, cleanup):
+        super().__init__(str(error))
+        self.cleanup = cleanup
+
+
+def retire_failed_client(client, apphost, root, dispatch, before, guard):
+    # EOF lets the apphost and guardian retire their own worker without
+    # releasing the GPU lease early. The guardian may outlive the apphost.
+    deadline = time.monotonic() + RETIRE_SECONDS
+    observer_failure = None
     try:
         if client.poll() is None:
             client.kill()
-        client.wait(timeout=2)
-    finally:
-        if apphost is not None:
-            try:
-                apphost.wait(timeout=RETIRE_SECONDS)
-            except subprocess.TimeoutExpired as error:
-                # Closing the direct apphost ends its guardian heartbeat. It remains
-                # the guardian's responsibility to retire native descendants.
-                apphost.kill()
-                apphost.wait(timeout=2)
-                raise ValueError("Native retirement could not be confirmed within the cleanup bound. Inspect the owned attempt without retrying.") from error
+        client.wait(timeout=min(2, remaining(deadline)))
+    except native.QUALIFICATION_ERRORS as error:
+        observer_failure = str(error)
+
+    if apphost is None:
+        cleanup = {"status": "no-guardian-job"}
+    else:
+        try:
+            apphost.wait(timeout=max(0, remaining(deadline) - 2))
+        except subprocess.TimeoutExpired:
+            # Closing the direct apphost ends its guardian heartbeat. It
+            # remains the guardian's responsibility to retire descendants.
+            apphost.kill()
+            apphost.wait(timeout=remaining(deadline))
+        cleanup = await_guardian_retirement(root, dispatch, apphost.pid, before, guard, deadline)
+    if observer_failure is not None:
+        cleanup["observer"] = {"status": "unconfirmed", "reason": observer_failure}
+    return cleanup
 
 
 def pipe_client():
@@ -282,7 +297,7 @@ def pipe_client():
         return 1
 
 
-def execute(binary, root, dispatch, opened, rig, binding, events, terminal, seconds):
+def execute(binary, root, dispatch, opened, rig, binding, events, terminal, seconds, before, guard):
     request, reference, _, context = dispatch
     deadline = time.monotonic() + seconds
     args = [str(binary), native.WORKFLOW, "stream", "--api-version", "2", "--root", str(root),
@@ -306,9 +321,12 @@ def execute(binary, root, dispatch, opened, rig, binding, events, terminal, seco
             return envelope, measured, apphost.pid
         except BaseException as failure:
             try:
-                retire_failed_client(client, apphost)
-            except (OSError, ValueError, subprocess.TimeoutExpired) as retirement:
-                raise ValueError(str(failure) + " " + str(retirement)) from failure
+                cleanup = retire_failed_client(client, apphost, root, dispatch, before, guard)
+            except native.QUALIFICATION_ERRORS as retirement:
+                cleanup = {"status": "unconfirmed", "reason": str(retirement)}
+            if isinstance(failure, Exception):
+                raise LiveRunFailure(failure, cleanup) from failure
+            failure.add_note("Live qualification cleanup: " + json.dumps(cleanup))
             raise
 
 
@@ -405,16 +423,71 @@ def guardian_inventory(root, context):
         return set()
 
 
+def read_guardian_job(root, context, identity, guard, observe=None):
+    directory = context["roots"]["state"] + "/gpu-guardian/" + identity
+    document, reference = native.document(root, directory + "/job.json", 1_048_576, guard=guard, observe=observe)
+    native.require(document["schemaVersion"] == "bubo-gpu-guardian/v1" and document["id"] == identity
+                   and type(document["clientPid"]) is int and document["clientPid"] > 0,
+                   "The guardian job does not bind its canonical allocation and client.")
+    return directory, document, reference
+
+
+def guardian_belongs(root, context_ref, apphost_pid, job):
+    return (Path(job["root"]) == root and job["contextPath"] == context_ref["path"]
+            and job["contextSha256"] == context_ref["sha256"] and job["clientPid"] == apphost_pid)
+
+
+def await_guardian_retirement(root, dispatch, apphost_pid, before, guard, deadline):
+    _, _, context, context_ref = dispatch
+    last_error = "No terminal guardian record was observed."
+    allocations, identities = set(), {}
+
+    def remember(name, stamp):
+        native.require(identities.setdefault(name, stamp) == stamp,
+                       "The observed guardian job was replaced during cleanup.")
+
+    while time.monotonic() < deadline:
+        try:
+            owned = []
+            allocations.update(guardian_inventory(root, context) - before)
+            for identity in allocations:
+                directory, job, reference = read_guardian_job(root, context, identity, guard, remember)
+                if job["clientPid"] == apphost_pid:
+                    native.require(guardian_belongs(root, context_ref, apphost_pid, job),
+                                   "A newly allocated guardian for the apphost has a different protected context.")
+                    owned.append((identity, directory, reference))
+            if not owned:
+                remaining(deadline)
+                return {"status": "no-guardian-job"}
+            native.require(len(owned) == 1, "The failed apphost has ambiguous guardian allocations.")
+            identity, directory, job_ref = owned[0]
+            result, result_ref = native.document(root, directory + "/result.json", 65_536, guard=guard)
+            native.require(result["schemaVersion"] == "bubo-gpu-guardian/v1" and result["id"] == identity
+                           and result["status"] in {"succeeded", "failed"} and type(result["nativeRetired"]) is bool,
+                           "The exact guardian terminal record is invalid.")
+            native.document(root, job_ref, 1_048_576, guard=guard, observe=remember)
+            remaining(deadline)
+            if result["nativeRetired"]:
+                return {"status": "retired", "guardian": result_ref}
+            return {"status": "unconfirmed", "guardian": result_ref,
+                    "reason": "The guardian reported that its native descendants were not confirmed retired."}
+        except native.QUALIFICATION_ERRORS as error:
+            # The guardian may still be publishing the terminal record. A
+            # missing or inconsistent job/result can never certify retirement.
+            last_error = str(error)
+        delay = deadline - time.monotonic()
+        if delay > 0:
+            time.sleep(min(0.025, delay))
+    return {"status": "unconfirmed", "reason": "Guardian retirement could not be verified within the cleanup bound. " + last_error}
+
+
 def verify_guardian(root, dispatch, apphost_pid, before, worker, speech, installation, terminal, guard):
     _, _, context, context_ref = dispatch
     created = guardian_inventory(root, context) - before
     native.require(len(created) == 1, "The exact live dispatch must own one new GPU guardian attempt.")
     identity = next(iter(created))
-    directory = context["roots"]["state"] + "/gpu-guardian/" + identity
-    document, job_ref = native.document(root, directory + "/job.json", 1_048_576, guard=guard)
-    native.require(document["schemaVersion"] == "bubo-gpu-guardian/v1" and document["id"] == identity
-                   and Path(document["root"]) == root and document["contextPath"] == context_ref["path"]
-                   and document["contextSha256"] == context_ref["sha256"] and document["clientPid"] == apphost_pid,
+    directory, document, job_ref = read_guardian_job(root, context, identity, guard)
+    native.require(guardian_belongs(root, context_ref, apphost_pid, document),
                    "The actual guardian job does not bind the exact apphost and protected context.")
     process = document["process"]
     arguments = process["arguments"]
@@ -447,7 +520,8 @@ def qualify(options):
     request, reference, context, context_ref = dispatch
     speech, open_ref = opened["speech"], request["stream"]["open"]
     before = guardian_inventory(root, context)
-    envelope, measured, apphost_pid = execute(binary, root, dispatch, opened, rig, binding, events, options.terminal, seconds)
+    envelope, measured, apphost_pid = execute(binary, root, dispatch, opened, rig, binding, events,
+                                              options.terminal, seconds, before, guard)
     data = native.check_envelope(envelope, "stream", dispatch)
     terminal = "closed" if options.terminal == "close" else "canceled"
     native.require(data.get("stage") == "inferred-session-ended" and data.get("profile") == PROFILE
@@ -546,6 +620,9 @@ def main(argv=None):
     except native.NotRun as error:
         report["native"]["reason"] = str(error)
         code = 77
+    except LiveRunFailure as error:
+        report["native"] = {"status": "failed", "reason": str(error), "cleanup": error.cleanup}
+        code = 1
     except native.QUALIFICATION_ERRORS as error:
         report["native"] = {"status": "failed", "reason": str(error)}
         code = 1
@@ -654,16 +731,119 @@ class Fixtures(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finite observation window"):
             supervise(apphost, client, time.monotonic() + .03)
 
+    @staticmethod
+    def cleanup_fixture(directory):
+        root = Path(directory).resolve()
+        context_ref = {"path": "inputs/context.json", "sha256": "c" * 64}
+        dispatch = ({}, {}, {"roots": {"state": "state"}}, context_ref)
+        allocation = "a" * 32
+        folder = root / "state" / "gpu-guardian" / allocation
+        folder.mkdir(parents=True)
+        job = {"schemaVersion": "bubo-gpu-guardian/v1", "id": allocation, "root": str(root),
+               "contextPath": context_ref["path"], "contextSha256": context_ref["sha256"], "clientPid": 42}
+        return root, dispatch, folder, job
+
     def test_failed_observer_cleanup_leaves_guardian_ownership_to_the_apphost(self):
-        client = mock.Mock()
-        client.poll.return_value = None
-        apphost = mock.Mock()
-        apphost.wait.side_effect = [subprocess.TimeoutExpired("apphost", RETIRE_SECONDS), 1]
-        with self.assertRaisesRegex(ValueError, "retirement could not be confirmed"):
-            retire_failed_client(client, apphost)
+        client = mock.Mock(**{"poll.return_value": None})
+        apphost = mock.Mock(pid=42)
+        now = [1.0]
+
+        def wait(timeout):
+            if timeout > 2:
+                now[0] += timeout
+                raise subprocess.TimeoutExpired("apphost", timeout)
+            return 1
+
+        apphost.wait.side_effect = wait
+        verdict = {"status": "unconfirmed", "reason": "No exact retirement observed."}
+        with mock.patch.object(time, "monotonic", side_effect=lambda: now[0]), \
+             mock.patch.object(sys.modules[__name__], "await_guardian_retirement", return_value=verdict) as check:
+            self.assertEqual(retire_failed_client(client, apphost, None, (), set(), None), verdict)
+            check.assert_called_once_with(None, (), 42, set(), None, 1 + RETIRE_SECONDS)
         client.kill.assert_called_once_with()
         apphost.kill.assert_called_once_with()
-        self.assertEqual([call.kwargs["timeout"] for call in apphost.wait.call_args_list], [RETIRE_SECONDS, 2])
+        self.assertEqual([call.kwargs["timeout"] for call in apphost.wait.call_args_list], [RETIRE_SECONDS - 2, 2])
+
+    def test_cleanup_waits_for_the_exact_retirement_after_apphost_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, dispatch, folder, job = self.cleanup_fixture(directory)
+            path = folder / "result.json"
+            (folder / "job.json").write_text(json.dumps(job), encoding="utf-8")
+            apphost = mock.Mock(pid=42, **{"wait.return_value": 1})
+            client = mock.Mock(**{"poll.return_value": 0})
+            now = [1.0]
+
+            def publish_after_apphost_exit(seconds):
+                apphost.wait.assert_called_once()
+                now[0] += seconds
+                path.write_text(json.dumps({"schemaVersion": job["schemaVersion"], "id": job["id"],
+                                            "status": "failed", "nativeRetired": True}), encoding="utf-8")
+
+            with mock.patch.object(time, "monotonic", side_effect=lambda: now[0]), \
+                 mock.patch.object(time, "sleep", side_effect=publish_after_apphost_exit) as sleep:
+                result = retire_failed_client(client, apphost, root, dispatch, set(), None)
+            sleep.assert_called_once()
+            self.assertEqual(result["status"], "retired")
+            self.assertEqual(result["guardian"]["path"], path.relative_to(root).as_posix())
+            apphost.kill.assert_not_called()
+
+    def test_cleanup_distinguishes_no_guardian_from_unconfirmed_retirement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, dispatch, folder, job = self.cleanup_fixture(directory)
+            (folder / "job.json").write_text(json.dumps(job), encoding="utf-8")
+            apphost = mock.Mock(pid=42, **{"wait.return_value": 1})
+            client = mock.Mock(**{"poll.return_value": 0})
+
+            self.assertEqual(retire_failed_client(client, None, root, dispatch, set(), None),
+                             {"status": "no-guardian-job"})
+            self.assertEqual(retire_failed_client(client, apphost, root, dispatch, {job["id"]}, None),
+                             {"status": "no-guardian-job"})
+            other = mock.Mock(pid=17, **{"wait.return_value": 1})
+            self.assertEqual(retire_failed_client(client, other, root, dispatch, set(), None),
+                             {"status": "no-guardian-job"})
+
+            now = [1.0]
+            with mock.patch.object(sys.modules[__name__], "RETIRE_SECONDS", .05), \
+                 mock.patch.object(time, "monotonic", side_effect=lambda: now[0]), \
+                 mock.patch.object(time, "sleep", side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds)):
+                missing = retire_failed_client(client, apphost, root, dispatch, set(), None)
+            self.assertEqual(missing["status"], "unconfirmed")
+            self.assertIn("within the cleanup bound", missing["reason"])
+            terminal = {"schemaVersion": job["schemaVersion"], "id": job["id"], "status": "failed", "nativeRetired": False}
+            (folder / "result.json").write_text(json.dumps(terminal), encoding="utf-8")
+            result = retire_failed_client(client, apphost, root, dispatch, set(), None)
+            self.assertEqual(result["status"], "unconfirmed")
+            self.assertIn("not confirmed retired", result["reason"])
+
+    def test_cleanup_cannot_forget_an_observed_allocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, dispatch, folder, job = self.cleanup_fixture(directory)
+            job_path = folder / "job.json"
+            job_path.write_text(json.dumps(job), encoding="utf-8")
+            apphost = mock.Mock(pid=42, **{"wait.return_value": 1})
+            client = mock.Mock(**{"poll.return_value": 0})
+            now = [1.0]
+
+            def remove_missing_attempt(seconds):
+                now[0] += seconds
+                if job_path.exists():
+                    job_path.unlink()
+                    folder.rmdir()
+
+            with mock.patch.object(sys.modules[__name__], "RETIRE_SECONDS", .05), \
+                 mock.patch.object(time, "monotonic", side_effect=lambda: now[0]), \
+                 mock.patch.object(time, "sleep", side_effect=remove_missing_attempt):
+                result = retire_failed_client(client, apphost, root, dispatch, set(), None)
+            self.assertEqual(result["status"], "unconfirmed")
+
+    def test_failed_run_reports_original_failure_alongside_cleanup(self):
+        from contextlib import redirect_stdout
+        cleanup = {"status": "unconfirmed", "reason": "Guardian result missing."}
+        failure = LiveRunFailure(ValueError("Original protected pipe failure."), cleanup)
+        with mock.patch.object(sys.modules[__name__], "qualify", side_effect=failure), redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main([]), 1)
+        self.assertEqual(json.loads(stdout.getvalue())["native"],
+                         {"status": "failed", "reason": "Original protected pipe failure.", "cleanup": cleanup})
 
     def test_cancellation_requires_the_exact_retired_guardian_job(self):
         with tempfile.TemporaryDirectory() as directory:
