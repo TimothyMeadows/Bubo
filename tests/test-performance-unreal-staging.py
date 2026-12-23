@@ -177,6 +177,20 @@ class UnrealQualificationStaging(unittest.TestCase):
             with self.assertRaises(ValueError):
                 unreal.verify_editor_report(automation, edited, basis, nonce)
 
+    def test_cooked_handoff_requires_exact_imported_audio_evidence(self):
+        automation, receipt, basis, nonce = self.editor_report()
+        basis["audio"] = unreal.PLAYER_AUDIO_CLOCK | {"sha256": "7" * 64}
+        with self.assertRaisesRegex(ValueError, "exact source PCM"):
+            unreal.verify_editor_report(automation, receipt, basis, nonce)
+        receipt["observations"]["audioImportVerified"] = 1
+        with self.assertRaisesRegex(ValueError, "exact source PCM"):
+            unreal.verify_editor_report(automation, receipt, basis, nonce)
+        receipt["observations"]["audioImportVerified"] = True
+        unreal.verify_editor_report(automation, receipt, basis, nonce)
+        stale_basis = basis | {"audio": basis["audio"] | {"playableStart": 0}}
+        with self.assertRaisesRegex(ValueError, "different launch or source"):
+            unreal.verify_editor_report(automation, receipt, stale_basis, nonce)
+
     def test_rejects_contradictory_unreal_automation_outcomes(self):
         automation, receipt, basis, nonce = self.editor_report()
         case = automation["tests"][0]
