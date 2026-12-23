@@ -5,6 +5,7 @@
 
 #include "pcm_packet.h"
 #include "linux_crypto_identity.h"
+#include "stop_control.h"
 
 #include <algorithm>
 #include <array>
@@ -273,8 +274,9 @@ void run_offline(const char* model, const char* pcm, const char* result, std::op
     }
 }
 
-void run_stream(const char* model, const char* pcm, const char* result, std::optional<std::string_view> expected) {
+int run_stream(const char* model, const char* pcm, const char* result, std::optional<std::string_view> expected) {
     require(!std::filesystem::exists(std::filesystem::symlink_status(result)), "Streaming result directory must be fresh");
+    StreamStopControl stop;
     const auto input = read_audio(pcm, expected);
     const auto inputCount = static_cast<std::uint32_t>(input.samples.size());
 
@@ -296,6 +298,20 @@ void run_stream(const char* model, const char* pcm, const char* result, std::opt
 
         std::uint32_t acceptedSamples = 0;
         std::size_t dispatched = 0;
+        const auto stop_if_requested = [&] {
+            const auto requested = stop.poll();
+            if (!requested) return false;
+            check(executor.Wait(0), "Drain host callbacks for cooperative stop");
+            check(cuda.Synchronize(), "Drain CUDA for cooperative stop");
+            bundle.reset();
+            {
+                const std::lock_guard<std::mutex> guard(collector.mutex);
+                require(!collector.failed && collector.received == dispatched, "Invalid callback retirement for cooperative stop");
+            }
+            std::cout << "stopped " << *requested << '\n' << std::flush;
+            require(static_cast<bool>(std::cout), "Unable to acknowledge Audio2Face stop");
+            return true;
+        };
         const auto emit = [&] {
             const std::lock_guard<std::mutex> guard(collector.mutex);
             require(!collector.failed, "Invalid streaming blendshape callback");
@@ -304,6 +320,7 @@ void run_stream(const char* model, const char* pcm, const char* result, std::opt
         };
         const auto drain_ready = [&] {
             while (nva2x::GetNbReadyTracks(executor) > 0) {
+                if (stop_if_requested()) return true;
                 execute_one(executor, dispatched, collector.limit);
                 // Regression schedules one ordered result per execution. Complete the SDK-owned
                 // host callback before executing another frame or publishing a batch.
@@ -316,29 +333,35 @@ void run_stream(const char* model, const char* pcm, const char* result, std::opt
             }
             // Finish the CUDA intake even if this block alone did not make a frame ready.
             check(cuda.Synchronize(), "Drain streaming CUDA input and results");
+            if (stop_if_requested()) return true;
             emit();
+            return false;
         };
 
         while (acceptedSamples < inputCount) {
+            if (stop_if_requested()) return cooperative_stop_exit;
             const auto count = std::min(inputCount - acceptedSamples, inputBlock);
             check(audio.Accumulate(nva2x::HostTensorFloatConstView{input.samples.data() + acceptedSamples, count}, cuda.Data()), "Accumulate streaming PCM");
             acceptedSamples += count;
             require(audio.NbAccumulatedSamples() == acceptedSamples, "Unexpected accumulated PCM count");
-            drain_ready();
+            if (drain_ready()) return cooperative_stop_exit;
 
             // The SDK exposes the next input window's starting sample, which is also the
             // first sample that must be retained for the persistent solver's lookback.
             const auto keepFrom = std::min(executor.GetNextAudioSampleToRead(0), static_cast<std::size_t>(acceptedSamples));
             if (keepFrom > audio.NbDroppedSamples()) check(audio.DropSamplesBefore(keepFrom), "Retire consumed PCM buffers");
         }
+        if (stop_if_requested()) return cooperative_stop_exit;
         check(audio.Close(), "Close streaming PCM input");
         const auto frameCount = executor.GetTotalNbFrames(0);
         require(frameCount > 0 && frameCount <= collector.limit && collector.received <= frameCount, "Invalid streaming frame budget");
         collector.limit = frameCount;
-        drain_ready();
+        if (drain_ready() || stop_if_requested()) return cooperative_stop_exit;
+        stop.require_no_partial();
         require(!collector.failed && collector.received == frameCount, "Missing streaming blendshape callback results");
         bundle.reset();
         packets.complete(acceptedSamples, frameCount);
+        return 0;
     } catch (...) {
         retire_failed(bundle);
         throw;
@@ -380,8 +403,8 @@ int main(int argc, char** argv) {
 #endif
         const auto explicitDigest = hasDigest ? std::optional<std::string_view>(argv[required + 1]) : std::nullopt;
         const auto expected = streaming ? explicitDigest : offline_pcm_digest(explicitDigest);
-        if (streaming) run_stream(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected);
-        else run_offline(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected, profile,
+        if (streaming) return run_stream(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected);
+        run_offline(argv[firstPath], argv[firstPath + 1], argv[firstPath + 2], expected, profile,
             conditioned ? argv[required + 3] : nullptr);
         return 0;
     } catch (const std::exception& error) {

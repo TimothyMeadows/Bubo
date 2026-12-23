@@ -23,9 +23,21 @@ public static class GpuGuardian
     enum StopReason { None, Interrupted, AuthorityDeadline }
     static readonly JsonSerializerOptions Json=new() {PropertyNamingPolicy=JsonNamingPolicy.CamelCase,UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow,MaxDepth=32};
 
-    public static async Task Run(HostExecutionContext context,GpuProcessSpec spec,CancellationToken cancellation,Func<CancellationToken,Task>? beforeStart=null)
+    public static Task Run(HostExecutionContext context, GpuProcessSpec spec, CancellationToken cancellation,
+        Func<CancellationToken, Task>? beforeStart = null) =>
+        RunCore(context, spec, cancellation, beforeStart, null);
+
+    internal static Task<GpuGuardianOutcome> RunWithCooperativeStop(HostExecutionContext context, GpuProcessSpec spec,
+        CancellationToken stopRequested, CancellationToken cancellation, Func<CancellationToken, Task>? beforeStart) =>
+        RunCore(context, spec, cancellation, beforeStart, stopRequested);
+
+    static async Task<GpuGuardianOutcome> RunCore(HostExecutionContext context, GpuProcessSpec spec,
+        CancellationToken cancellation, Func<CancellationToken, Task>? beforeStart, CancellationToken? stopRequested)
     {
         cancellation.ThrowIfCancellationRequested();
+        if (spec.CooperativeStop != stopRequested.HasValue)
+            throw new InvalidOperationException("The GPU job and its cooperative stop control must opt in together.");
+        stopRequested?.ThrowIfCancellationRequested();
         RequireParentWaveAuthority(context,spec,beforeStart);
         if(spec.ParentVerifiedWave is not null)
             spec=spec with {ReferenceLimits=CollectReferenceLimits(context)};
@@ -70,49 +82,95 @@ public static class GpuGuardian
             try {while(!stopped.IsCancellationRequested) {await Send("heartbeat "+id);await Task.Delay(2000,stopped.Token);}}
             catch (Exception e) when(e is IOException or ObjectDisposedException or OperationCanceledException or InvalidOperationException) { }
         }
+        async Task<bool> SendCooperativeStop(CancellationToken requested)
+        {
+            var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = requested.Register(() => signal.TrySetResult());
+            try
+            {
+                await signal.Task.WaitAsync(stopped.Token);
+                await Send("stop " + id);
+                return true;
+            }
+            catch (OperationCanceledException) when (stopped.IsCancellationRequested) { return false; }
+            catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException)
+            {
+                CloseInput();
+                return false;
+            }
+        }
         var heartbeat=Heartbeat();
+        var sentStop = Task.FromResult(false);
+        var startSent = false;
         using var cancel=cancellation.Register(CloseInput);
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(TimeSpan.FromSeconds(spec.MaximumWaitSeconds+spec.TimeoutSeconds+30));
+        using var beforeLaunch = stopRequested is { } graceful
+            ? CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, graceful)
+            : null;
+        var launchToken = beforeLaunch?.Token ?? deadline.Token;
         try
         {
-            using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-            deadline.CancelAfter(TimeSpan.FromSeconds(spec.MaximumWaitSeconds+spec.TimeoutSeconds+30));
-            var ready=await ReadLine(process.StandardOutput,deadline.Token);
+            var ready=await ReadLine(process.StandardOutput,launchToken);
             var greeting=JsonSerializer.Deserialize<GpuGuardianOutcome>(ready,Json) ?? throw new InvalidOperationException("Missing guardian handshake");
             if(greeting.SchemaVersion!=Protocol || greeting.Id!=id || greeting.Status!="leased") throw new InvalidOperationException("GPU guardian refused ownership: "+greeting.Error);
             // The guardian has just checked the complete queued identity set under
             // its lease. Avoid repeating a multi-minute inventory in the bounded
             // start handshake; it rechecks the inputs after the callback as well.
-            if(spec.ClosedToolRoot is null)Validate(context,job,validateInputs:false,cancellation:deadline.Token);
+            if(spec.ClosedToolRoot is null)Validate(context,job,validateInputs:false,cancellation:launchToken);
             else RequireCurrentAuthority(spec);
             if(beforeStart is not null)
             {
-                using var callbackCancellation=CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-                callbackCancellation.CancelAfter(TimeSpan.FromSeconds(Math.Min(30,context.TimeoutSeconds)));
+                using var callbackLimit = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(30, context.TimeoutSeconds)));
+                using var callbackCancellation = CancellationTokenSource.CreateLinkedTokenSource(launchToken, callbackLimit.Token);
                 var callback=Task.Run(()=>beforeStart(callbackCancellation.Token),callbackCancellation.Token);
-                try {await callback.WaitAsync(TimeSpan.FromSeconds(Math.Min(30,context.TimeoutSeconds)),deadline.Token);}
+                try { await callback.WaitAsync(callbackCancellation.Token); }
+                catch (OperationCanceledException error) when (error.CancellationToken == callbackCancellation.Token
+                    && callbackLimit.IsCancellationRequested)
+                {
+                    throw new TimeoutException("The GPU reservation callback exceeded its deadline.", error);
+                }
+                catch (OperationCanceledException error) when (error.CancellationToken == callbackCancellation.Token
+                    && launchToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(launchToken);
+                }
                 finally
                 {
                     callbackCancellation.Cancel();
                     _=callback.ContinueWith(t=>_ = t.Exception,TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously);
                 }
             }
-            deadline.Token.ThrowIfCancellationRequested();
+            launchToken.ThrowIfCancellationRequested();
             RequireCurrentAuthority(spec);
             await Send("start "+id);
+            startSent = true;
+            if (stopRequested is { } requested) sentStop = SendCooperativeStop(requested);
             var text=await ReadLine(process.StandardOutput,deadline.Token);
             var outcome=JsonSerializer.Deserialize<GpuGuardianOutcome>(text,Json) ?? throw new InvalidOperationException("Missing guardian outcome");
             await process.WaitForExitAsync(deadline.Token);
             await log;
-            if(outcome.SchemaVersion!=Protocol || outcome.Id!=id || outcome.Status!="succeeded" || !outcome.NativeRetired || process.ExitCode!=0)
+            var stoppedByRequest = outcome.Status is "canceled" or "stop-timeout" or "stopped-before-launch";
+            if(outcome.SchemaVersion!=Protocol || outcome.Id!=id || !outcome.NativeRetired || process.ExitCode!=0
+                || (outcome.Status!="succeeded" && !(stoppedByRequest && spec.CooperativeStop
+                    && outcome.Error is null && await sentStop.WaitAsync(deadline.Token))))
                 throw new InvalidOperationException("GPU batch failed: "+outcome.Error);
+            deadline.Token.ThrowIfCancellationRequested();
+            if (stoppedByRequest) RequireCurrentAuthority(spec);
+            if (outcome.Status == "stopped-before-launch")
+                stopRequested!.Value.ThrowIfCancellationRequested();
+            return outcome;
         }
-        catch
+        catch (Exception failure)
         {
             // Closing control requests cleanup. Killing the guardian would release its
             // lease before it can retire native descendants, so never kill its tree.
             CloseInput();
             try {await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));}
             catch(TimeoutException) {throw new InvalidOperationException("Guardian cleanup is still pending; no automatic retry or GPU-idle claim. Inspect "+state);}
+            if (!startSent && failure is OperationCanceledException interrupted && interrupted.CancellationToken == launchToken
+                && !deadline.IsCancellationRequested && (spec.AuthorityExpiresAt is not { } expiry || expiry > DateTimeOffset.UtcNow))
+                stopRequested?.ThrowIfCancellationRequested();
             throw;
         }
         finally
@@ -120,6 +178,8 @@ public static class GpuGuardian
             stopped.Cancel();
             CloseInput();
             try {await heartbeat.WaitAsync(TimeSpan.FromSeconds(5));}catch(TimeoutException) {_=heartbeat.ContinueWith(t=>_ = t.Exception,TaskContinuationOptions.OnlyOnFaulted);}
+            try { await sentStop.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (TimeoutException) { _ = sentStop.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
             if(process.HasExited)
                 try {await log;}catch(Exception e) when(e is IOException or InvalidOperationException) { }
             else _=log.ContinueWith(t=>_ = t.Exception,TaskContinuationOptions.OnlyOnFaulted|TaskContinuationOptions.ExecuteSynchronously);
@@ -133,6 +193,9 @@ public static class GpuGuardian
         GpuGuardianJob? job=null;Workspace? workspace=null;string? state=null;var retired=true;IDisposable? lease=null;IDisposable? compatibility=null;
         using var cancel=new CancellationTokenSource();
         using var authorityDeadline=new CancellationTokenSource();
+        using var cooperativeStop = new CancellationTokenSource();
+        CancellationToken preLaunchToken = default;
+        NativeProcess? runner = null;
         var stopReason=(int)StopReason.None;
         void Stop(StopReason reason)
         {
@@ -202,40 +265,77 @@ public static class GpuGuardian
                 throw new InvalidOperationException("Missing authenticated guardian job");
             Validate(context,job,validateInputs:false,cancellation:cancel.Token);
             var start=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var control=Control(job,start,cancel.Token,()=>Stop(StopReason.Interrupted));
+            var control=Control(job,start,cooperativeStop,cancel.Token,()=>Stop(StopReason.Interrupted));
             lease=await GpuLease.Acquire(job.Process.MaximumWaitSeconds,cancel.Token);
             Parent(job);var reservedTool=Validate(context,job,cancellation:cancel.Token);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Queued guardian job changed");
             compatibility=job.Process.CompatibilityLock is { } legacy?workspace.Lock(legacy):null;
             await Emit(new(Protocol,job.Id,"leased",true,null));
             await start.Task.WaitAsync(TimeSpan.FromSeconds(Math.Min(30,context.TimeoutSeconds)),cancel.Token);
-            Parent(job);Validate(context,job,cancellation:cancel.Token,reservedTool:reservedTool);
+            using var beforeLaunch = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token, cooperativeStop.Token);
+            preLaunchToken = beforeLaunch.Token;
+            Parent(job);Validate(context,job,cancellation:preLaunchToken,reservedTool:reservedTool);
             if(workspace.HashFile(path)!=options["job-sha256"])throw new InvalidOperationException("Guardian job changed before launch");
-            var runner=new NativeProcess();
+            runner=new NativeProcess();
             var native=new HostNativeProcess(context,runner)
             {
                 AuthorityExpiresAt=job.Process.AuthorityExpiresAt,
                 AuthorityTime=authorityTime
             };
-            cancel.Token.ThrowIfCancellationRequested();
+            beforeLaunch.Token.ThrowIfCancellationRequested();
             RequireCurrentAuthority(job.Process);
             retired=false;
+            var disposition = NativeCooperativeDisposition.None;
             try
             {
-                if(job.Process.MaximumPrivateBytes is { } memory)
+                if (job.Process.CooperativeStop)
+                    disposition = await native.RunWithCooperativeStop(job.Process, job.Id, cooperativeStop.Token, cancel.Token);
+                else if(job.Process.MaximumPrivateBytes is { } memory)
                     await native.RunWithLimits(job.Process.Executable,job.Process.Arguments,job.Process.WorkingDirectory,job.Process.Log,job.Process.TimeoutSeconds,memory,cancel.Token,job.Process.MaximumLogBytes,job.Process.Environment);
                 else
                     await native.Run(job.Process.Executable,job.Process.Arguments,job.Process.WorkingDirectory,job.Process.Log,job.Process.TimeoutSeconds,cancel.Token,job.Process.MaximumLogBytes,job.Process.Environment);
             }
             finally {retired=runner.LastRetirementConfirmed;}
-            var result=new GpuGuardianOutcome(Protocol,job.Id,"succeeded",retired,null);
+            if (disposition != NativeCooperativeDisposition.None)
+            {
+                cancel.Token.ThrowIfCancellationRequested();
+                RequireCurrentAuthority(job.Process);
+            }
+            var status = disposition switch
+            {
+                NativeCooperativeDisposition.Canceled => "canceled",
+                NativeCooperativeDisposition.StopTimedOut => "stop-timeout",
+                _ => "succeeded"
+            };
+            var result=new GpuGuardianOutcome(Protocol,job.Id,status,retired,null);
             SaveOutcome(workspace,state,result);
-            try {await Emit(result);}catch(IOException) {workspace.Save(state+"/delivery-failure.json",new {schemaVersion=Protocol,error="Client result pipe closed after native retirement",nativeOutcome="succeeded"});}
+            try {await Emit(result);}catch(IOException) {workspace.Save(state+"/delivery-failure.json",new {schemaVersion=Protocol,error="Client result pipe closed after native retirement",nativeOutcome=status});}
             Stop(StopReason.Interrupted);
             return 0;
         }
         catch(Exception error)
         {
+            if (job?.Process.CooperativeStop == true && workspace is not null && state is not null
+                && preLaunchToken.CanBeCanceled && runner?.LastProcessStarted != true && retired
+                && cooperativeStop.IsCancellationRequested && !cancel.IsCancellationRequested
+                && error is OperationCanceledException interrupted
+                && (interrupted.CancellationToken == preLaunchToken || interrupted.CancellationToken == cooperativeStop.Token))
+            {
+                try
+                {
+                    cancel.Token.ThrowIfCancellationRequested();
+                    RequireCurrentAuthority(job.Process);
+                    var noLaunch = new GpuGuardianOutcome(Protocol, job.Id, "stopped-before-launch", true, null);
+                    SaveOutcome(workspace, state, noLaunch);
+                    await Emit(noLaunch);
+                    return 0;
+                }
+                catch (Exception publication) when (publication is OperationCanceledException or IOException
+                    or UnauthorizedAccessException or InvalidOperationException)
+                {
+                    error = publication;
+                }
+            }
             Stop(StopReason.Interrupted);
             var message=error is OperationCanceledException && Volatile.Read(ref stopReason)==(int)StopReason.AuthorityDeadline
                 ? AuthorityExpired : error.Message;
@@ -255,7 +355,8 @@ public static class GpuGuardian
         finally {compatibility?.Dispose();lease?.Dispose();Console.CancelKeyPress-=signal;}
     }
 
-    static async Task Control(GpuGuardianJob job,TaskCompletionSource start,CancellationToken cancellation,Action interrupt)
+    static async Task Control(GpuGuardianJob job, TaskCompletionSource start, CancellationTokenSource cooperativeStop,
+        CancellationToken cancellation, Action interrupt)
     {
         var messages=Channel.CreateBounded<string>(new BoundedChannelOptions(16) {SingleReader=true,SingleWriter=true});
         // Console.In performs synchronous reads even through ReadAsync. Isolate
@@ -283,6 +384,9 @@ public static class GpuGuardian
                 var line=await messages.Reader.ReadAsync(cancellation).AsTask().WaitAsync(TimeSpan.FromSeconds(15),cancellation);
                 Parent(job);
                 if(line=="start "+job.Id)start.TrySetResult();
+                else if (line == "stop " + job.Id && job.Process.CooperativeStop && start.Task.IsCompletedSuccessfully
+                    && !cooperativeStop.IsCancellationRequested)
+                    cooperativeStop.Cancel();
                 else if(line!="heartbeat "+job.Id)throw new InvalidOperationException("Unknown guardian control message");
             }
         }

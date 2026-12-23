@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Hephaera.AssetProduction;
@@ -19,12 +20,63 @@ static class GpuGuardianFixtures
         }
         var mode=args[1];var root=args[2];Directory.CreateDirectory(root);
         if(mode=="leaf") {await Task.Delay(TimeSpan.FromMinutes(3));return 0;}
+        if (mode == "orphan-leaf")
+        {
+            File.WriteAllText(Path.Combine(root, "orphan.pid"), Environment.ProcessId.ToString());
+            await Task.Delay(TimeSpan.FromMinutes(3));
+            return 0;
+        }
+        if (mode == "orphan-branch")
+        {
+            var spawn = new ProcessStartInfo(Self) { UseShellExecute = false, CreateNoWindow = true };
+            foreach (var argument in new[] { "--owned-native", "orphan-leaf", root }) spawn.ArgumentList.Add(argument);
+            using var orphan = Process.Start(spawn)!;
+            return 0;
+        }
         File.WriteAllText(Path.Combine(root,"native.pid"),Environment.ProcessId.ToString());
         if(mode=="touch")return 0;
         var start=new ProcessStartInfo(Self) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true};
-        foreach(var arg in new[]{"--owned-native","leaf",root})start.ArgumentList.Add(arg);
+        var childMode = mode == "stop-with-orphan" ? "orphan-branch" : "leaf";
+        foreach(var arg in new[]{"--owned-native",childMode,root})start.ArgumentList.Add(arg);
         using var leaf=Process.Start(start)!;leaf.StandardInput.Close();
         File.WriteAllText(Path.Combine(root,"child.pid"),leaf.Id.ToString());
+        if (mode.StartsWith("stop-", StringComparison.Ordinal))
+        {
+            // The isolated fixture has exactly one guardian. Read its exact job ID
+            // so the unsolicited case can return the right ACK even without stdin.
+            var id = Path.GetFileName(Directory.EnumerateDirectories(Path.Combine(Path.GetDirectoryName(root)!,
+                "gpu-guardian")).Single());
+            if (mode is "stop-unsolicited" or "stop-preplayed")
+            {
+                Console.WriteLine($"stopped {id} {Guid.Empty:N}");
+                Console.Out.Flush();
+                if (mode == "stop-unsolicited") Environment.Exit(42);
+                File.WriteAllText(Path.Combine(root, "preplayed-ack"), mode);
+            }
+            var command = Console.ReadLine()?.Split(' ');
+            if (command is not ["stop", var actualId, var nonce] || actualId != id
+                || !Guid.TryParseExact(nonce, "N", out var challenge) || challenge == Guid.Empty) return 7;
+            File.WriteAllText(Path.Combine(root, "stop-observed"), mode);
+            if (mode is "stop-hold" or "stop-with-orphan") await Task.Delay(TimeSpan.FromMinutes(2));
+            var acknowledgment = $"stopped {id} {nonce}";
+            if (mode == "stop-correct-lf") Console.Write(acknowledgment + "\n");
+            else if (mode == "stop-correct-crlf") Console.Write(acknowledgment + "\r\n");
+            else if (mode == "stop-bom")
+            {
+                using var stdout = Console.OpenStandardOutput();
+                stdout.Write(new UTF8Encoding(true).GetPreamble());
+                stdout.Write(Encoding.ASCII.GetBytes(acknowledgment + "\n"));
+                stdout.Flush();
+                Environment.Exit(42);
+            }
+            else if (mode == "stop-wrong-ack") Console.WriteLine($"stopped wrong-id {nonce}");
+            else if (mode is not ("stop-missing-ack" or "stop-preplayed")) Console.WriteLine(acknowledgment);
+            if (mode == "stop-extra-output") Console.WriteLine("unexpected output");
+            Console.Out.Flush();
+            // Leave the fixture's surviving child for the owned job to retire.
+            // The synthetic root does not need managed shutdown after this ACK.
+            Environment.Exit(mode == "stop-wrong-exit" ? 7 : 42);
+        }
         if(mode=="exit-with-child")return 0;
         if(mode=="failure")return 7;
         if(mode=="overlog") {for(var i=0;i<2048;i++)Console.WriteLine(new string('x',1024));}
@@ -151,7 +203,101 @@ static class GpuGuardianFixtures
         await b.RunGpu(Spec(two,"touch","after-crash"));Check(true,"next project acquires ownership after client-death cleanup");
         var receipts=Directory.EnumerateFiles(root,"result.json",SearchOption.AllDirectories).Select(path=>JsonNode.Parse(File.ReadAllText(path))!.AsObject()).ToArray();
         Check(receipts.Length>=10 && receipts.All(x=>x["nativeRetired"]!.GetValue<bool>()),"terminal guardian receipts report observed native retirement");
+        await CheckCooperativeStops(root, Check);
         Console.WriteLine("GPU fixtures use owned CPU processes only; no GPU/model generation or guardian-death resilience is certified.");
         return count;
+    }
+
+    static async Task CheckCooperativeStops(string root, Action<bool, string> check)
+    {
+        async Task Run(string mode, string expected, bool interrupt = false)
+        {
+            var suffix = interrupt ? "-interrupt" : "";
+            var ctx = Context(Path.Combine(root, mode + suffix));
+            var runner = new HostNativeProcess(ctx, new NativeProcess());
+            using var stop = new CancellationTokenSource();
+            using var hard = new CancellationTokenSource();
+            var execution = runner.RunGpuWithCooperativeStop(Spec(ctx, mode, "native"), stop.Token, hard.Token);
+            try
+            {
+                var state = Path.Combine(ctx.Root, "state", "native");
+                await Wait(() => execution.IsCompleted || File.Exists(Path.Combine(state, "child.pid")));
+                if (mode != "stop-unsolicited")
+                {
+                    if (execution.IsCompleted) throw new InvalidOperationException("The stop fixture returned before its owned child started.");
+                    if (mode == "stop-preplayed")
+                        await Wait(() => File.Exists(Path.Combine(state, "preplayed-ack")));
+                    if (mode == "stop-with-orphan")
+                    {
+                        await Wait(() => File.Exists(Path.Combine(state, "orphan.pid"))
+                            && !Alive(Pid(ctx.Root, "native", "child.pid")));
+                        check(Alive(Pid(ctx.Root, "native", "orphan.pid")),
+                            "an orphaned same-job descendant holds inherited output before fallback");
+                    }
+                    stop.Cancel();
+                    if (interrupt)
+                    {
+                        await Wait(() => File.Exists(Path.Combine(state, "stop-observed")));
+                        hard.Cancel();
+                    }
+                }
+                if (expected == "failed")
+                    await Failed(execution);
+                else
+                {
+                    var returned = await execution.WaitAsync(TimeSpan.FromSeconds(20));
+                    check(returned.Status == expected && returned.NativeRetired,
+                        $"owned guardian returned {expected} for {mode}");
+                }
+                var receipt = Directory.EnumerateFiles(Path.Combine(ctx.Root, "state", "gpu-guardian"),
+                    "result.json", SearchOption.AllDirectories).Single();
+                var outcome = JsonNode.Parse(File.ReadAllText(receipt))!.AsObject();
+                check(outcome["status"]!.GetValue<string>() == expected && outcome["nativeRetired"]!.GetValue<bool>(),
+                    $"{mode}{suffix} retained the exact terminal disposition");
+                check(File.Exists(Path.Combine(state, "stop-observed")) == (mode != "stop-unsolicited"),
+                    $"{mode}{suffix} recorded whether the fixture received the exact stop command");
+                check(!Alive(Pid(ctx.Root, "native", "native.pid")) && !Alive(Pid(ctx.Root, "native", "child.pid")),
+                    $"{mode}{suffix} retired both the owned root and its descendant");
+                if (mode == "stop-with-orphan")
+                    check(!Alive(Pid(ctx.Root, "native", "orphan.pid")),
+                        "whole-job retirement releases inherited pipes held by an orphaned descendant");
+            }
+            finally
+            {
+                hard.Cancel();
+                try { await execution; } catch (Exception) { }
+            }
+        }
+
+        await Run("stop-correct-lf", "canceled");
+        await Run("stop-correct-crlf", "canceled");
+        await Run("stop-unsolicited", "failed");
+        await Run("stop-preplayed", "failed");
+        await Run("stop-wrong-ack", "failed");
+        await Run("stop-missing-ack", "failed");
+        await Run("stop-extra-output", "failed");
+        await Run("stop-bom", "failed");
+        await Run("stop-wrong-exit", "failed");
+        await Run("stop-hold", "stop-timeout");
+        await Run("stop-with-orphan", "stop-timeout");
+        await Run("stop-hold", "failed", interrupt: true);
+
+        var queued = Context(Path.Combine(root, "stop-before-launch"));
+        var queuedRunner = new HostNativeProcess(queued, new NativeProcess());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var queuedStop = new CancellationTokenSource();
+        var stoppedBeforeLaunch = queuedRunner.RunGpuWithCooperativeStop(Spec(queued, "touch", "never-started"),
+            queuedStop.Token, default, async token =>
+            {
+                entered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            });
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        queuedStop.Cancel();
+        var exactRequest = false;
+        try { await stoppedBeforeLaunch.WaitAsync(TimeSpan.FromSeconds(20)); }
+        catch (OperationCanceledException error) when (error.CancellationToken == queuedStop.Token) { exactRequest = true; }
+        check(exactRequest && !File.Exists(Path.Combine(queued.Root, "state", "never-started", "native.pid")),
+            "a cooperative stop before the checked start returns its caller token and launches no worker");
     }
 }

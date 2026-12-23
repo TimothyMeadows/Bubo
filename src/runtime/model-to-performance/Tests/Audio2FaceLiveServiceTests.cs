@@ -18,6 +18,7 @@ internal static class Audio2FaceLiveServiceTests
     const string OutcomeCollisionMarker = "Existing outcome fixture file.";
     static readonly string Build = new('a', 64);
     static readonly string RigFingerprint = new('d', 64);
+    static readonly string GuardianJobId = new('9', 32);
     static readonly BufferedPerformanceTicket Ticket = new(Guid.Parse("73a70198-cff9-4b14-b7db-d6a811fa8767"), 7);
     static readonly Clock Clock = new(Rate, new Tick(Duration));
     static readonly float[] Playable = Enumerable.Range(0, Duration).Select(index => ((index % 31) - 15) / 32f).ToArray();
@@ -31,6 +32,8 @@ internal static class Audio2FaceLiveServiceTests
             foreach (var scenario in new[] { "profile", "open", "scope", "play", "refill", "cancel", "eos", "terms", "admission", "oversize", "policy", "backpressure", "wave-too-large",
                 "live-grant-at-open", "live-grant-after-byte", "speech-expiry-during-live-check", "rig-too-large", "cancel-reservation",
                 "claim-closure", "claim-cancel", "claim-publication", "disconnect-unopened", "disconnect", "claim-disconnect", "interruption",
+                "cooperative-cancel", "cooperative-fallback", "cooperative-claim-cancel", "cooperative-hard-cancel", "cooperative-before-launch",
+                "cooperative-completed-packets",
                 "backpressure-outcome-write", "interruption-outcome-write" })
                 await Exercise(Path.Combine(root, scenario), scenario, check);
             CheckWaveAdmissionCancellation(Path.Combine(root, "wave-cancel"), check);
@@ -84,10 +87,20 @@ internal static class Audio2FaceLiveServiceTests
         }
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
-        using var hostStop = scenario == "interruption" ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
+        using var hostStop = scenario is "interruption" or "cooperative-hard-cancel"
+            ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
         var replyWritten = new TaskCompletionSource<BufferedPipeOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
         var allowPublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos", deferReservation: scenario == "cancel-reservation");
+        var stopStatus = scenario switch
+        {
+            "cooperative-fallback" => "stop-timeout",
+            "cooperative-before-launch" => "before-launch",
+            "cooperative-completed-packets" => "completed-packets",
+            _ when scenario.StartsWith("cooperative-", StringComparison.Ordinal) => "canceled",
+            _ => null
+        };
+        var worker = new CallbackFixture(fixture.Workspace, malformedEnd: scenario == "eos",
+            deferReservation: scenario == "cancel-reservation", stopStatus: stopStatus);
         var service = new PerformanceService(fixture.Workspace, fixture.Context, Build, null!, worker)
         {
             SpeechTime = scenario == "speech-expiry-during-live-check" ? time : TimeProvider.System,
@@ -202,6 +215,18 @@ internal static class Audio2FaceLiveServiceTests
                 && Claims(fixture.Workspace) == 1,
                 "exact protected open reserves one inferred attempt and selects the approved take, interval, installation, mapping and rig");
 
+            if (stopStatus == "before-launch")
+            {
+                check(Status(await client.Require("cancel")) == "accepted", "the owner can cancel before the admitted worker launches");
+                await worker.Stopping.WaitAsync(token);
+                worker.AllowRetirement();
+                var result = await serving.WaitAsync(token);
+                AssertTerminal(result, fixture, worker, "canceled", 0, 0, 0, check);
+                check(!ReadOutcome(fixture.Workspace).TryGetProperty("nativeStop", out _),
+                    "an accepted cancellation before native launch leaves no cooperative proof");
+                return;
+            }
+
             check(Samples(await client.Require("read-audio", frames: Block)).Length == 0,
                 "provider packets cannot authorize audio before the game pushes samples");
             check(Status(await client.Require("push-audio", sequence: 0, position: 0, frames: Block)) == "accepted",
@@ -244,15 +269,17 @@ internal static class Audio2FaceLiveServiceTests
                     "host interruption retains its original cancellation and exact charged reservation after retirement");
                 return;
             }
-            if (scenario is "cancel" or "claim-cancel" or "disconnect" or "claim-disconnect")
+            if (scenario is "cancel" or "claim-cancel" or "disconnect" or "claim-disconnect" || stopStatus is not null)
             {
                 var disconnected = scenario is "disconnect" or "claim-disconnect";
-                var changedClaim = scenario == "claim-cancel" ? worker.ChangeReservation() : null;
+                var changedClaim = scenario is "claim-cancel" or "cooperative-claim-cancel" ? worker.ChangeReservation() : null;
                 if (disconnected) client.Dispose();
                 else
                 {
                     check(Status(await client.Require("cancel", ticket: Ticket with { Generation = Ticket.Generation - 1 })) == "stale",
                         "only the selected actor generation can cancel this line");
+                    check(!worker.CooperativeStopRequested && !worker.HardStopRequested,
+                        "a foreign ticket cannot signal either native stop path");
                     if (changedClaim is null)
                         check(Status(await client.Require("cancel")) == "accepted", "a charged active actor receives its cancellation acknowledgement promptly");
                     else
@@ -266,6 +293,27 @@ internal static class Audio2FaceLiveServiceTests
                 await worker.Stopping.WaitAsync(token);
                 check(!serving.IsCompleted && !worker.Retired,
                     "stream completion waits for its owned resources to retire after cancellation or EOF");
+                if (stopStatus is not null)
+                    check(changedClaim is null
+                            ? worker.CooperativeStopRequested && !worker.HardStopRequested
+                            : worker.HardStopRequested && !worker.CooperativeStopRequested,
+                        "only the accepted ticket with an unchanged charged claim opens the cooperative stop window");
+                if (scenario == "cooperative-hard-cancel")
+                {
+                    hostStop!.Cancel();
+                    worker.AllowRetirement();
+                    try { _ = await serving.WaitAsync(token); }
+                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    {
+                        var interrupted = ReadOutcome(fixture.Workspace);
+                        check(interrupted.GetProperty("terminal").GetString() == "interrupted"
+                            && !interrupted.TryGetProperty("nativeStop", out _) && worker.AudioCleared,
+                            "hard cancellation during the stop window leaves no cooperative proof");
+                        return;
+                    }
+                    check(false, "hard cancellation overrides an accepted cooperative stop");
+                    return;
+                }
                 if (scenario == "claim-disconnect") changedClaim = worker.ChangeReservation(replaceFile: true);
                 worker.AllowRetirement();
                 if (changedClaim is not null)
@@ -275,8 +323,29 @@ internal static class Audio2FaceLiveServiceTests
                             : "cancel stops the worker promptly and preserves its changed charged reservation and failed outcome");
                     return;
                 }
+                if (stopStatus == "completed-packets")
+                {
+                    try { _ = await serving.WaitAsync(token); }
+                    catch (IOException error) when (error.Message.Contains("contradicts cooperative stop", StringComparison.Ordinal))
+                    {
+                        var failedStop = ReadOutcome(fixture.Workspace);
+                        check(failedStop.GetProperty("terminal").GetString() == "failed"
+                            && !failedStop.TryGetProperty("nativeStop", out _) && worker.AudioCleared,
+                            "completed callback packets prevent a cooperative claim after an accepted cancellation");
+                        return;
+                    }
+                    check(false, "cooperative stop rejects contradictory callback completion");
+                    return;
+                }
                 var terminal = await serving.WaitAsync(token);
                 AssertTerminal(terminal, fixture, worker, disconnected ? "disconnected" : "canceled", Block, Block, 401, check);
+                if (stopStatus is not null)
+                {
+                    var stop = ReadOutcome(fixture.Workspace).GetProperty("nativeStop");
+                    check(stop.GetProperty("guardianJobId").GetString() == GuardianJobId
+                        && stop.GetProperty("disposition").GetString() == (stopStatus == "canceled" ? "cooperative" : "forced-retirement"),
+                        "the live outcome distinguishes actual cooperative proof from the bounded forced fallback");
+                }
                 return;
             }
 
@@ -832,7 +901,8 @@ internal static class Audio2FaceLiveServiceTests
         }
     }
 
-    sealed class CallbackFixture(Workspace workspace, bool malformedEnd, bool deferReservation = false) : IPerformanceSpeech
+    sealed class CallbackFixture(Workspace workspace, bool malformedEnd, bool deferReservation = false,
+        string? stopStatus = null) : IPerformanceSpeech
     {
         static readonly long[] Ticks = [-267, 0, 267, 533, 800, 1067, 1333, 1600];
         static readonly float[] Weights = [0f, .1f, .4f, .8f, .5f, .3f, .2f];
@@ -882,7 +952,23 @@ internal static class Audio2FaceLiveServiceTests
         public Task<Audio2FaceProjection> Generate(SpeechNativeInput input, Func<CancellationToken, Task> reserve,
             CancellationToken cancellation) => throw new InvalidOperationException("Live fixture unexpectedly fell back to offline inference.");
 
+        CancellationToken cooperativeStopToken;
+        CancellationToken hardStopToken;
+        public bool CooperativeStopRequested => cooperativeStopToken.IsCancellationRequested;
+        public bool HardStopRequested => hardStopToken.IsCancellationRequested;
+
         public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+            CancellationToken stopRequested, CancellationToken cancellation)
+        {
+            cooperativeStopToken = stopRequested;
+            hardStopToken = cancellation;
+            return StartLiveCore(input, revalidate, reserve, cancellation);
+        }
+
+        public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+            CancellationToken cancellation) => StartLiveCore(input, revalidate, reserve, cancellation);
+
+        Audio2FaceLiveWorker StartLiveCore(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
             CancellationToken cancellation)
         {
             Interlocked.Increment(ref calls);
@@ -892,7 +978,33 @@ internal static class Audio2FaceLiveServiceTests
             var decoded = PcmWave.Decode(wave, input.PlayableStart.Value, input.PlayableEnd.Value, cancellation);
             samples = decoded.Samples;
             ProviderSamples = PcmWave.Resample(decoded, input.Installation.SamplingRate, cancellation).Length;
+            if (stopStatus is not null)
+            {
+                var completion = OwnCooperative(reserve, cancellation);
+                return new(decoded, ProviderSamples, input.Attempt + "/fixture-packets", completion, ReadPacket, VerifyClosedPackets)
+                    { GuardianOutcome = completion, VerifyStoppedPackets = VerifyStoppedPackets };
+            }
             return new(decoded, ProviderSamples, input.Attempt + "/fixture-packets", Own(reserve, cancellation), ReadPacket, VerifyClosedPackets);
+        }
+
+        void VerifyStoppedPackets(CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (stopStatus == "completed-packets")
+                throw new IOException("A completed Audio2Face callback stream contradicts cooperative stop.");
+        }
+
+        async Task<GpuGuardianOutcome?> OwnCooperative(Func<CancellationToken, Task> reserve, CancellationToken cancellation)
+        {
+            using var eitherStop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, cooperativeStopToken);
+            try { await Own(reserve, eitherStop.Token); }
+            catch (OperationCanceledException) when (CooperativeStopRequested && !cancellation.IsCancellationRequested)
+            {
+                if (stopStatus == "before-launch") throw new OperationCanceledException(cooperativeStopToken);
+                return new("bubo-gpu-guardian/v1", GuardianJobId,
+                    stopStatus == "stop-timeout" ? "stop-timeout" : "canceled", true, null);
+            }
+            return null;
         }
 
         Task VerifyClosedPackets(int expectedBatches, CancellationToken cancellation)

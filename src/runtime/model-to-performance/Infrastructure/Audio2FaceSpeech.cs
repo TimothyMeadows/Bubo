@@ -73,7 +73,14 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
     }
 
     public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
-        CancellationToken cancellation)
+        CancellationToken cancellation) => StartLiveCore(input, revalidate, reserve, cancellation, null);
+
+    public Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+        CancellationToken stopRequested, CancellationToken cancellation) => StartLiveCore(input, revalidate, reserve, cancellation,
+            stopRequested);
+
+    Audio2FaceLiveWorker StartLiveCore(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+        CancellationToken cancellation, CancellationToken? stopRequested)
     {
         if (input.Conditioning is not null)
             throw new InvalidOperationException("Internal Audio2Emotion conditioning is only available for offline speech.");
@@ -86,13 +93,18 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         {
             var packetDirectory = input.Attempt + "/packets";
             var packets = new Audio2FacePacketCapture(workspace.ResolveWrite(packetDirectory));
-            var completion = RunOwned(input, prepared, packetDirectory, incremental: true, reserve, cancellation, admission.Verify);
+            var completion = RunOwned(input, prepared, packetDirectory, incremental: true, reserve, cancellation, admission.Verify,
+                stopRequested);
             return new Audio2FaceLiveWorker(prepared.PlayableAudio!, prepared.ProviderSampleCount, packetDirectory,
                 completion, packets.Read, async (count, token) =>
             {
                 await completion.WaitAsync(token);
                 await packets.VerifyClosed(count, token);
-            });
+            })
+            {
+                GuardianOutcome = stopRequested is null ? null : completion,
+                VerifyStoppedPackets = stopRequested is null ? null : packets.VerifyStopped
+            };
         }
         catch
         {
@@ -222,11 +234,12 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         return new FileIdentity(relative, Convert.ToHexStringLower(hash.Hash!));
     }
 
-    async Task RunOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
-        Func<CancellationToken, Task> reserve, CancellationToken cancellation, Action<CancellationToken> verifyAuthority)
+    async Task<GpuGuardianOutcome?> RunOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
+        Func<CancellationToken, Task> reserve, CancellationToken cancellation, Action<CancellationToken> verifyAuthority,
+        CancellationToken? stopRequested = null)
     {
         using var crypto = BindLinuxCrypto(input.Installation.Worker, prepared.Closure, cancellation);
-        await LaunchOwned(input, prepared, resultPath, incremental, token =>
+        var outcome = await LaunchOwned(input, prepared, resultPath, incremental, token =>
         {
             // The guardian has already rehashed the declared files under the lease.
             // Check the complete directory inventory again so new dependencies cannot join the launch.
@@ -235,9 +248,10 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
                 _ = VerifyConditioning(input, token, () => verifyAuthority(token), verifyBytes: false);
             verifyAuthority(token);
             return reserve(token);
-        }, cancellation, crypto?.Identity, verifyAuthority);
+        }, cancellation, crypto?.Identity, verifyAuthority, stopRequested);
         _ = AdmitInstallation(input.Installation, cancellation);
         if (input.Conditioning is not null) _ = VerifyConditioning(input, cancellation, () => verifyAuthority(cancellation));
+        return outcome;
     }
 
     NativePerformanceDirectoryMover.Audio2FaceCryptoLease? BindLinuxCrypto(FileIdentity worker, FileIdentity[] dependencies,
@@ -252,9 +266,9 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
         return NativePerformanceDirectoryMover.HoldAudio2FaceCrypto(workspace.Resolve(companion.Path), companion.Sha256, cancellation);
     }
 
-    internal Task LaunchOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
+    internal async Task<GpuGuardianOutcome?> LaunchOwned(SpeechNativeInput input, PreparedSpeech prepared, string resultPath, bool incremental,
         Func<CancellationToken, Task> reserve, CancellationToken cancellation, string? linuxCryptoIdentity = null,
-        Action<CancellationToken>? verifyAuthority = null)
+        Action<CancellationToken>? verifyAuthority = null, CancellationToken? stopRequested = null)
     {
         var install = input.Installation;
         var scoped = prepared.Scope ?? ScopeSpeech(input, cancellation);
@@ -316,7 +330,10 @@ public sealed class Audio2FaceSpeech(Workspace workspace, HostExecutionContext h
             ParentVerifiedWave = new(input.Wav.Path, input.Wav.Sha256),
             AuthorityExpiresAt = prepared.Deadline
         };
-        return runner.RunGpu(spec, cancellation, VerifyAndReserve);
+        if (incremental && stopRequested is { } stop)
+            return await runner.RunGpuWithCooperativeStop(spec, stop, cancellation, VerifyAndReserve);
+        await runner.RunGpu(spec, cancellation, VerifyAndReserve);
+        return null;
     }
     public void VerifyExistingInstallation(SpeechInstallation installation, CancellationToken cancellation) =>
         _ = AdmitInstallation(installation, cancellation, requireMatchingPlatform: false);

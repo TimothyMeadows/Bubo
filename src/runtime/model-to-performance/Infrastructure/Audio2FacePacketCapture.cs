@@ -76,6 +76,20 @@ internal sealed class Audio2FacePacketCapture
         verifiedComplete = completion;
     }
 
+    public void VerifyStopped(CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        using var held = OpenDirectory() ?? throw new IOException("The stopped Audio2Face packet directory is missing.");
+        foreach (var name in held.Names())
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (name.Equals(CompleteName, StringComparison.OrdinalIgnoreCase)
+                || name.Equals(CompleteName + ".pending", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("A completed Audio2Face callback stream contradicts cooperative stop.");
+        }
+        held.VerifyCurrent();
+    }
+
     void VerifyNames(PhysicalPacketDirectory held, CancellationToken cancellation)
     {
         var expected = new HashSet<string>(captured.Keys, StringComparer.Ordinal) { CompleteName };

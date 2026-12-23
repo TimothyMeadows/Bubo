@@ -90,6 +90,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["platformSupported"] = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture
                 == System.Runtime.InteropServices.Architecture.X64 && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()),
             ["terminalClaim"] = true,
+            ["cooperativeStopEvidence"] = true,
             ["requiresStreamingWorkerBuild"] = true, ["installed"] = false, ["verified"] = false,
             ["smokeTested"] = false, ["qualified"] = false, ["liveSynthesis"] = false
         },

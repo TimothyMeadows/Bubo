@@ -60,9 +60,11 @@ Result files publish individually by renaming a closed pending file within the o
 | `frames-########.bin` | `BUBOAFB1` | `u32` sequence starting at zero, cumulative accepted input samples, and frame count from 1 to 256, then each frame as signed `i64` current and next sample timestamps and the ordered `float32` weights |
 | `complete.bin` | `BUBOAFC1` | `u32` batch count, total frame count and input sample count |
 
-The accumulator closes once when the complete source has been consumed. The worker publishes completion only after the final drain matches the SDK's exact frame count and the solver retires. An interrupted attempt may retain earlier packets. Use host ownership, admission and completion evidence before treating the stream as a successful operation. The private packet format is separate from the buffered result format and requires a matching host consumer and independent native qualification.
+The accumulator closes once when the complete source has been consumed. The worker publishes completion only after the final drain matches the SDK's exact frame count and the solver retires. An interrupted attempt may retain earlier packets. For an accepted cancellation of a charged live ticket, the guardian can send one stop command and a fresh challenge over the owned worker's input pipe. The rebuilt streaming worker checks the command between input and callback operations. It acknowledges the guardian job and challenge and exits with the reserved stop code after the final callback wait, CUDA synchronization and solver destruction. It leaves the callback stream incomplete. The guardian checks the matching acknowledgement and exit and confirms the entire owned job has retired. If the worker misses the two-second stop window, the guardian forces retirement. Authority deadlines and other hard cancellation remain active throughout. Older workers can use forced retirement, which leaves no cooperative stop proof.
 
-The standalone C++ test below exercises the identical CPU packet writer when no model or SDK is installed. It checks the exact bytes, signed timestamps, partial intake, batch boundaries, full completion and fail-closed session limits.
+Use host ownership, admission and completion evidence before treating the stream as a successful operation. The private packet format is separate from the buffered result format and requires a matching host consumer and independent native qualification.
+
+The standalone C++ test below exercises the CPU packet writer and stop control when no model or SDK is installed. It checks the exact bytes, signed timestamps, partial intake, batch boundaries, full completion, fail-closed session limits and inherited pipe commands.
 
 ```bash
 mkdir -p .bubo

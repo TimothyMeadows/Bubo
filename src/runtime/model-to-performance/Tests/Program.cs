@@ -51,6 +51,19 @@ void Reject(Action action, string name)
 }
 
 static Tick At(long value) => new(value);
+if (args is ["--audio2face-cooperative-stop-fixture"])
+{
+    await Audio2FaceOfflineGuardianFixture.RunCooperativeStop(Check);
+    if (assertions == 0) return 77;
+    Console.WriteLine($"PASS: {assertions} cooperative Audio2Face stop fixture assertions.");
+    return 0;
+}
+if (args is ["--audio2face-live-service-fixtures"])
+{
+    await Audio2FaceLiveServiceTests.Run(Check);
+    Console.WriteLine($"PASS: {assertions} Audio2Face live service assertions.");
+    return 0;
+}
 if (args is ["--audio2face-native-wide", var packetRoot])
 {
     Audio2FaceStreamTests.RunNativeWide(Path.GetFullPath(packetRoot), Check);
