@@ -91,19 +91,19 @@ public sealed partial class PerformanceService
                 || !windowProbes.Any(item => item?.GetValue<string>() == key.Probe))
                 throw new InvalidOperationException("A timing event requires an admitted contact probe inside its selected search window.");
             var kind = Text(probe, "kind");
-            var (minimum, maximum, physicalPair) = kind switch
+            var (minimum, maximum, pair) = kind switch
             {
                 ContactTiming.LipContactKind => (0, ContactValue(probe, "maximumGap"), PhysicalContactPair(probe)),
                 ContactTiming.LipToothContactKind => ReadLipToothProbe(probe),
                 _ => throw new InvalidOperationException("Contact timing uses lip-contact or lip-tooth-contact probes.")
             };
-            return new LipContactWindow(key.Window, key.Probe, physicalPair, ContactTick(window, "startTick"),
+            return new LipContactWindow(key.Window, key.Probe, pair.Declared, ContactTick(window, "startTick"),
                 ContactTick(window, "endTick"), ContactTick(window, "stepTicks"), maximum)
-                { Kind = kind, MinimumGap = minimum };
+                { Kind = kind, MinimumGap = minimum, EvaluatedPair = pair.Evaluated };
         }).ToArray();
     }
 
-    static (double Minimum, double Maximum, string PhysicalPair) ReadLipToothProbe(JsonObject probe)
+    static (double Minimum, double Maximum, (string Declared, string Evaluated) Pair) ReadLipToothProbe(JsonObject probe)
     {
         var minimum = ContactValue(probe, "minimumClearance");
         var maximum = ContactValue(probe, "maximumGap");
@@ -114,8 +114,8 @@ public sealed partial class PerformanceService
             || !ContactTiming.IsValidContactBand(ContactTiming.LipToothContactKind, minimum, maximum))
             throw new InvalidOperationException("Lip-tooth contact requires a calibrated point, a distinct tooth surface and a bounded signed contact band.");
         // The sealed GLB already fixes the surface name and geometry for each exact node.
-        var physicalPair = PerformanceJson.Hash(PerformanceJson.Encode(new { point = PhysicalContactPoint(first), teeth }));
-        return (minimum, maximum, physicalPair);
+        string HashPoint(bool evaluated) => PerformanceJson.Hash(PerformanceJson.Encode(new { point = PhysicalContactPoint(first, evaluated), teeth }));
+        return (minimum, maximum, (HashPoint(false), HashPoint(true)));
     }
 
     static bool TryContactMesh(JsonNode? node, out int index)
@@ -131,30 +131,43 @@ public sealed partial class PerformanceService
         record[field] is JsonValue value && value.TryGetValue<double>(out var number) && double.IsFinite(number)
             ? number : throw new InvalidOperationException("Contact evidence requires a finite number for " + field + ".");
 
-    static string PhysicalContactPair(JsonObject probe)
+    static (string Declared, string Evaluated) PhysicalContactPair(JsonObject probe)
     {
-        var first = PhysicalContactPoint(probe["first"] as JsonObject);
-        var second = PhysicalContactPoint(probe["second"] as JsonObject);
-        var points = new[] { first, second };
-        Array.Sort(points, StringComparer.Ordinal);
-        return PerformanceJson.Hash(PerformanceJson.Encode(points));
+        var firstPoint = probe["first"] as JsonObject;
+        var secondPoint = probe["second"] as JsonObject;
+        var first = PhysicalContactPoint(firstPoint);
+        var second = PhysicalContactPoint(secondPoint);
+        var evaluatedFirst = PhysicalContactPoint(firstPoint, evaluated: true);
+        var evaluatedSecond = PhysicalContactPoint(secondPoint, evaluated: true);
+        if (first == second || evaluatedFirst == evaluatedSecond)
+            throw new InvalidOperationException("Lip-contact evidence requires two distinct calibrated lip points.");
+        return (HashPair(first, second), HashPair(evaluatedFirst, evaluatedSecond));
+
+        static string HashPair(string left, string right)
+        {
+            var points = new[] { left, right };
+            Array.Sort(points, StringComparer.Ordinal);
+            return PerformanceJson.Hash(PerformanceJson.Encode(points));
+        }
     }
 
-    static string PhysicalContactPoint(JsonObject? point)
+    static string PhysicalContactPoint(JsonObject? point, bool evaluated = false)
     {
         if (point?["mesh"] is not JsonObject mesh || mesh["node"]?.GetValue<int>() is not (>= 0 and < 4096)
             || point["vertices"] is not JsonArray { Count: 3 } vertices || point["weights"] is not JsonArray { Count: 3 } weights)
             throw new InvalidOperationException("A measured lip-contact point requires an exact mesh vertex basis.");
         var terms = new (int Vertex, BigInteger Weight)[3];
+        var sum = BigInteger.Zero;
         for (var index = 0; index < terms.Length; index++)
         {
             if (vertices[index]?.GetValue<int>() is not int vertex || vertex is < 0 or >= 100_000
                 || weights[index]?.GetValue<double>() is not double weight || !double.IsFinite(weight) || weight is < 0 or > 1)
                 throw new InvalidOperationException("A measured lip-contact point has an invalid vertex or barycentric weight.");
-            terms[index] = (vertex, ExactWeight(weight));
+            var exact = ExactWeight(weight);
+            sum += exact;
+            terms[index] = (vertex, evaluated ? ExactWeight((float)weight) : exact);
         }
         Array.Sort(terms, (a, b) => a.Vertex.CompareTo(b.Vertex));
-        var sum = terms[0].Weight + terms[1].Weight + terms[2].Weight;
         if (terms[0].Vertex == terms[1].Vertex || terms[1].Vertex == terms[2].Vertex || Math.Abs(RoundedWeightSum(sum) - 1) > 1e-8)
             throw new InvalidOperationException("A measured lip-contact point needs distinct vertices and normalized barycentric weights.");
         var divisor = BigInteger.GreatestCommonDivisor(terms[0].Weight, BigInteger.GreatestCommonDivisor(terms[1].Weight, terms[2].Weight));

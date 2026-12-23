@@ -221,6 +221,26 @@ internal static class ContactTimingFixtures
         retained[0]!["first"] = JsonSerializer.SerializeToNode(Point(0, [.2, .4, .400000010000001]));
         reject(() => PerformanceService.TimingWindows(spec, events),
             "the timing reader rejects a barycentric total immediately outside the calibrated boundary");
+        retained[0]!["first"] = JsonSerializer.SerializeToNode(Point(0, Weights(0)));
+        retained[0]!["second"] = JsonSerializer.SerializeToNode(Point(0, Weights(1)));
+        reject(() => PerformanceService.TimingWindows(spec, events),
+            "the timing reader rejects two endpoints that resolve to the same calibrated point");
+        retained[0]!["first"] = JsonSerializer.SerializeToNode(Point(0, [.5, .5, 0]));
+        retained[0]!["second"] = JsonSerializer.SerializeToNode(Point(0, [.5 + Math.ScaleB(1, -30), .5 - Math.ScaleB(1, -30), 0]));
+        reject(() => PerformanceService.TimingWindows(spec, events),
+            "the timing reader rejects distinct declared weights that round to the same Blender point");
+        for (var index = 0; index < retained.Count; index++)
+        {
+            var perturbation = Math.ScaleB(index, -35);
+            retained[index]!["first"] = JsonSerializer.SerializeToNode(Point(0, [.5 + perturbation, .5 - perturbation, 0]));
+            retained[index]!["second"] = JsonSerializer.SerializeToNode(Point(1, [.5, .5, 0]));
+        }
+        windows = PerformanceService.TimingWindows(spec, events);
+        check(windows.Select(item => item.PhysicalPair).Distinct().Count() == 20
+            && windows.Select(item => item.EvaluatedPair).Distinct().Count() == 1,
+            "distinct authored boundaries can round to one Blender contact identity");
+        reject(() => ContactTiming.Score(clock, events, windows, aliases.SelectMany(alias => alias.Samples).ToArray()),
+            "twenty Blender-equivalent probes cannot turn one measured crossing into a passing timing report");
 
         static double[] Weights(int offset) =>
             [Math.ScaleB(4 * (scaleBase + offset), -54), Math.ScaleB(5 * (scaleBase + offset), -54), Math.ScaleB(6 * (scaleBase + offset), -54)];
