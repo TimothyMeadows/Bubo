@@ -30,6 +30,7 @@ python3 -I -B tests/test-performance-timed-visemes.py
 python3 -B tests/test-performance-native-integration.py --self-test
 python3 -B tests/test-performance-live-qualification.py --self-test
 python3 -B tests/test-performance-live-device.py --self-test
+python3 -B tests/test-performance-live-browser.py --self-test
 python3 -B tests/test-performance-waveout.py
 python3 tests/test-performance-blender.py --cpu-only
 python3 -B tests/test-motion-morph.py
@@ -41,6 +42,7 @@ python3 -B tests/test-performance-unity-staging.py
 python3 -B tests/test-performance-unreal-staging.py
 python3 -B tests/test-performance-unreal-player-staging.py
 if command -v node >/dev/null 2>&1; then
+  node tests/test-performance-live-browser.mjs --self-test
   node tests/test-performance-web-adapters.mjs
   node tests/test-performance-review-preview.mjs
   node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs

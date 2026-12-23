@@ -35,6 +35,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native live qualification harness checks failed.' }
     python -B -X utf8 tests/test-performance-live-device.py --self-test
     if ($LASTEXITCODE -ne 0) { throw 'Buffered playback device fixture checks failed.' }
+    python -B -X utf8 tests/test-performance-live-browser.py --self-test
+    if ($LASTEXITCODE -ne 0) { throw 'Buffered browser playback fixture checks failed.' }
     python -B -X utf8 tests/test-performance-waveout.py
     if ($LASTEXITCODE -ne 0) { throw 'Windows playback adapter checks failed.' }
     python -X utf8 tests/test-performance-blender.py --cpu-only
@@ -56,6 +58,8 @@ try {
     python -B -X utf8 tests/test-performance-unreal-player-staging.py
     if ($LASTEXITCODE -ne 0) { throw 'Unreal cooked-player staging checks failed.' }
     if (Get-Command node -ErrorAction SilentlyContinue) {
+        node tests/test-performance-live-browser.mjs --self-test
+        if ($LASTEXITCODE -ne 0) { throw 'Live browser pipe framing checks failed.' }
         node tests/test-performance-web-adapters.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Facial playback adapter checks failed.' }
         node tests/test-performance-review-preview.mjs

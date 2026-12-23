@@ -81,11 +81,11 @@ def write_tone(root):
     return {"path": path, "sha256": sha256((root / path).read_bytes()).hexdigest()}
 
 
-def fixture(root):
+def fixture(root, *, rig_fingerprint=None, generation=1, task=TASK):
     (root / "inputs").mkdir()
     wav = write_tone(root)
-    style = write_document(root, "inputs/style.json", {"fixture": TASK})
-    rig = {"rigFingerprint": sha256(b"Bubo buffered device synthetic jaw rig v1").hexdigest()}
+    style = write_document(root, "inputs/style.json", {"fixture": task})
+    rig = {"rigFingerprint": rig_fingerprint or sha256(b"Bubo buffered device synthetic jaw rig v1").hexdigest()}
     clock = {"rate": RATE, "length": str(LENGTH)}
     neutral = BINDING["jaw-open"]
     frames = [(0, neutral), (1200, neutral), (4800, 0.7), (14_400, 0.7), (24_000, neutral), (LENGTH, neutral)]
@@ -97,10 +97,10 @@ def fixture(root):
     selected = {"wav": wav, "face": face, "playableStart": "0", "playableEnd": str(LENGTH)}
     expiry = datetime.now(timezone.utc) + timedelta(minutes=2)
     admission = write_document(root, "inputs/admission.json", {
-        "schemaVersion": "bubo-buffered-live-admission/v1", "task": TASK, "purpose": PURPOSE,
+        "schemaVersion": "bubo-buffered-live-admission/v1", "task": task, "purpose": PURPOSE,
         "authorized": True, "expiresAt": expiry.isoformat(), **selected,
     })
-    ticket = {"session": str(uuid4()), "generation": 1}
+    ticket = {"session": str(uuid4()), "generation": generation}
     opened = {"schemaVersion": "bubo-buffered-live-open/v1", "optIn": True, "ticket": ticket,
               **selected, "admission": admission,
               "limits": {"rate": RATE, "audioChannels": 1, "capacity": 4_800, "maximumBlock": 1_200,
@@ -110,13 +110,13 @@ def fixture(root):
     open_ref = write_document(root, "inputs/open.json", opened)
     endpoint = "bubo-face-" + uuid4().hex
     request = write_document(root, "inputs/request.json", {
-        "schemaVersion": "bubo-performance-request/v1", "requestId": TASK,
+        "schemaVersion": "bubo-performance-request/v1", "requestId": task,
         "operation": "stream", "stream": {"optIn": True, "open": open_ref, "endpoint": endpoint},
     })
     references = [dict(ref, kind="input") for ref in (wav, face, open_ref, request)]
     references.extend((dict(style, kind="policy"), dict(admission, kind="rights")))
     context = write_document(root, "host.json", {
-        "schemaVersion": "bubo-host-context/v1", "projectRoot": str(root), "task": TASK,
+        "schemaVersion": "bubo-host-context/v1", "projectRoot": str(root), "task": task,
         "roots": {"state": "state", "staging": "staging", "tools": [], "inputs": ["inputs"], "outputs": []},
         "policy": {"pipeline": "BLENDER", "styleSha256": style["sha256"], "libraries": [],
                    "engine": {"effectiveEngine": "THREEJS", "selectionSource": "default",
@@ -225,14 +225,18 @@ def verify_device(measured, terminal, index):
 
 
 def verify_outcome(root, dispatch, control, envelope, measured, terminal, build, index):
+    progress = verify_device(measured, terminal, index)
+    return {**verify_session_outcome(root, dispatch, control, envelope, progress, terminal, build), **measured}
+
+
+def verify_session_outcome(root, dispatch, control, envelope, progress, terminal, build):
     request, request_ref, context, context_ref = dispatch
     data = native.check_envelope(envelope, "stream", dispatch)
-    progress = verify_device(measured, terminal, index)
     expected_terminal = {"close": "closed", "cancel": "canceled"}[terminal]
     native.require(data.get("stage") == "buffered-session-ended" and data.get("profile") == PROFILE
                    and data.get("ticket") == control["opened"]["ticket"]
                    and data.get("terminal") == expected_terminal and data.get("progress") == progress,
-                   "The protected Bubo result does not match the device observation.")
+                   "The protected Bubo result does not match the playback observation.")
     outcome_ref = native.file_ref(data["evidence"])
     prefix = context["roots"]["state"] + "/buffered-live/"
     native.require(re.fullmatch(re.escape(prefix) + r"[a-f0-9]{32}/outcome\.json", outcome_ref["path"]),
@@ -255,7 +259,7 @@ def verify_outcome(root, dispatch, control, envelope, measured, terminal, build,
     for reference in (request_ref, context_ref, started["open"]):
         native.document(root, reference)
     return {"terminal": expected_terminal, "ticket": data["ticket"], "outcome": outcome_ref, "started": started_ref,
-            "request": request_ref, "hostContext": context_ref, "runtimeBuildSha256": build, **measured}
+            "request": request_ref, "hostContext": context_ref, "runtimeBuildSha256": build}
 
 
 def qualify(options):
