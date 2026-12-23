@@ -47,6 +47,10 @@ def main():
           and performance['schemaVersions']['calibration'] == 'bubo-performance-calibration-plan/v1'
           and performance['schemaVersions']['morphGeometry'] == 'bubo-performance-morph-geometry/v1',
           'additive performance operations, package identity and morph geometry evidence')
+    check(performance['phaserAtlasBake'] == {
+        'engine': 'PHASERJS', 'handoff': 'hephaera-performance-atlas/v1',
+        'module': 'resources/model-to-performance/engines/phaserjs-atlas.mjs', 'mode': 'offline'},
+        'Phaser atlas preparation is an offline receiving module')
     live = performance['audio2FaceLive']
     check('stream' in performance['operations'] and live['operation'] == 'stream'
           and live['profile'] == 'audio2face-3d-regression' and live['transport'] == 'local-named-pipe'

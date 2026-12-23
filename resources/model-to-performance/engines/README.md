@@ -28,7 +28,25 @@ The game chooses `present('full')`, `present('reduced')` or `present('culled')` 
 
 Babylon.js accepts the exact face animation group from a right-handed scene imported with animation auto-start disabled. Supply the glTF primitive association for each instance. The receiver writes only the admitted morph and quaternion tracks. Leave the face group stopped and let the receiver sample it after body motion.
 
-Phaser requires a reviewed `hephaera-performance-atlas/v1` conversion with source package digest, `engine: "PHASERJS"`, texture key, neutral frame, sample clock, optional exact audio interval and ordered `{at, frame}` entries. Atlas names must exist in the loaded face-layer sprite texture. It drives discrete frames and releases to neutral on interruption. It requires explicitly authored or baked atlas frames.
+### Bake a Phaser face atlas
+
+Use `bakePhaserPerformanceAtlas` from `phaserjs-atlas.mjs` during an explicitly selected 2D asset preparation. The verified Bubo build advertises the module through `performance.phaserAtlasBake`. It reads the verified sealed GLB and bindings before allocating an atlas or rendering. Choose a fixed camera and framing for the face layer, the cell dimensions and an explicit rational output rate. Use a new texture key of at most 128 ASCII letters, numbers, periods, underscores or hyphens, starting with a letter or digit. JavaScript object prototype names are reserved. Render the calibrated neutral separately from the animated sample at tick zero.
+
+```js
+const {handoff, atlas, canvas} = await bakePhaserPerformanceAtlas({
+  inventory, read: readPublishedAsset, packageSha256,
+  texture: 'blacksmith-face', width: 96, height: 96,
+  frameRate: {numerator: 30, denominator: 1},
+  createCanvas: (width, height) => new OffscreenCanvas(width, height),
+  renderFrame: renderVerifiedFaceCell,
+  signal
+});
+const png = await canvas.convertToBlob({type: 'image/png'});
+```
+
+The trusted `renderVerifiedFaceCell` port receives `{sealed, bindings, glb}` and `{tick, neutral, signal}`. Load the supplied GLB into a disposable scene from those exact bytes. A Three.js authoring scene can call `prepareSealedThreePerformance` and `bindPerformanceReview` with a silent local review clock. Prepare for neutral. For each motion cell call `scrub(tick)` and `present()` before rendering the fixed camera. Return the cell canvas immediately, and retire the staging actor and its renderer when baking ends. This tool runs during asset preparation. The Phaser game receives just the resulting atlas image, frame rectangles, timing handoff and separately authorized audio asset.
+
+The bake samples each frame against the master clock, includes the exact terminal tick and keeps the sealed audio asset ID and interval. The atlas has a maximum side of 4096 pixels and a bounded number of cells. Choose shorter takes, smaller cells or a lower output rate if the selected layout exceeds the limit. Review the exact image, Phaser frame JSON and `hephaera-performance-atlas/v1` handoff together, including missed closures at the selected rate. Load the reviewed image and frame JSON using `handoff.texture` on an independent face-layer sprite, then bind it with `bindPhaserPerformance`. Playback switches discrete frames and returns to neutral on interruption. Existing authored atlases can use the same handoff.
 
 ## Native engines
 

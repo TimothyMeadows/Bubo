@@ -93,6 +93,18 @@ node tests/test-performance-web-browser.mjs \
 
 The last argument also accepts `babylon` or `phaser`. Both paths check the trusted unvoiced manifest before opening its bounded dependencies. Babylon.js renders two independent actors and measures split morphs, local jaw rotation and the body-owned hammer. Phaser presents a separate test atlas in Canvas and must restore neutral when interrupted during a visible wink. For each engine the report records decoded-audio source offsets and stops, advancing samples, retained pose against the actual audio clock at pause, seek and interruption, renderer and source identities. The evidence directory retains the three source package files, exact fixture and receiver modules, diagnostic audio and rendered captures. Run the focused byte-limit and shutdown tests with `node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs`. Speech articulation requires an independently qualified spoken fixture.
 
+### Opt-in Phaser atlas baking qualification
+
+Generate the same unvoiced Blender `PORTABLE` fixture. With the local Three.js 0.182.0, Phaser 3.90.0 and Playwright Core packages, run:
+
+```bash
+node tests/test-performance-phaser-atlas-browser.mjs \
+  PORTABLE PACKAGE_SHA256 THREE_NODE_MODULES PHASER_PACKAGE \
+  PLAYWRIGHT_NODE_MODULES BROWSER_EXECUTABLE NEW_EVIDENCE_DIRECTORY
+```
+
+The fixture loads the sealed GLB, renders an actual face atlas on WebGL2, and loads the generated frame data in Phaser Canvas. It keeps the atlas PNG, handoff, frame JSON and separate playback captures. It tests a controlled clock, asymmetric split morphs, two independent sprites, pause, terminal seek and interruption.
+
 ### Opt-in Godot playback qualification
 
 Use the same `PORTABLE` fixture and digest with the selected Godot 4 editor. Add `--pack` to exercise an exported PCK in the editor executable. On Windows ARM64, the following also exports and launches a standalone release player with its own PCK from a clean working directory. Supply the exact release template and its SHA-256 from the same Godot build. The runner uses the selected local executable and template files.
