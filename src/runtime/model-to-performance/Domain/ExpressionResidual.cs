@@ -92,90 +92,10 @@ public static partial class Mixer
             throw new InvalidOperationException("The expression residual profile only accepts unsigned weights on its selected signals.");
     }
 
-    static Dictionary<string, DeliveredClosure> BuildClosureCurves(IEnumerable<BoundResidual> residuals,
-        Clock clock, long[] frames, CancellationToken cancellation)
-    {
-        var result = new Dictionary<string, DeliveredClosure>(StringComparer.Ordinal);
-        var total = 0;
-        foreach (var group in residuals.GroupBy(binding => binding.Closure.Id, StringComparer.Ordinal))
-        {
-            cancellation.ThrowIfCancellationRequested();
-            var source = group.First();
-            var ticks = new SortedSet<long>(frames);
-            var guards = new HashSet<long>();
-            var events = IncludeSourceKeys(ticks, guards, clock, source.Speech, source.ClosureTrack);
-            var remaining = MaximumKeys - total;
-            CheckResidualBudget(ticks, remaining);
-            var levels = group.Select(binding => binding.Rule.ClosureThreshold)
-                .Append(source.Closure.Neutral).Append(source.Closure.Minimum).Append(source.Closure.Maximum).Distinct();
-            foreach (var level in levels)
-                IncludeThresholdCrossings(ticks, clock, source.Speech, source.ClosureTrack,
-                    UnmapWeight(source.Closure, source.ClosureTrack, level), remaining, cancellation);
-            guards.ExceptWith(ticks);
-            ticks.UnionWith(guards);
-            CheckResidualBudget(ticks, remaining);
-            var keys = new List<CurveKey>(ticks.Count);
-            var evaluated = 0;
-            foreach (var tick in ticks)
-            {
-                if ((evaluated++ & 255) == 0) cancellation.ThrowIfCancellationRequested();
-                var raw = SampleAt(tick, clock, source.Speech, source.ClosureTrack, events);
-                var weight = raw is double value ? MapWeight(source.Closure, source.ClosureTrack, value) : source.Closure.Neutral;
-                AppendKey(keys, guards, new CurveKey(new Tick(tick), weight));
-            }
-            total += keys.Count;
-            result.Add(group.Key, new DeliveredClosure([.. keys], guards));
-        }
-        return result;
-    }
-
-    static double UnmapWeight(RigChannel target, TrackChannel track, double level) =>
-        track.Neutral + (level - target.Neutral) / target.Gain;
-
-    static void CheckResidualBudget(SortedSet<long> ticks, int remaining)
-    {
-        if (ticks.Count > remaining)
-            throw new InvalidOperationException("The calibrated expression residual exceeds the output key budget.");
-    }
-
-    static void IncludeThresholdCrossings(SortedSet<long> ticks, Clock clock, SourceData source, TrackChannel track,
-        double threshold, int remaining, CancellationToken cancellation)
-    {
-        if (threshold is < 0 or > 1) return;
-        var anchors = source.TimeMap;
-        var segment = 0;
-        for (var index = 1; index < track.Keys.Length; ++index)
-        {
-            if ((index & 255) == 1) cancellation.ThrowIfCancellationRequested();
-            var before = track.Keys[index - 1];
-            var after = track.Keys[index];
-            if (before.Value is not double start || after.Value is not double end || (start >= threshold) == (end >= threshold))
-                continue;
-            var input = before.Tick.Value + (after.Tick.Value - before.Tick.Value) * ((threshold - start) / (end - start));
-            double crossing;
-            if (anchors is null) crossing = clock.Rate == source.Track.Clock.Rate ? input
-                : input * clock.Rate / source.Track.Clock.Rate;
-            else
-            {
-                if (input < anchors[0].SourceTick.Value || input > anchors[^1].SourceTick.Value) continue;
-                while (input > anchors[segment + 1].SourceTick.Value) segment++;
-                var a = anchors[segment];
-                var b = anchors[segment + 1];
-                crossing = a.DestinationTick.Value + (input - a.SourceTick.Value) * (b.DestinationTick.Value - a.DestinationTick.Value)
-                    / (b.SourceTick.Value - a.SourceTick.Value);
-            }
-            var first = checked((long)Math.Floor(crossing));
-            var last = checked((long)Math.Ceiling(crossing));
-            if (first >= 0 && first <= clock.Length.Value) ticks.Add(first);
-            if (last >= 0 && last <= clock.Length.Value) ticks.Add(last);
-            CheckResidualBudget(ticks, remaining);
-        }
-    }
-
     static Func<long, double> RefineResidual(SortedSet<long> ticks, Func<long, double> evaluate, int remaining,
         CancellationToken cancellation)
     {
-        CheckResidualBudget(ticks, remaining);
+        CheckCalibrationBudget(ticks, remaining);
         var boundaries = ticks.ToArray();
         var samples = new Dictionary<long, double>();
         for (var index = 1; index < boundaries.Length; ++index)
@@ -219,7 +139,7 @@ public static partial class Mixer
             if (bound <= MaximumResidualInterpolationError) return;
             var middle = left + duration / 2;
             ticks.Add(middle);
-            CheckResidualBudget(ticks, remaining);
+            CheckCalibrationBudget(ticks, remaining);
             Refine(left, middle);
             Refine(middle, right);
         }
@@ -252,29 +172,17 @@ public static partial class Mixer
         internal Func<long, double> Prepare(RigChannel channel, Clock clock, DeliveredClosure delivered,
             SortedSet<long> ticks, HashSet<long> guards, int remaining, CancellationToken cancellation)
         {
-            var expressionEvents = IncludeSourceKeys(ticks, guards, clock, Expression, ExpressionTrack);
-            var projected = 0;
-            foreach (var (tick, sourceTick) in expressionEvents)
-            {
-                if ((projected++ & 255) == 0) cancellation.ThrowIfCancellationRequested();
-                var actual = Timeline.Map(tick, clock, Expression.Track.Clock, Expression.TimeMap);
-                if (actual.Tick == sourceTick && actual.Fraction == 0) continue;
-                // A rounded source event keeps its original value at its owned
-                // tick. Isolate that override from continuous retime on both sides.
-                if (tick > 0) ticks.Add(tick - 1);
-                if (tick < clock.Length.Value) ticks.Add(tick + 1);
-                CheckResidualBudget(ticks, remaining);
-            }
-            var speechEvents = SpeechTrack is null ? null : IncludeSourceKeys(ticks, guards, clock, Speech, SpeechTrack);
+            var expressionEvents = IncludeSourceKeys(ticks, guards, clock, Expression, ExpressionTrack, cancellation);
+            var speechEvents = SpeechTrack is null ? null : IncludeSourceKeys(ticks, guards, clock, Speech, SpeechTrack, cancellation);
             foreach (var key in delivered.Keys) ticks.Add(key.Tick.Value);
             // Equal articulation weights can still separate observed and missing closure.
             ticks.UnionWith(delivered.AvailabilityGuards);
-            CheckResidualBudget(ticks, remaining);
+            CheckCalibrationBudget(ticks, remaining);
+            IncludeThresholdCrossings(ticks, clock, Speech, ClosureTrack, ClosureTrack.Neutral, remaining, cancellation);
+            IncludeThresholdCrossings(ticks, clock, Speech, ClosureTrack,
+                UnmapWeight(Closure, ClosureTrack, Rule.ClosureThreshold), remaining, cancellation);
             if (SpeechTrack is { } track)
-            {
-                IncludeThresholdCrossings(ticks, clock, Speech, track, UnmapWeight(channel, track, channel.Minimum), remaining, cancellation);
-                IncludeThresholdCrossings(ticks, clock, Speech, track, UnmapWeight(channel, track, channel.Maximum), remaining, cancellation);
-            }
+                IncludeClampCrossings(ticks, channel, clock, Speech, track, remaining, cancellation);
             IncludeThresholdCrossings(ticks, clock, Expression, ExpressionTrack, ExpressionTrack.Neutral, remaining, cancellation);
             IncludeThresholdCrossings(ticks, clock, Expression, ExpressionTrack, ExpressionTrack.Neutral + 1 / channel.Gain, remaining, cancellation);
             return Evaluate;

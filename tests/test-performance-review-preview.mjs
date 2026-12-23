@@ -6,6 +6,7 @@ import {pathToFileURL} from 'node:url';
 import {approvedAudio, decodedFrames, finalBodyX, finalWink, fixtureWave, initialBodyX, initialWink, makeReviewFixture, rate} from './performance-review-preview-fixture.mjs';
 import {bindClockedPerformance, bindClockedPerformanceReview} from '../resources/model-to-performance/engines/performance-clock.mjs';
 import {openThreePerformanceReview} from '../resources/model-to-performance/engines/threejs-performance-review.mjs';
+import {prepareLocalReviewSource} from '../resources/model-to-performance/engines/performance-review-source.mjs';
 
 let time = 0, sampled = 0;
 const silentOptions = {performance: {clock: {rate: 24000, length: '24000'}, audio: null},
@@ -87,6 +88,123 @@ const {audioContext, calls} = controlledAudioContext();
 let rendered, released = 0;
 const options = {THREE, GLTFLoader, runtime, cameras, localAudio, audioContext, render(current) { rendered = current; },
   releaseActor(imported) { assert.equal(imported.scene.parent, null); released++; }};
+
+{
+  const context = controlledAudioContext();
+  const sourceBytes = Uint8Array.from([1, 2, 3]);
+  const sourceImage = {};
+  let permitted = true, reads = 0, opens = 0, closed = 0, shown;
+  const seekOffsets = [];
+  const sourcePort = {approval: {schemaVersion: 'bubo-performance-source-preview/v1', purpose: 'local-performance-review',
+    packageSha256: runtime.packageSha256, sha256: createHash('sha256').update(sourceBytes).digest('hex'),
+    grantSha256: 'e'.repeat(64), mimeType: 'video/webm', bytes: 3, clock: {rate: 1000, length: '3000'},
+    anchors: [['0', '100'], ['12000', '1100'], ['24000', '1600']], expiresAt: '2099-01-01T00:00:00Z'},
+  assertCurrent(approval) { assert.equal(approval.grantSha256, 'e'.repeat(64)); return permitted; },
+  read() { reads++; return sourceBytes; },
+  open(contents) {
+    opens++;
+    assert.deepEqual(contents, sourceBytes);
+    return {image: sourceImage, seek(seconds) { seekOffsets.push(seconds); }, publish() {}, dispose() { closed++; }};
+  }};
+  const sourceOptions = {...options, audioContext: context.audioContext, releaseActor: undefined,
+    render(current) { shown = current.sourceView; }};
+  const scoped = await openThreePerformanceReview({...sourceOptions, localSource: sourcePort});
+  scoped.present();
+  await new Promise(setImmediate);
+  scoped.present();
+  assert.deepEqual(shown, {image: sourceImage, sourceTick: 100, presentedTick: 100, sourceRate: 1000, pending: false});
+  await scoped.seek(18000);
+  await new Promise(setImmediate);
+  scoped.present();
+  assert.equal(shown.sourceTick, 1350);
+  assert.equal(shown.presentedTick, 1350);
+  await scoped.step(-1);
+  await new Promise(setImmediate);
+  scoped.present();
+  assert.ok(shown.sourceTick < 1350);
+  const visited = seekOffsets.length;
+  scoped.selectPass('audio-only');
+  await scoped.seek(12000);
+  assert.equal(shown, undefined);
+  assert.equal(seekOffsets.length, visited);
+  scoped.selectPass('muted-motion');
+  await new Promise(setImmediate);
+  scoped.present();
+  assert.equal(shown.sourceTick, 1100);
+  assert.equal(seekOffsets.at(-1), 1.1);
+  permitted = false;
+  scoped.present();
+  assert.equal(shown, undefined);
+  assert.equal(closed, 1);
+  await scoped.dispose();
+  assert.equal(closed, 1);
+  await assert.rejects(openThreePerformanceReview({...sourceOptions, localSource: sourcePort}), /no longer authorized/);
+  assert.equal(reads, 1);
+  permitted = true;
+  const unopened = prepareLocalReviewSource(sourcePort, runtime.packageSha256, 24000);
+  permitted = false;
+  await assert.rejects(unopened, /no longer authorized/);
+  assert.equal(reads, 1);
+  permitted = true;
+  const corrupted = {...sourcePort, read() { return Uint8Array.from([0, 2, 3]); }};
+  await assert.rejects(openThreePerformanceReview({...sourceOptions, localSource: corrupted}), /approved bytes/);
+  assert.equal(opens, 1);
+  const unrelated = {...sourcePort, approval: {...sourcePort.approval, packageSha256: 'a'.repeat(64)}};
+  await assert.rejects(openThreePerformanceReview({...sourceOptions, localSource: unrelated}), /identify this candidate/);
+  const reversed = {...sourcePort, approval: {...sourcePort.approval, anchors: [['0', '200'], ['24000', '100']]}};
+  await assert.rejects(openThreePerformanceReview({...sourceOptions, localSource: reversed}), /monotonically/);
+  console.log('PASS: private source read, retimed seeking, frame stepping, muted-source isolation and rights revocation.');
+
+  let completeSeek, decoded, expiryClosed = 0;
+  const image = {sample: null};
+  const control = {...sourcePort, open() {
+    return {image, seek(seconds) {
+      decoded = seconds;
+      if (seconds === 1.1) return new Promise(resolve => { completeSeek = resolve; });
+    }, publish() { image.sample = decoded; }, dispose() { image.sample = null; expiryClosed++; }};
+  }};
+  const racing = await prepareLocalReviewSource(control, runtime.packageSha256, 24000);
+  racing.present(0, true, false);
+  await new Promise(setImmediate);
+  assert.equal(racing.present(0, true, false).image.sample, 0.1);
+  assert.equal(racing.present(12000, true, false).image, null);
+  await new Promise(setImmediate);
+  assert.equal(decoded, 1.1);
+  assert.equal(racing.present(0, true, false).image.sample, 0.1);
+  completeSeek();
+  await new Promise(setImmediate);
+  assert.equal(racing.present(0, true, false).image.sample, 0.1);
+  racing.dispose();
+  assert.equal(image.sample, null);
+
+  const lowRate = await prepareLocalReviewSource({...sourcePort, approval: {...sourcePort.approval,
+    clock: {rate: 1, length: '2'}, anchors: [['0', '0'], ['2', '2']]}}, runtime.packageSha256, 2);
+  lowRate.present(0, true, true);
+  await new Promise(setImmediate);
+  assert.notEqual(lowRate.present(0, true, true).image, null);
+  assert.equal(lowRate.present(1, true, true).image, null);
+  lowRate.dispose();
+
+  const expiry = {...control, approval: {...control.approval, expiresAt: new Date(Date.now() + 800).toISOString()}};
+  const expiring = await prepareLocalReviewSource(expiry, runtime.packageSha256, 24000);
+  const expired = expiryClosed + 1;
+  await new Promise(resolve => setTimeout(resolve, 900));
+  assert.equal(expiryClosed, expired);
+  assert.equal(expiring.present(0, true, false), null);
+
+  let lateOpen, retiredLate = 0;
+  const sourceLifetime = new AbortController();
+  const late = prepareLocalReviewSource({...sourcePort, open() {
+    return new Promise(resolve => { lateOpen = resolve; });
+  }}, runtime.packageSha256, 24000, sourceLifetime.signal);
+  while (!lateOpen) await new Promise(setImmediate);
+  sourceLifetime.abort(new Error('Review closed'));
+  await assert.rejects(late, /Review closed/);
+  lateOpen({dispose() { retiredLate++; }});
+  await new Promise(setImmediate);
+  assert.equal(retiredLate, 1);
+  console.log('PASS: pending decoded source frames never replace a paused prior image, and expiry and abort retire sources.');
+}
 const preview = await openThreePerformanceReview({...options, diagnostics: {packageSha256: runtime.packageSha256,
   notes: [{kind: 'lip-closure', tick: '12000', endTick: '12300', label: 'Synthetic closure window'}]}});
 const scene = new THREE.Scene();

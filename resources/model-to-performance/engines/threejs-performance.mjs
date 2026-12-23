@@ -51,6 +51,18 @@ function bindCurves(THREE, actor, clip, bindings, resolve, duration, tolerance) 
       fail('Invalid glTF node or primitive binding.');
     const object = resolve(node, primitive);
     if (!nodes.has(object) || object === actor) fail('Facial binding escaped the actor or targeted the actor root.');
+    // Retain the imported path, not just membership at bind time. A pooled
+    // subtree may move wholesale to a different actor between presentations.
+    const ancestry = [];
+    for (let current = object; current !== actor; current = current.parent) {
+      if (!nodes.has(current) || ancestry.length >= nodes.size) fail('Invalid facial target ancestry.');
+      ancestry.push(current);
+    }
+    function attached() {
+      for (let i = 0; i < ancestry.length; i++)
+        if (ancestry[i].parent !== (ancestry[i + 1] ?? actor)) return false;
+      return true;
+    }
     const track = matchingTracks.get(trackName);
     if (!track || track.createInterpolant.isInterpolantFactoryMethodGLTFCubicSpline
         || ![THREE.InterpolateLinear, THREE.InterpolateDiscrete].includes(track.getInterpolation()))
@@ -72,6 +84,7 @@ function bindCurves(THREE, actor, clip, bindings, resolve, duration, tolerance) 
     const curve = track.clone().createInterpolant();
     if (property === 'morphTargetInfluences') {
       const current = object.morphTargetInfluences;
+      const dictionary = object.morphTargetDictionary, geometry = object.geometry;
       if (!(track instanceof THREE.NumberKeyframeTrack) || !object.isMesh || !Array.isArray(current) || current.length !== width
           || !Array.isArray(binding.targets) || !binding.targets.length)
         fail('Imported primitive morph-target width differs from its binding.');
@@ -85,9 +98,16 @@ function bindCurves(THREE, actor, clip, bindings, resolve, duration, tolerance) 
         for (let key = 0; key < times.length; key++)
           range(values[key * width + index], min - 1e-6, max + 1e-6, 'Morph weight');
         claim(owned, object, index);
-        return {index, neutral, min, max, reduced: retained};
+        return {name, index, neutral, min, max, reduced: retained};
       });
-      return {reduced, apply(time, detail) {
+      function ownsTarget() {
+        if (!attached() || !object.isMesh || object.geometry !== geometry || object.morphTargetInfluences !== current
+            || current.length !== width || object.morphTargetDictionary !== dictionary) return false;
+        for (const {name, index} of targets)
+          if (!Object.hasOwn(dictionary, name) || dictionary[name] !== index) return false;
+        return true;
+      }
+      return {reduced, ownsTarget, apply(time, detail) {
         const sample = curve.evaluate(time);
         for (const {index, neutral, min, max, reduced: retained} of targets)
           current[index] = detail === 'reduced' && !retained ? neutral : Math.max(min, Math.min(max, sample[index]));
@@ -110,7 +130,8 @@ function bindCurves(THREE, actor, clip, bindings, resolve, duration, tolerance) 
     }
     checkRotation(...binding.neutral);
     for (let i = 0; i < values.length; i += 4) checkRotation(values[i], values[i + 1], values[i + 2], values[i + 3]);
-    return {reduced, apply(time) {
+    const rotation = object.quaternion;
+    return {reduced, ownsTarget: () => attached() && object.isBone && object.quaternion === rotation, apply(time) {
       object.quaternion.fromArray(curve.evaluate(time)).normalize();
     }, reset() {
       object.quaternion.copy(neutral);

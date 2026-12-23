@@ -98,8 +98,17 @@ function bindClock({
   let disposal;
   let prepared = false;
   let retirement;
-  const resetPose = () => curves.forEach(curve => curve.reset());
+  const owned = curve => !curve.ownsTarget || curve.ownsTarget();
+  const resetPose = () => { for (const curve of curves) if (owned(curve)) curve.reset(); };
   let lastTime = 0;
+
+  function requireTargets() {
+    if (curves.every(owned)) return;
+    // Stop the audio without writing a partial pose. Cleanup may still restore
+    // the channels that remain on this actor.
+    if (state === 'playing' || state === 'paused') endPlayback(false);
+    fail('A bound facial target changed or left its actor.');
+  }
 
   function enforce(...from) {
     if (flight || !from.includes(state)) fail('Operation is unavailable during ' + state + '.');
@@ -122,9 +131,14 @@ function bindClock({
         await Promise.allSettled([prior]);
       }
       controller.signal.throwIfAborted();
-      if (review && ['seek', 'pause', 'setRate'].includes(method) && playbackLost()) return false;
-      await transport[method](...args, operation);
-      return true;
+      const control = ['seek', 'pause', 'setRate'].includes(method);
+      if (control && playbackLost()) return false;
+      // Dispatch is deferred. Targets can change after the caller last presented
+      // or even after the public control returned its pending promise.
+      if (control || method === 'play') requireTargets();
+      const outcome = await transport[method](...args, operation);
+      // The transport's own output sample may have failed after our preflight.
+      return !(control && outcome?.state === 'lost');
     });
     flight = {task, controller};
     try {
@@ -149,7 +163,8 @@ function bindClock({
     const prior = flight;
     prior?.controller.abort(new Error('Performance generation retired.'));
     state = next;
-    releasing = ease && releaseMs ? {started: now(), channels: curves.map(curve => curve.release())} : null;
+    releasing = ease && releaseMs
+      ? {started: now(), channels: curves.filter(owned).map(curve => ({curve, apply: curve.release()}))} : null;
     if (!releasing && !holdPose) resetPose();
     await change('stop', [], next, prior?.task, next !== 'ended');
   }
@@ -169,6 +184,7 @@ function bindClock({
     async prepare() {
       if (retirement) await retirement;
       enforce('bound', 'ready', 'ended');
+      requireTargets();
       lastTime = 0;
       prepared = false;
       releasing = null;
@@ -180,6 +196,7 @@ function bindClock({
     play() {
       enforce('ready', 'paused');
       if (!prepared) fail('Prepare the performance before play.');
+      requireTargets();
       if (releasing) {
         releasing = null;
         resetPose();
@@ -192,6 +209,7 @@ function bindClock({
     },
     resume() {
       enforce('paused');
+      requireTargets();
       return change('play', [], 'playing');
     },
     async seek(position) {
@@ -211,7 +229,7 @@ function bindClock({
       if (!['full', 'reduced', 'culled'].includes(detail)) fail('Unknown facial presentation detail.');
       if (releasing) {
         const amount = Math.max(0, Math.min(1, (now() - releasing.started) / releaseMs));
-        releasing.channels.forEach(apply => apply(amount));
+        for (const {curve, apply} of releasing.channels) if (owned(curve)) apply(amount);
         if (amount === 1) releasing = null;
         return;
       }
@@ -222,6 +240,8 @@ function bindClock({
         endPlayback(true);
         return;
       }
+      // The host's clock callback may itself recycle an actor.
+      requireTargets();
       if (sample.state === 'scheduled' && !review) {
         resetPose();
         return;

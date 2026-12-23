@@ -13,6 +13,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
   let source;
   let scheduledAt;
   let position = 0;
+  let lastObserved = 0;
   let speed = 1;
   let retired = false;
   let terminal = false;
@@ -30,12 +31,21 @@ export function createWebAudioPerformanceTransport({context, destination = conte
 
   function read() {
     if (!source) return {state: terminal ? 'ended' : 'paused', tick: position};
-    if (context.state !== 'running') return {state: 'lost', tick: position};
+    if (context.state !== 'running') return {state: 'lost', tick: lastObserved};
     const {contextTime} = context.getOutputTimestamp();
-    if (!Number.isFinite(contextTime) || contextTime < 0) return {state: 'lost', tick: position};
+    if (!Number.isFinite(contextTime) || contextTime < 0) return {state: 'lost', tick: lastObserved};
     if (contextTime < scheduledAt) return {state: 'scheduled', tick: position};
     const tick = Math.min(range.length, position + Math.floor((contextTime - scheduledAt) * range.rate * speed));
+    lastObserved = tick;
     return {state: tick >= range.length ? 'ended' : 'playing', tick};
+  }
+
+  function suspendSource() {
+    const sample = read();
+    position = sample.tick;
+    stopSource();
+    terminal = false;
+    return sample;
   }
 
   function start() {
@@ -51,6 +61,7 @@ export function createWebAudioPerformanceTransport({context, destination = conte
       node.playbackRate.value = speed;
       node.connect(destination);
       node.start(scheduledAt, (range.start + position) / range.rate, (range.length - position) / range.rate);
+      lastObserved = position;
       source = node;
     } catch (error) {
       node.disconnect();
@@ -85,18 +96,17 @@ export function createWebAudioPerformanceTransport({context, destination = conte
     },
     pause({signal}) {
       signal.throwIfAborted();
-      position = read().tick;
-      stopSource();
-      terminal = false;
+      const sample = suspendSource();
+      if (sample.state === 'lost') return sample;
     },
     seek(tick, {signal}) {
       signal.throwIfAborted();
       ready();
       if (!Number.isSafeInteger(tick) || tick < 0 || tick > range.length) throw new Error('Seek exceeds the playable interval.');
       const restart = Boolean(source);
-      stopSource();
+      const sample = suspendSource();
+      if (sample.state === 'lost') return sample;
       position = tick;
-      terminal = false;
       if (restart) start();
     },
     setRate(value, {signal}) {
@@ -104,8 +114,8 @@ export function createWebAudioPerformanceTransport({context, destination = conte
       ready();
       if (!Number.isFinite(value) || value < 0.25 || value > 4) throw new Error('Playback rate is outside 0.25 through 4.');
       const restart = Boolean(source);
-      position = read().tick;
-      stopSource();
+      const sample = suspendSource();
+      if (sample.state === 'lost') return sample;
       speed = value;
       if (restart) start();
     },

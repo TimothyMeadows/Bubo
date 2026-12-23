@@ -19,7 +19,7 @@ const root = path.resolve(import.meta.dirname, '..');
 const take = '.hephaera/.cache/tasks/fixture/model-to-performance/actor/take-contact/';
 const clock = {rate: 24000, length: '103200'};
 const inventory = ['bindings.json', 'package.json', 'performance.glb'];
-const engineFiles = ['threejs-performance-review.mjs', 'performance-package.mjs', 'performance-clock.mjs',
+const engineFiles = ['threejs-performance-review.mjs', 'performance-review-source.mjs', 'performance-package.mjs', 'performance-clock.mjs',
   'threejs-performance.mjs', 'web-audio-performance.mjs'];
 const threeFiles = ['build/three.module.js', 'build/three.core.js', 'examples/jsm/loaders/GLTFLoader.js',
   'examples/jsm/utils/BufferGeometryUtils.js'];
