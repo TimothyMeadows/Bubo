@@ -25,6 +25,7 @@ python3 -B tests/test-performance-contact-qa.py
 python3 -I -B tests/test-performance-gnm.py
 python3 -B tests/test-performance-native-curves.py
 python3 -B tests/test-performance-godot-staging.py
+python3 -B tests/test-performance-unity-staging.py
 if command -v node >/dev/null 2>&1; then
   node tests/test-performance-web-adapters.mjs
   node tests/test-performance-review-preview.mjs

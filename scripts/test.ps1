@@ -45,6 +45,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native-engine curve handoff checks failed.' }
     python -B -X utf8 tests/test-performance-godot-staging.py
     if ($LASTEXITCODE -ne 0) { throw 'Godot performance package staging checks failed.' }
+    python -B -X utf8 tests/test-performance-unity-staging.py
+    if ($LASTEXITCODE -ne 0) { throw 'Unity performance package staging checks failed.' }
     if (Get-Command node -ErrorAction SilentlyContinue) {
         node tests/test-performance-web-adapters.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Facial playback adapter checks failed.' }
