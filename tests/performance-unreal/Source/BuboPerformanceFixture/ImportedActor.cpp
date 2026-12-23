@@ -25,6 +25,7 @@ IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, BuboPerformanceFixture, "B
 #include "Misc/ScopeExit.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Serialization/JsonSerializer.h"
+#include "Sound/SoundWave.h"
 
 THIRD_PARTY_INCLUDES_START
 #include <openssl/sha.h>
@@ -70,13 +71,44 @@ namespace
         return true;
     }
 
-    bool ImportMatches(const UAssetImportData* Data, const FMD5Hash& Source)
+    bool ImportMatches(const UAssetImportData* Data, TConstArrayView<uint8> Source, const TCHAR* Filename)
     {
-        if (!Data || !Source.IsValid())
+        if (!Data)
             return false;
+        FMD5 Hash;
+        Hash.Update(Source.GetData(), Source.Num());
+        FMD5Hash Import;
+        Import.Set(Hash);
         const auto& Files = Data->GetSourceData().SourceFiles;
-        return Files.Num() == 1 && Files[0].FileHash == Source
-            && FPaths::GetCleanFilename(Files[0].RelativeFilename).Equals(TEXT("performance.glb"), ESearchCase::CaseSensitive);
+        return Files.Num() == 1 && Files[0].FileHash == Import
+            && FPaths::GetCleanFilename(Files[0].RelativeFilename).Equals(Filename, ESearchCase::CaseSensitive);
+    }
+
+    bool VerifyImportedTone(const FString& Input, const FJsonObject& Audio)
+    {
+        constexpr int32 Rate = 24000;
+        constexpr int32 Frames = 50500;
+        // The guarded runner writes a fixed PCM16 RIFF header and authenticates every byte.
+        constexpr int32 HeaderSize = 44;
+        constexpr int32 PcmSize = Frames * sizeof(int16);
+        constexpr const TCHAR* Filename = TEXT("BuboFixtureTone.wav");
+        constexpr const TCHAR* ObjectPath = TEXT("/Game/BuboFixtureTone.BuboFixtureTone");
+        const FString WavPath = FPaths::Combine(Input, Filename);
+        TArray<uint8> Wav;
+        if (Audio.GetStringField(TEXT("object")) != ObjectPath || Audio.GetIntegerField(TEXT("rate")) != Rate ||
+            Audio.GetIntegerField(TEXT("frames")) != Frames || Audio.GetIntegerField(TEXT("playableStart")) != 1200 ||
+            Audio.GetIntegerField(TEXT("playableEnd")) != 49200 ||
+            !ReadBytes(WavPath, HeaderSize + PcmSize, Wav) || Wav.Num() != HeaderSize + PcmSize ||
+            Digest(Wav) != Audio.GetStringField(TEXT("sha256")))
+            return false;
+
+        const auto* Wave = LoadObject<USoundWave>(nullptr, ObjectPath);
+        TArray<uint8> Imported;
+        uint32 SampleRate = 0;
+        uint16 Channels = 0;
+        return Wave && ImportMatches(Wave->AssetImportData, Wav, Filename) &&
+            Wave->GetImportedSoundWaveData(Imported, SampleRate, Channels) && SampleRate == Rate && Channels == 1 &&
+            Imported.Num() == PcmSize && FMemory::Memcmp(Imported.GetData(), Wav.GetData() + HeaderSize, PcmSize) == 0;
     }
 
     FQuat ReadQuaternion(const FJsonObject& Object, const TCHAR* Key)
@@ -86,28 +118,33 @@ namespace
         return FQuat(Values[0]->AsNumber(), Values[1]->AsNumber(), Values[2]->AsNumber(), Values[3]->AsNumber());
     }
 
-    bool SectionDeforms(USkeletalMesh* Mesh, FName Target, int32 Section)
+    bool SectionHasExpectedDeformation(USkeletalMesh* Mesh, FName Target, int32 Section, bool ShouldDeform)
     {
         const FSkeletalMeshRenderData* Render = Mesh->GetResourceForRendering();
         const UMorphTarget* Morph = Mesh->FindMorphTarget(Target);
         if (!Render || Render->LODRenderData.IsEmpty() || !Morph)
             return false;
         const auto& Sections = Render->LODRenderData[0].RenderSections;
-        if (!Sections.IsValidIndex(Section) || !Morph->HasDataForSection(0, Section))
+        if (!Sections.IsValidIndex(Section))
             return false;
         const uint32 First = Sections[Section].BaseVertexIndex;
         const uint32 Count = Sections[Section].NumVertices;
         int32 DeltaCount = 0;
         const FMorphTargetDelta* Deltas = Morph->GetMorphTargetDelta(0, DeltaCount);
-        if (!Deltas)
+        if (Count == 0 || !Deltas || DeltaCount <= 0)
             return false;
+        bool Deforms = false;
         for (int32 Index = 0; Index < DeltaCount; ++Index)
         {
             const auto& Delta = Deltas[Index];
-            if (Delta.SourceIdx >= First && Delta.SourceIdx - First < Count && !Delta.PositionDelta.IsNearlyZero())
-                return true;
+            if (Delta.SourceIdx >= First && Delta.SourceIdx - First < Count)
+            {
+                if (Delta.PositionDelta.ContainsNaN())
+                    return false;
+                Deforms |= !Delta.PositionDelta.IsNearlyZero();
+            }
         }
-        return false;
+        return Deforms == ShouldDeform && (!Deforms || Morph->HasDataForSection(0, Section));
     }
 
     struct FFixtureActor
@@ -227,15 +264,19 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
 
     auto* Imported = LoadObject<USkeletalMesh>(nullptr, *Basis->GetStringField(TEXT("mesh")));
     auto* Idle = LoadObject<UAnimSequence>(nullptr, *Basis->GetStringField(TEXT("body")));
-    FMD5 SourceMd5;
-    SourceMd5.Update(Glb.GetData(), Glb.Num());
-    FMD5Hash SourceImport;
-    SourceImport.Set(SourceMd5);
     if (!Imported || !Idle || Idle->GetFName() != FName(TEXT("ForgeIdle")) || !Idle->GetSkeleton() || Imported->GetSkeleton() != Idle->GetSkeleton() ||
-        !ImportMatches(Imported->GetAssetImportData(), SourceImport) ||
-        !ImportMatches(Idle->AssetImportData, SourceImport) || Idle->GetPlayLength() <= 0)
+        !ImportMatches(Imported->GetAssetImportData(), Glb, TEXT("performance.glb")) ||
+        !ImportMatches(Idle->AssetImportData, Glb, TEXT("performance.glb")) || Idle->GetPlayLength() <= 0)
     {
         AddError(TEXT("The reviewed mesh and body animation must load and retain import metadata for the exact GLB."));
+        return false;
+    }
+    const bool HasAudio = Basis->HasField(TEXT("audio"));
+    const TSharedPtr<FJsonObject>* Audio = nullptr;
+    if (HasAudio && (!Basis->TryGetObjectField(TEXT("audio"), Audio) || !Audio || !Audio->IsValid() ||
+        !VerifyImportedTone(Input, **Audio)))
+    {
+        AddError(TEXT("The imported diagnostic SoundWave must retain the bound WAV source and exact mono PCM."));
         return false;
     }
 
@@ -255,9 +296,12 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
         {
             Route.SourcePrimitive = RouteObject->GetIntegerField(TEXT("primitive"));
             Route.SourceTarget = RouteObject->GetIntegerField(TEXT("targetIndex"));
-            if (!SectionDeforms(Imported, Route.ImportedTarget, RouteObject->GetIntegerField(TEXT("section"))))
+            // The fixture's left lid is intentionally neutral on its first primitive.
+            const bool ShouldDeform = Route.Id != TEXT("blink.left") || Route.SourcePrimitive != 0;
+            if (!SectionHasExpectedDeformation(Imported, Route.ImportedTarget,
+                                              RouteObject->GetIntegerField(TEXT("section")), ShouldDeform))
             {
-                AddError(TEXT("An imported facial route has no nonzero deformation in its reviewed mesh section."));
+                AddError(TEXT("An imported facial route lost its reviewed section deformation or neutral delta."));
                 return false;
             }
         }
@@ -398,6 +442,8 @@ bool FBuboImportedPerformanceTest::RunTest(const FString& Parameters)
     Observations->SetNumberField(TEXT("handMotionCm"), HandMotion);
     Observations->SetNumberField(TEXT("propMotionCm"), PropMotion);
     Observations->SetArrayField(TEXT("propAttachmentPath"), Attachment);
+    if (HasAudio)
+        Observations->SetBoolField(TEXT("audioImportVerified"), true);
     Basis->SetStringField(TEXT("editorSha256"), EditorDigest);
     Basis->SetStringField(TEXT("ubtSha256"), UbtDigest);
     const auto Report = MakeShared<FJsonObject>();

@@ -20,6 +20,10 @@ ENGINES = ROOT / "resources/model-to-performance/engines"
 NAME = "BuboPerformanceFixture"
 TEST_NAME = "Bubo.Performance.ImportedActor"
 INPUTS = "BuboPerformanceInput"
+PLAYER_AUDIO_NAME = "BuboFixtureTone.wav"
+PLAYER_AUDIO_ASSET = "BuboFixtureTone.uasset"
+PLAYER_AUDIO_CLOCK = {"object": "/Game/BuboFixtureTone.BuboFixtureTone", "rate": 24000,
+                      "frames": 50500, "playableStart": 1200, "playableEnd": 49200}
 CONTENT_SUFFIXES = {".uasset", ".uexp", ".ubulk", ".uptnl"}
 SAFE_NAME = re.compile(r"[A-Za-z0-9_]+\Z")
 SAFE_PATH = re.compile(r"/Game/(?:[A-Za-z0-9_]+/)*([A-Za-z0-9_]+)\.\1\Z")
@@ -252,7 +256,7 @@ def convert_package(package, expected, curves, log):
     return identity
 
 
-def stage_inputs(args, output):
+def stage_inputs(args, output, *, player_audio=False):
     project = output / "project"
     project.mkdir()
     package = output / "portable"
@@ -260,6 +264,8 @@ def stage_inputs(args, output):
     glb_hash = sealed["glb"]["sha256"]
     content = stage_content(staging.checked_path(args.content, directory=True),
                             project / "Content", args.content_sha256)
+    require(not player_audio or any(row["path"] == PLAYER_AUDIO_ASSET for row in content),
+            "Cooked-player qualification requires the reviewed BuboFixtureTone SoundWave in Content.")
     (output / "content-inventory.json").write_bytes(canonical(content))
 
     inputs = project / INPUTS
@@ -297,6 +303,10 @@ def stage_inputs(args, output):
         "hand": receipt["hand"],
         "prop": receipt["prop"],
     }
+    if player_audio:
+        wav = inputs / PLAYER_AUDIO_NAME
+        staging.stage_wav(wav)
+        basis["audio"] = PLAYER_AUDIO_CLOCK | {"sha256": staging.digest(wav)}
     staging.write_json(inputs / "basis.json", basis)
     return project, basis, content
 
@@ -329,6 +339,9 @@ def verify_editor_report(automation, native, basis, nonce):
                     ("sourceImportVerified", "twoActors", "sectionDeltas", "bodyPreserved",
                      "unbound", "bodyPreservedAfterUnbind")),
             "Missing Unreal imported actor observations.")
+    if "audio" in basis:
+        require(measures.get("audioImportVerified") is True,
+                "The imported SoundWave lacks exact source PCM verification.")
     for key, expected in {"leftPeak": 0.825, "rightPeak": 0.16, "otherLeft": 0.075, "otherRight": 0.0,
                           "leftMid": 0.45, "rightMid": 0.08, "leftReset": 0.075, "rightReset": 0.0,
                           "jawRadians": 0.3}.items():
@@ -390,6 +403,7 @@ def execute_editor(args, output, project, basis, content, editor, ubt):
     verify_editor_report(strict_json(report / "index.json"), native, basis, nonce)
     verify_converter_digests(basis)
     staging.write_json(output / "qualification.json", native)
+    return native
 
 
 def main():
