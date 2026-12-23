@@ -16,12 +16,12 @@ python -B tests/test-performance-unity.py --unity $unity --seed-project $seed `
 
 Inspect `qualification.json` for the actual transform paths and local rest rotations, meshes, submeshes, blend shapes and imported clip names. Reconcile the submesh routes against the source primitive ownership and calibrate the expected signed jaw axis against this importer. Review the route map together with the exact import receipt and keep the inspection directory intact. Its GLB `.meta` records the original import settings and is copied into the separate playback project. Use the same physical Editor, seed contents and sealed package for playback.
 
-Save a local `bubo-unity-performance-routes/v2` JSON with these fields. Use exact names reported by the inspection with no leading slash. Use separate paths and submesh zero for split renderers, or use the distinct verified submesh per primitive if the importer merges them into one renderer.
+Save a local `bubo-unity-performance-routes/v3` JSON with these fields. Use exact names reported by the inspection with no leading slash. Use separate paths and submesh zero for split renderers, or use the distinct verified submesh per primitive if the importer merges them into one renderer.
 
 | Field | Value |
 |---|---|
-| `schemaVersion` | `bubo-unity-performance-routes/v2` |
-| `bindingBasis` | Exact `observations.bindingBasis` object from the reviewed import report. It binds the Editor executable and version, physical seed, sealed package and GLB, curves, actual importer implementation asset, and native dependency and metadata digests. |
+| `schemaVersion` | `bubo-unity-performance-routes/v3` |
+| `bindingBasis` | Exact `observations.bindingBasis` object from the reviewed import report. It binds the Editor executable and version, physical seed, sealed package and GLB, curves, importer implementation asset, native dependency and metadata digests, and the reconciled imported output fingerprint. |
 | `bodyRoot`, `hand`, `hammer` | Imported rig root, `HandR` and its `Hammer` child, relative to the instantiated actor |
 | `jawAxis` | Independently calibrated signed unit XYZ axis in the imported jaw's local-rest space |
 | `channels` | Five exact route objects as described below |
@@ -46,6 +46,8 @@ python -B tests/test-performance-unity.py --unity $unity --seed-project $seed `
   --inspection $inspection --inspection-sha256 $inspectionDigest --evidence .bubo/unity-playback
 ```
 
-Playback rechecks the exact import at Play Mode entry and creates a disposable scene with two independently bound instances of the imported asset. It verifies the driver's morph scale against the actual full-deformation frame and measures baked neutral and peak vertex movement for each lid route on both source primitives. It samples imported `ForgeIdle` for hand and hammer motion. The fixture separately creates `SyntheticBodyJawCompetition` to write a measured negative local jaw angle before the positive facial overlay. It checks the root, hand and hammer transforms across those facial writes.
+Inspection records `observations.importedOutput` from the actual imported prefab and `ForgeIdle` AnimationClip. Its fingerprint covers hierarchy, local transforms and activation, each renderer's mesh and submeshes, vertex data, indices, skin bind poses and all per-vertex influences, morph deltas and frames, and the imported body's curve bindings and keys. Playback recomputes those observations before entering Play Mode and again before binding the actors. A repeat import with unchanged settings and different output fails the reviewed comparison. [Unity mesh bone weights](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Mesh.GetAllBoneWeights.html) · [Unity imported animation curves](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AnimationUtility.GetEditorCurve.html)
+
+Playback creates a disposable scene with two independently bound instances of the imported asset. It verifies the driver's morph scale against the actual full-deformation frame and measures baked neutral and peak vertex movement for each lid route on both source primitives. It samples imported `ForgeIdle` for hand and hammer motion. The fixture separately creates `SyntheticBodyJawCompetition` to write a measured negative local jaw angle before the positive facial overlay. It checks the root, hand and hammer transforms across those facial writes.
 
 The scene samples the actual `AudioSource.timeSamples` position, then pauses, resumes and seeks. It interrupts the first actor, checks that audio stopped and the stale binding rejects a sample, and binds a new neutral instance while the second actor stays unchanged. The Editor report identifies the exact import, staging bytes, measured deformation and decoded positions. It covers Unity Editor play mode. Packaged player, rendered appearance, hardware output latency and target-device checking remain separate. [Unity AudioSource sample position](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AudioSource-timeSamples.html)

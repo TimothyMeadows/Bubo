@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ENGINES = ROOT / "resources/model-to-performance/engines"
 TEST = ROOT / "tests/performance-unity/UnityPerformanceQualification.cs"
+SNAPSHOT = TEST.with_name("UnityImportedOutput.cs")
 FOLDER = "BuboPerformanceQualification"
 PACKAGE = {"package.json", "bindings.json", "performance.glb"}
 SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -25,7 +26,8 @@ MAX_SEED_BYTES = 512 * 1024 * 1024
 COMMON_BASIS = ("editorVersion", "editorSha256", "seedSha256", "packageSha256", "glbSha256",
                 "rigFingerprint", "clip", "curvesSha256")
 IMPORT_BASIS = ("importerType", "importerAssembly", "importerAsset", "importerAssetGuid",
-                "importerSha256", "importedAssetDigest", "glbMetaSha256")
+                "importerSha256", "importedAssetDigest", "glbMetaSha256", "importedOutputSha256")
+OUTPUT_SCHEMA = "bubo-unity-imported-output/v1"
 
 
 def checked_path(path, *, directory=False):
@@ -73,23 +75,60 @@ def verify_basis(basis, inputs):
     if any(not isinstance(basis[key], str) or not basis[key] for key in basis):
         raise ValueError("The qualification import basis needs complete string identities.")
     if (any(basis[key] != inputs[key] for key in COMMON_BASIS)
-            or not SHA.fullmatch(basis["importerSha256"]) or not SHA.fullmatch(basis["glbMetaSha256"])
+            or any(not SHA.fullmatch(basis[key]) for key in ("importerSha256", "glbMetaSha256", "importedOutputSha256"))
             or any(not re.fullmatch(r"[0-9a-f]{32}", basis[key]) for key in ("importedAssetDigest", "importerAssetGuid"))
             or not basis["importerAsset"].startswith("Assets/") or any(part in {"", ".", ".."} for part in basis["importerAsset"].split("/"))
             or "\\" in basis["importerAsset"]):
         raise ValueError("The reviewed basis differs from the selected Editor, physical seed, sealed package, or importer.")
 
 
+def verify_imported_output(value, expected, *, require_body):
+    if (not isinstance(value, dict) or set(value) != {"schemaVersion", "hierarchySha256", "forgeIdleSha256",
+            "forgeIdlePresent", "forgeIdleBindings", "forgeIdleKeys", "renderers"} or value["schemaVersion"] != OUTPUT_SCHEMA):
+        raise ValueError("Missing deterministic imported prefab, renderer and ForgeIdle observations.")
+    for field in ("hierarchySha256", "forgeIdleSha256"):
+        if not isinstance(value[field], str) or not SHA.fullmatch(value[field]):
+            raise ValueError("Invalid imported hierarchy or body fingerprint.")
+    present, bindings, keys = (value[key] for key in ("forgeIdlePresent", "forgeIdleBindings", "forgeIdleKeys"))
+    if (type(present) is not bool or type(bindings) is not int or not 0 <= bindings <= 2048
+            or type(keys) is not int or not 0 <= keys <= 100_000 or not present and (bindings or keys)
+            or require_body and (not present or not bindings or not keys)):
+        raise ValueError("Missing bounded evidence of the actual imported ForgeIdle curves.")
+    lines = [OUTPUT_SCHEMA, value["hierarchySha256"], value["forgeIdleSha256"], f"{int(present)} {bindings} {keys}"]
+    seen = set()
+    renderers = value["renderers"]
+    if not isinstance(renderers, list) or not 1 <= len(renderers) <= 256:
+        raise ValueError("Missing bounded actual renderer observations.")
+    for row in renderers:
+        if (not isinstance(row, dict) or set(row) != {"path", "kind", "geometrySha256", "bindingSha256",
+                "node", "ordinal", "vertices", "submeshes"} or not isinstance(row["path"], str)
+                or not isinstance(row["kind"], str) or not row["kind"]
+                or any(type(row[key]) is not int or not low <= row[key] <= high
+                       for key, low, high in (("node", 0, 255), ("ordinal", 0, 255), ("vertices", 1, 65000), ("submeshes", 1, 128)))
+                or any(not isinstance(row[key], str) or not SHA.fullmatch(row[key]) for key in ("geometrySha256", "bindingSha256"))):
+            raise ValueError("Invalid actual imported renderer evidence.")
+        slot = (row["node"], row["ordinal"])
+        if slot in seen:
+            raise ValueError("Repeated actual imported renderer identity.")
+        seen.add(slot)
+        lines.append(f"{row['geometrySha256']} {row['bindingSha256']}")
+    fingerprint = hashlib.sha256(("\n".join(lines) + "\n").encode()).hexdigest()
+    if fingerprint != expected:
+        raise ValueError("The actual imported prefab, renderer or body fingerprints differ from the reviewed basis.")
+    return value
+
+
 def stage_reviewed_routes(route_file, route_hash, inspection_file, inspection_hash, assets, inputs):
     inspection = read_exact_json(inspection_file, inspection_hash, 1024 * 1024)
     observations = inspection.get("observations", {})
     basis = observations.get("bindingBasis")
-    if (observations.get("schemaVersion") != "bubo-unity-performance-editor/v2" or observations.get("status") != "passed"
+    if (observations.get("schemaVersion") != "bubo-unity-performance-editor/v3" or observations.get("status") != "passed"
             or observations.get("inputs", {}).get("mode") != "inspect" or observations.get("checks") != ["actual-glb-import"]):
         raise ValueError("The route map requires a successful exact import inspection receipt.")
     verify_basis(basis, inputs)
+    output = verify_imported_output(observations.get("importedOutput"), basis["importedOutputSha256"], require_body=True)
     routes = read_exact_json(route_file, route_hash)
-    if routes.get("schemaVersion") != "bubo-unity-performance-routes/v2" or routes.get("bindingBasis") != basis:
+    if routes.get("schemaVersion") != "bubo-unity-performance-routes/v3" or routes.get("bindingBasis") != basis:
         raise ValueError("The reviewed routes do not bind the same exact inspected import.")
     copy_file(route_file, assets / "routes.json", 65_536)
     if digest(assets / "routes.json") != route_hash:
@@ -98,7 +137,7 @@ def stage_reviewed_routes(route_file, route_hash, inspection_file, inspection_ha
     copy_file(original_meta, assets / "performance.glb.meta", 65_536)
     if digest(assets / "performance.glb.meta") != basis["glbMetaSha256"]:
         raise ValueError("The original importer settings differ from the exact inspection.")
-    return basis
+    return basis, output
 
 
 def validate_playback(report):
@@ -309,16 +348,17 @@ def main():
          "--package-sha256", args.package_sha256, "--output", str(curves)], ROOT, evidence / "conversion.log", 90)
     for source, target in [(staging / "performance.glb", assets / "performance.glb"),
                            (ENGINES / "unity/PerformanceFaceDriver.cs", assets / "PerformanceFaceDriver.cs"),
-                           (TEST, assets / TEST.name)]:
+                           (TEST, assets / TEST.name), (SNAPSHOT, assets / SNAPSHOT.name)]:
         copy_file(source, target, 64 * 1024 * 1024)
     stage_wav(assets / "diagnostic.wav")
     inputs = {"mode": "inspect" if args.inspect_import else "playback", "editorVersion": version, "editorSha256": editor_hash,
               "seedSha256": seed_hash, "packageSha256": args.package_sha256, "glbSha256": sealed["glb"]["sha256"],
               "rigFingerprint": sealed["rigFingerprint"], "clip": sealed["clip"], "curvesSha256": digest(curves),
               "driverSha256": digest(assets / "PerformanceFaceDriver.cs"), "fixtureSha256": digest(assets / TEST.name),
+              "snapshotSha256": digest(assets / SNAPSHOT.name),
               "routesSha256": args.routes_sha256 or "", "inspectionSha256": args.inspection_sha256 or "",
               "audioSha256": digest(assets / "diagnostic.wav")}
-    reviewed_basis = None if args.inspect_import else stage_reviewed_routes(
+    reviewed_basis, reviewed_output = (None, None) if args.inspect_import else stage_reviewed_routes(
         args.routes, args.routes_sha256, args.inspection, args.inspection_sha256, assets, inputs)
     write_json(assets / "inputs.json", inputs)
     if digest(checked_path(engine)) != editor_hash:
@@ -334,18 +374,20 @@ def main():
         checks.update({"split-primitive-deltas", "baked-neutral-and-peak-morphs", "two-independent-actors", "body-root-hand-prop",
                        "competing-body-jaw", "signed-jaw",
                        "decoded-audio-clock", "pause", "resume", "seek", "interrupt", "actor-retirement-and-rebind"})
-    if (report.get("schemaVersion") != "bubo-unity-performance-editor/v2" or report.get("status") != "passed"
+    if (report.get("schemaVersion") != "bubo-unity-performance-editor/v3" or report.get("status") != "passed"
             or report.get("inputs") != inputs or report.get("editorVersion") != version or digest(engine) != editor_hash
             or set(report.get("checks", [])) != checks):
         raise RuntimeError("Missing evidence for this exact Unity Editor, import and fixture.")
     basis = report.get("bindingBasis")
     verify_basis(basis, inputs)
-    if ((reviewed_basis is not None and basis != reviewed_basis)
+    output = verify_imported_output(report.get("importedOutput"), basis["importedOutputSha256"], require_body=not args.inspect_import)
+    if ((reviewed_basis is not None and (basis != reviewed_basis or output != reviewed_output))
             or digest(checked_path(assets / "performance.glb.meta")) != basis["glbMetaSha256"]):
         raise RuntimeError("The actual Editor import differs from the independently reviewed basis.")
     for file, key in (("performance.glb", "glbSha256"), ("curves.json", "curvesSha256"), ("diagnostic.wav", "audioSha256"),
                       ("seed-inventory.json", "seedSha256"),
-                      ("PerformanceFaceDriver.cs", "driverSha256"), (TEST.name, "fixtureSha256"), ("routes.json", "routesSha256")):
+                      ("PerformanceFaceDriver.cs", "driverSha256"), (TEST.name, "fixtureSha256"),
+                      (SNAPSHOT.name, "snapshotSha256"), ("routes.json", "routesSha256")):
         if inputs[key] and digest(checked_path(assets / file)) != inputs[key]:
             raise RuntimeError(f"The Editor changed its admitted qualification input: {file}.")
     if not args.inspect_import:

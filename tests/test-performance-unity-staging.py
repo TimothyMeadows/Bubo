@@ -1,5 +1,6 @@
 """CPU-only staging checks for the opt-in Unity Editor receiver fixture."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -11,6 +12,19 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("unity_qualification", Path(__file__).with_name("test-performance-unity.py"))
 unity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(unity)
+
+
+def observed_output():
+    return {"schemaVersion": "bubo-unity-imported-output/v1", "hierarchySha256": "1" * 64, "forgeIdleSha256": "2" * 64,
+            "forgeIdlePresent": True, "forgeIdleBindings": 3, "forgeIdleKeys": 15, "renderers": [
+                {"path": "Rig/Face", "kind": "UnityEngine.SkinnedMeshRenderer", "node": 3, "ordinal": 0, "vertices": 16,
+                 "submeshes": 2, "geometrySha256": "3" * 64, "bindingSha256": "4" * 64},
+                {"path": "Rig/Hand/Hammer", "kind": "UnityEngine.MeshRenderer", "node": 4, "ordinal": 0, "vertices": 24,
+                 "submeshes": 1, "geometrySha256": "5" * 64, "bindingSha256": "6" * 64}]}
+
+
+OBSERVED_SHA = hashlib.sha256(("bubo-unity-imported-output/v1\n" + "1" * 64 + "\n" + "2" * 64 + "\n1 3 15\n"
+                              + "3" * 64 + " " + "4" * 64 + "\n" + "5" * 64 + " " + "6" * 64 + "\n").encode()).hexdigest()
 
 
 class UnityStagingTests(unittest.TestCase):
@@ -95,16 +109,19 @@ class UnityStagingTests(unittest.TestCase):
         inputs = {key: str(index) * 64 for index, key in enumerate(unity.COMMON_BASIS)}
         basis = {**inputs, "importerType": "Fixture.GlbImporter", "importerAssembly": "Fixture.Editor, Version=1.0.0.0",
                  "importerAsset": "Assets/GLB/Importer.cs", "importerAssetGuid": "a" * 32,
-                 "importerSha256": "b" * 64, "glbMetaSha256": unity.digest(meta), "importedAssetDigest": "c" * 32}
+                 "importerSha256": "b" * 64, "glbMetaSha256": unity.digest(meta), "importedAssetDigest": "c" * 32,
+                 "importedOutputSha256": OBSERVED_SHA}
+        observed = observed_output()
         inspection = inspection_dir / "qualification.json"
-        unity.write_json(inspection, {"observations": {"schemaVersion": "bubo-unity-performance-editor/v2",
-            "status": "passed", "inputs": {"mode": "inspect"}, "checks": ["actual-glb-import"], "bindingBasis": basis}})
+        unity.write_json(inspection, {"observations": {"schemaVersion": "bubo-unity-performance-editor/v3",
+            "status": "passed", "inputs": {"mode": "inspect"}, "checks": ["actual-glb-import"], "bindingBasis": basis,
+            "importedOutput": observed}})
         routes = self.root / "routes.json"
-        unity.write_json(routes, {"schemaVersion": "bubo-unity-performance-routes/v2", "bindingBasis": basis})
+        unity.write_json(routes, {"schemaVersion": "bubo-unity-performance-routes/v3", "bindingBasis": basis})
         args = (routes, unity.digest(routes), inspection, unity.digest(inspection))
         output = self.root / "good"
         output.mkdir()
-        self.assertEqual(unity.stage_reviewed_routes(*args, output, inputs), basis)
+        self.assertEqual(unity.stage_reviewed_routes(*args, output, inputs), (basis, observed))
         self.assertEqual(unity.digest(output / "performance.glb.meta"), basis["glbMetaSha256"])
         for key in unity.COMMON_BASIS:
             with self.subTest(key=key):
@@ -114,7 +131,7 @@ class UnityStagingTests(unittest.TestCase):
         for index, key in enumerate(unity.IMPORT_BASIS):
             with self.subTest(key=key):
                 altered = self.root / f"swapped-route-{index}.json"
-                unity.write_json(altered, {"schemaVersion": "bubo-unity-performance-routes/v2",
+                unity.write_json(altered, {"schemaVersion": "bubo-unity-performance-routes/v3",
                                            "bindingBasis": {**basis, key: "replacement"}})
                 with self.assertRaisesRegex(ValueError, "same exact inspected import"):
                     unity.stage_reviewed_routes(altered, unity.digest(altered), inspection, unity.digest(inspection), output, inputs)
@@ -124,6 +141,26 @@ class UnityStagingTests(unittest.TestCase):
         changed.mkdir()
         with self.assertRaisesRegex(ValueError, "settings differ"):
             unity.stage_reviewed_routes(*args, changed, inputs)
+
+    def test_equal_importer_input_digest_does_not_hide_changed_native_artifacts(self):
+        original = observed_output()
+        self.assertEqual(unity.verify_imported_output(original, OBSERVED_SHA, require_body=True), original)
+        changes = [
+            ("hierarchy", lambda value: value.update(hierarchySha256="8" * 64)),
+            ("face geometry, skin weights or morph frames",
+             lambda value: value["renderers"][0].update(geometrySha256="9" * 64)),
+            ("face renderer bindings", lambda value: value["renderers"][0].update(bindingSha256="0" * 64)),
+            ("equipment geometry", lambda value: value["renderers"][1].update(geometrySha256="b" * 64)),
+            ("renderer omission", lambda value: value["renderers"].pop()),
+            ("body keys or bindings", lambda value: value.update(forgeIdleSha256="7" * 64)),
+            ("body key count", lambda value: value.update(forgeIdleKeys=16)),
+        ]
+        for name, change in changes:
+            with self.subTest(name=name):
+                altered = observed_output()
+                change(altered)
+                with self.assertRaisesRegex(ValueError, "fingerprints differ"):
+                    unity.verify_imported_output(altered, OBSERVED_SHA, require_body=True)
 
     def test_result_requires_both_actual_right_lid_primitives_and_a_competing_body_write(self):
         report = {"advancingSamples": [2000, 3000, 4000], "audioSampleRate": 24000, "seekStart": 25200,

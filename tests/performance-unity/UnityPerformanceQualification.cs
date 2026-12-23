@@ -18,18 +18,19 @@ namespace Bubo.Performance.UnityQualification
     {
         private const string Assets = "Assets/BuboPerformanceQualification/";
         private const int Rate = 24000, Length = 48000, Trim = 1200;
-        private const string FixtureId = "bubo-unity-performance-editor/v2";
+        private const string FixtureId = "bubo-unity-performance-editor/v3";
 
         [Serializable] private sealed class Inputs
         {
             public string mode, editorVersion, editorSha256, seedSha256, packageSha256, glbSha256, rigFingerprint, clip;
-            public string curvesSha256, driverSha256, fixtureSha256, routesSha256, inspectionSha256, audioSha256;
+            public string curvesSha256, driverSha256, fixtureSha256, snapshotSha256, routesSha256, inspectionSha256, audioSha256;
         }
 
         [Serializable] private sealed class ImportBasis
         {
             public string editorVersion, editorSha256, seedSha256, packageSha256, glbSha256, rigFingerprint, clip, curvesSha256;
             public string importerType, importerAssembly, importerAsset, importerAssetGuid, importerSha256, importedAssetDigest, glbMetaSha256;
+            public string importedOutputSha256;
         }
 
         [Serializable] private sealed class Bindings
@@ -71,6 +72,7 @@ namespace Bubo.Performance.UnityQualification
             public string schemaVersion = FixtureId, status = "passed", editorVersion, importer, importedAssetDigest;
             public Inputs inputs;
             public ImportBasis bindingBasis;
+            public UnityImportedOutput.Snapshot importedOutput;
             public string[] clips, checks;
             public Node[] nodes;
             public int audioSampleRate, trim, playStart, pauseSample, resumedSample, seekStart, seekPlaybackSample, outputSampleRate;
@@ -114,17 +116,19 @@ namespace Bubo.Performance.UnityQualification
                 VerifyFile("diagnostic.wav", input.audioSha256);
                 VerifyFile("PerformanceFaceDriver.cs", input.driverSha256);
                 VerifyFile("UnityPerformanceQualification.cs", input.fixtureSha256);
+                VerifyFile("UnityImportedOutput.cs", input.snapshotSha256);
                 AssetDatabase.ImportAsset(Assets + "performance.glb", ImportAssetOptions.ForceSynchronousImport);
                 var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(Assets + "performance.glb");
                 var importer = AssetImporter.GetAtPath(Assets + "performance.glb");
                 Require(prefab && importer && importer is ScriptedImporter,
                         "The seed needs an offline GLB ScriptedImporter that creates a GameObject asset.");
                 var modelClips = AssetDatabase.LoadAllAssetsAtPath(Assets + "performance.glb").OfType<AnimationClip>().ToArray();
-                var basis = DescribeImport(input, importer);
+                var idle = modelClips.SingleOrDefault(clip => clip.name == "ForgeIdle");
+                var basis = DescribeImport(input, importer, prefab, idle, out var observedOutput);
                 var metadata = new Report
                 {
                     inputs = input, editorVersion = Application.unityVersion, importer = basis.importerType,
-                    importedAssetDigest = basis.importedAssetDigest, bindingBasis = basis,
+                    importedAssetDigest = basis.importedAssetDigest, bindingBasis = basis, importedOutput = observedOutput,
                     clips = modelClips.Select(clip => clip.name).ToArray(), nodes = Describe(prefab.transform)
                 };
                 if (input.mode == "inspect")
@@ -136,11 +140,12 @@ namespace Bubo.Performance.UnityQualification
                 Require(input.mode == "playback", "Unknown Unity qualification mode.");
                 VerifyFile("routes.json", input.routesSha256);
                 var routes = Read<Bindings>("routes.json");
-                Require(routes.schemaVersion == "bubo-unity-performance-routes/v2" && routes.bindingBasis != null
+                Require(routes.schemaVersion == "bubo-unity-performance-routes/v3" && routes.bindingBasis != null
                         && JsonUtility.ToJson(routes.bindingBasis) == JsonUtility.ToJson(basis)
-                        && routes.channels?.Length == 5 && routes.jawAxis?.Length == 3, "Supply five reviewed exact importer bindings.");
-                var idle = modelClips.SingleOrDefault(clip => clip.name == "ForgeIdle");
-                Require(idle && idle.length >= 1, "The imported GLB must retain its ForgeIdle AnimationClip.");
+                        && routes.channels?.Length == 5 && routes.jawAxis?.Length == 3,
+                        "The actual imported output or the five explicit routes differ from the reviewed inspection.");
+                Require(idle && idle.length >= 1 && observedOutput.forgeIdleBindings > 0 && observedOutput.forgeIdleKeys > 0,
+                        "The imported GLB must retain the actual animated ForgeIdle body clip.");
                 var wav = AssetImporter.GetAtPath(Assets + "diagnostic.wav") as AudioImporter;
                 Require(wav, "The diagnostic WAV did not import.");
                 var settings = wav.defaultSampleSettings;
@@ -187,8 +192,15 @@ namespace Bubo.Performance.UnityQualification
         {
             VerifySeed(inputs.seedSha256);
             var actualImporter = AssetImporter.GetAtPath(Assets + "performance.glb");
-            Require(actualImporter && JsonUtility.ToJson(DescribeImport(inputs, actualImporter)) == JsonUtility.ToJson(report.bindingBasis),
-                    "The physical GLB import or the reviewed importer changed on entry to Play Mode.");
+            var actualPrefab = AssetDatabase.LoadAssetAtPath<GameObject>(Assets + "performance.glb");
+            var actualBody = AssetDatabase.LoadAllAssetsAtPath(Assets + "performance.glb").OfType<AnimationClip>()
+                .SingleOrDefault(clip => clip.name == "ForgeIdle");
+            Require(actualImporter && actualPrefab && actualBody && actualPrefab == imported && actualBody == body,
+                    "The active Play Mode scene changed its imported prefab or body source.");
+            var currentBasis = DescribeImport(inputs, actualImporter, actualPrefab, actualBody, out var currentOutput);
+            Require(JsonUtility.ToJson(currentBasis) == JsonUtility.ToJson(bindings.bindingBasis)
+                    && JsonUtility.ToJson(currentOutput) == JsonUtility.ToJson(report.importedOutput),
+                    "The physical importer, hierarchy, mesh or body curves changed on entry to Play Mode.");
             var first = CreateActor(-2);
             var second = CreateActor(2);
             var wrongOwner = second.root.AddComponent<PerformanceFaceDriver>();
@@ -624,7 +636,8 @@ namespace Bubo.Performance.UnityQualification
                 return BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
         }
 
-        private static ImportBasis DescribeImport(Inputs input, AssetImporter importer)
+        private static ImportBasis DescribeImport(Inputs input, AssetImporter importer, GameObject prefab, AnimationClip body,
+                                                  out UnityImportedOutput.Snapshot observed)
         {
             var type = importer.GetType();
             var candidates = AssetDatabase.FindAssets("t:MonoScript", new[] { "Assets" })
@@ -643,6 +656,7 @@ namespace Bubo.Performance.UnityQualification
             }
             Require(candidates.Length == 1, "The actual importer needs one exact implementation asset in the offline seed.");
             var asset = candidates[0];
+            observed = UnityImportedOutput.Observe(prefab, body);
             return new ImportBasis {
                 editorVersion = input.editorVersion, editorSha256 = input.editorSha256, seedSha256 = input.seedSha256,
                 packageSha256 = input.packageSha256, glbSha256 = input.glbSha256, rigFingerprint = input.rigFingerprint,
@@ -650,7 +664,8 @@ namespace Bubo.Performance.UnityQualification
                 importerAssembly = type.Assembly.FullName, importerAsset = asset, importerAssetGuid = AssetDatabase.AssetPathToGUID(asset),
                 importerSha256 = FileDigest(ProjectPath(asset)),
                 importedAssetDigest = AssetDatabase.GetAssetDependencyHash(Assets + "performance.glb").ToString(),
-                glbMetaSha256 = FileDigest(StagedPath("performance.glb.meta"))
+                glbMetaSha256 = FileDigest(StagedPath("performance.glb.meta")),
+                importedOutputSha256 = UnityImportedOutput.Digest(observed)
             };
         }
 
