@@ -45,6 +45,8 @@ Optional [model-to-performance](resources/model-to-performance/README.md) compos
 
 Use the [opt-in Unity Editor qualification fixture](tests/performance-unity/README.md) to exercise an explicitly selected offline GLB importer, face driver and synthetic package.
 
+The [opt-in Unreal Editor qualification fixture](tests/performance-unreal/README.md) checks an imported synthetic skeletal mesh, morph sections, jaw route and body animation against the sealed Blender package and the actual Bubo receiver.
+
 ### Opt-in native speech qualification
 
 Use a disposable project with a current authorized recording, the exact compatible local x64 Audio2Face SDK and model closure, and an independently verified clean Bubo build. A live run also needs the streaming-capable regression worker, a calibrated rig, a current live decision, and a fresh registered stream request, context and endpoint. The harnesses consume those existing inputs and preserve their native usage accounting.
