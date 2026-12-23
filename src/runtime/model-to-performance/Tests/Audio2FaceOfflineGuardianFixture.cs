@@ -224,7 +224,7 @@ internal static class Audio2FaceOfflineGuardianFixture
             }
             else Console.WriteLine("NOT RUN: full public Generate and StartLive CPU worker fixtures require an x64 apphost.");
         }
-        finally { root.Delete(recursive: true); }
+        finally { await DeleteFixture(root); }
     }
 
     internal static async Task RunCooperativeStop(Action<bool, string> check)
@@ -238,7 +238,25 @@ internal static class Audio2FaceOfflineGuardianFixture
         }
         var root = Directory.CreateTempSubdirectory("bubo-audio2face-cooperative-stop-");
         try { await RunCase(root.FullName, apphost, LiveStopMode, check); }
-        finally { root.Delete(recursive: true); }
+        finally { await DeleteFixture(root); }
+    }
+
+    static async Task DeleteFixture(DirectoryInfo root)
+    {
+        for (var retry = 0; ; retry++)
+        {
+            try
+            {
+                root.Delete(recursive: true);
+                return;
+            }
+            catch (Exception error) when (OperatingSystem.IsWindows() && retry < 20
+                && error is (UnauthorizedAccessException or IOException))
+            {
+                // A retired process image can remain briefly unavailable for deletion on Windows.
+                await Task.Delay(100);
+            }
+        }
     }
 
     static async Task RunCase(string root, string apphost, string mode, Action<bool, string> check)

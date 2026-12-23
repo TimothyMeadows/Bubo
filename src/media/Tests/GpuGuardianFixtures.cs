@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -8,8 +9,62 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 
 static class GpuGuardianFixtures
 {
+    const string FinalAdmissionFixture = "state/test-final-admission";
     static string Self=>Environment.ProcessPath!;
     static string Hash(string path)=>Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
+
+    public static Task<int> ServeGuardian(string[] args)
+    {
+        var rootIndex = Array.IndexOf(args, "--root");
+        if (rootIndex < 0 || rootIndex == args.Length - 1)
+            return GpuGuardian.Serve(args);
+        var root = args[rootIndex + 1];
+        var fixture = Path.Combine(root, FinalAdmissionFixture);
+        if (!File.Exists(Path.Combine(fixture, "enabled")))
+            return GpuGuardian.Serve(args);
+
+        Stream OpenReference(string path)
+        {
+            if (!Path.GetFullPath(path).Equals(Path.GetFullPath(Path.Combine(root, "media.json")),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)
+                || !File.Exists(Path.Combine(fixture, "armed")))
+                return File.OpenRead(path);
+
+            // The parent arms the observer in its reservation callback, after
+            // leasing. The next protected policy read is in final admission.
+            var held = new FinalAdmissionStream(path);
+            try
+            {
+                File.WriteAllText(Path.Combine(fixture, "observed"), "opened");
+                return held;
+            }
+            catch
+            {
+                held.Dispose();
+                throw;
+            }
+        }
+
+        // Bind the existing guardian test overload in this fixture executable.
+        // Normal guardians always use the public entry point.
+        var serve = typeof(GpuGuardian).GetMethod(nameof(GpuGuardian.Serve), BindingFlags.Static | BindingFlags.NonPublic,
+            binder: null, types: [typeof(string[]), typeof(Func<string, Stream>), typeof(TimeProvider)], modifiers: null)
+            ?? throw new InvalidOperationException("The guardian reference-opening fixture seam is unavailable.");
+        return (Task<int>)serve.Invoke(null, [args, (Func<string, Stream>)OpenReference, TimeProvider.System])!;
+    }
+
+    sealed class FinalAdmissionStream(string path) : FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+    {
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty) return 0;
+            // Yield the real bound file a byte at a time so the guardian
+            // observes its real cancellation token between bounded reads.
+            if (Position < Length) Thread.Sleep(100);
+            return base.Read(buffer[..1]);
+        }
+    }
+
     public static async Task<int> Child(string[] args)
     {
         if(args[0]=="--owned-client")
@@ -299,5 +354,48 @@ static class GpuGuardianFixtures
         catch (OperationCanceledException error) when (error.CancellationToken == queuedStop.Token) { exactRequest = true; }
         check(exactRequest && !File.Exists(Path.Combine(queued.Root, "state", "never-started", "native.pid")),
             "a cooperative stop before the checked start returns its caller token and launches no worker");
+
+        await StopDuringFinalAdmission(root, check);
+    }
+
+    static async Task StopDuringFinalAdmission(string root, Action<bool, string> check)
+    {
+        var ctx = Context(Path.Combine(root, "stop-during-final-admission"));
+        var files = Path.Combine(ctx.Root, FinalAdmissionFixture);
+        Directory.CreateDirectory(files);
+        File.WriteAllText(Path.Combine(files, "enabled"), "fixture");
+        using var stop = new CancellationTokenSource();
+        using var hard = new CancellationTokenSource();
+        var runner = new HostNativeProcess(ctx, new NativeProcess());
+        var operation = runner.RunGpuWithCooperativeStop(Spec(ctx, "touch", "never-started"),
+            stop.Token, hard.Token, _ =>
+            {
+                File.WriteAllText(Path.Combine(files, "armed"), "reserved");
+                return Task.CompletedTask;
+            });
+        try
+        {
+            var observed = Path.Combine(files, "observed");
+            await Wait(() => File.Exists(observed) || operation.IsCompleted);
+            check(File.Exists(observed) && !operation.IsCompleted,
+                "the adopted guardian entered protected final admission after the reservation");
+            stop.Cancel();
+            var exactRequest = false;
+            try { await operation.WaitAsync(TimeSpan.FromSeconds(20)); }
+            catch (OperationCanceledException error) when (error.CancellationToken == stop.Token) { exactRequest = true; }
+            var receipt = Directory.EnumerateFiles(Path.Combine(ctx.Root, "state", "gpu-guardian"),
+                "result.json", SearchOption.AllDirectories).Single();
+            var outcome = JsonNode.Parse(File.ReadAllText(receipt))!.AsObject();
+            check(exactRequest && outcome["status"]!.GetValue<string>() == "stopped-before-launch"
+                && outcome["nativeRetired"]!.GetValue<bool>() && outcome["error"] is null,
+                "a stop during protected final admission retains stopped-before-launch and returns the exact caller token");
+            check(!Directory.Exists(Path.Combine(ctx.Root, "state", "never-started")),
+                "a stop after the authenticated start creates no native process or log");
+        }
+        finally
+        {
+            hard.Cancel();
+            try { await operation.WaitAsync(TimeSpan.FromSeconds(30)); } catch (Exception) { }
+        }
     }
 }
