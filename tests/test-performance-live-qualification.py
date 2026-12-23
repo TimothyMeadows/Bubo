@@ -232,9 +232,12 @@ def supervise(apphost, client, deadline):
         if apphost.poll() not in (None, 0):
             raise ValueError("The protected live apphost failed. Inspect its private attempt records.")
         if client.poll() not in (None, 0) and client_output.done.is_set():
+            client_output.check()
             message = native.json_object(client_output.bytes).get("error")
             raise ValueError(message if isinstance(message, str) else "The controlled local pipe client failed.")
         if apphost.poll() == client.poll() == 0 and host_output.done.is_set() and client_output.done.is_set():
+            host_output.check()
+            client_output.check()
             result = native.json_object(host_output.bytes), native.json_object(client_output.bytes)
             remaining(deadline)
             return result
@@ -500,8 +503,16 @@ def qualify(options):
                        (expectation_ref, 65_536), (opened["admission"], 65_536)):
         native.document(root, ref, limit, guard=guard)
     native.provider_authority(root, "speech", speech, context, installation, guard=guard)
-    return {"status": "executed", "terminal": terminal, "outcome": outcome_ref, "claim": claim,
-            "guardianRetirement": retirement, "runtimeBuildSha256": build, "expectations": expectation_ref, **measured}
+    return {"terminal": terminal, "outcome": outcome_ref, "claim": claim, "guardianRetirement": retirement,
+            "runtimeBuildSha256": build, "expectations": expectation_ref, **measured, **native_verdict(terminal)}
+
+
+def native_verdict(terminal):
+    if terminal == "canceled":
+        return {"status": "inconclusive",
+                "reason": "The protected pipe acknowledged cancellation and the incomplete worker retired, but the guardian's "
+                          "generic failure record cannot attribute native termination to cancellation."}
+    return {"status": "executed"}
 
 
 def arguments(argv=None):
@@ -530,6 +541,8 @@ def main(argv=None):
     code = 0
     try:
         report["native"] = qualify(options)
+        if report["native"]["status"] == "inconclusive":
+            code = 77
     except native.NotRun as error:
         report["native"]["reason"] = str(error)
         code = 77
@@ -594,6 +607,44 @@ class Fixtures(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stdout exceeded"):
                 output.check()
             self.assertEqual(len(output.bytes), 33)
+
+    def test_stdout_failure_published_during_final_poll_cannot_pass(self):
+        for failed in ("host", "client"):
+            with self.subTest(failed=failed):
+                outputs = []
+                for source in ("host", "client"):
+                    output = BoundedOutput.__new__(BoundedOutput)
+                    output.bytes = bytearray(b"{}" + b" " * (31 if source == failed else 0))
+                    output.done = Event()
+                    output.failure = None
+                    if source != failed:
+                        output.done.set()
+                    else:
+                        pending = output
+                    outputs.append(output)
+
+                def apphost_exit():
+                    pending.failure = ValueError("Live qualification stdout exceeded its byte bound.")
+                    pending.done.set()
+                    return 0
+
+                apphost = mock.Mock(stdout=io.BytesIO(), **{"poll.side_effect": apphost_exit})
+                client = mock.Mock(stdout=io.BytesIO(), **{"poll.return_value": 0})
+                with mock.patch.object(sys.modules[__name__], "BoundedOutput", side_effect=outputs):
+                    with self.assertRaisesRegex(ValueError, "stdout exceeded"):
+                        supervise(apphost, client, time.monotonic() + 1)
+
+    def test_generic_worker_failure_cannot_qualify_native_cancellation(self):
+        from contextlib import redirect_stdout
+        evidence = {"terminal": "canceled", "guardianRetirement": {"path": "fixture/result.json"},
+                    **native_verdict("canceled")}
+        with mock.patch.object(sys.modules[__name__], "qualify", return_value=evidence), redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(["--terminal", "cancel"]), 77)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["native"], evidence)
+        self.assertEqual(report["native"]["status"], "inconclusive")
+        self.assertIn("cannot attribute", report["native"]["reason"])
+        self.assertEqual(native_verdict("closed"), {"status": "executed"})
 
     def test_finished_observer_does_not_allow_an_unbounded_apphost_exit(self):
         apphost = mock.Mock(stdout=io.BytesIO(b'{}'))
