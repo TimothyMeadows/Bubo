@@ -59,13 +59,23 @@ public sealed partial class NativePerformanceDirectoryMover
             catch { owned.Dispose(); throw; }
         }
 
-        public FileStream? TryRead(string name)
+        public async ValueTask<FileStream?> TryOpenRead(string name, CancellationToken cancellation)
         {
             SafeFileHandle? file;
             if (OperatingSystem.IsWindows())
             {
-                try { file = OpenWindowsChild(handle, name, WindowsOpen.ReadFile); }
-                catch (IOException error) when (MissingWindows(error)) { return null; }
+                // An atomically renamed packet can be visible while Windows still holds a
+                // conflicting publication handle. Keep the original share mode and directory.
+                for (var delay = 10; ; delay *= 2)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    try { file = OpenWindowsChild(handle, name, WindowsOpen.ReadFile); break; }
+                    catch (IOException error) when (MissingWindows(error)) { return null; }
+                    catch (IOException error) when (delay <= 160 && error.InnerException is Win32Exception { NativeErrorCode: 32 })
+                    {
+                        await Task.Delay(delay, cancellation);
+                    }
+                }
             }
             else
             {
