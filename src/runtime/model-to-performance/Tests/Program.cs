@@ -51,6 +51,12 @@ void Reject(Action action, string name)
 }
 
 static Tick At(long value) => new(value);
+if (args is ["--provider-bundle-fixtures"])
+{
+    ProviderBundleTests.Run(Check, Reject);
+    Console.WriteLine($"PASS: {assertions} provider bundle assertions.");
+    return 0;
+}
 if (args is ["--audio2face-cooperative-stop-fixture"])
 {
     await Audio2FaceOfflineGuardianFixture.RunCooperativeStop(Check);
@@ -279,6 +285,7 @@ catch (InvalidOperationException error) when (error.Message.Contains("compositio
     Check(true, "the same width and duration exceed the 60 Hz offline key budget before decoding");
 }
 
+ProviderBundleTests.Run(Check, Reject);
 Audio2FaceStreamTests.Run(Check, Reject);
 await Audio2FacePacketCaptureFixtures.Run(Check);
 await Audio2FaceOfflineGuardianFixture.Run(Check);
