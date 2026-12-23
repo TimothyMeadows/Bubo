@@ -11,6 +11,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {gunzipSync} from 'node:zlib';
+import {ownedArguments, ownedContactReview} from './performance-contact-job.mjs';
 import {browserDeadline, qualificationSource} from './performance-web-browser-lifecycle.mjs';
 import {readPerformancePackage} from '../resources/model-to-performance/engines/performance-package.mjs';
 
@@ -853,44 +854,59 @@ function saveCaptures(directory, captures) {
 
 const keys = ['summary', 'summary-sha256', 'protected-wav-bytes', 'build-receipt', 'build-receipt-sha256', 'three', 'three-archive',
   'playwright', 'playwright-archive', 'browser', 'browser-sha256', 'evidence'];
-const {values: options} = parseArgs({options: Object.fromEntries(keys.map(name => [name, {type: 'string'}]))});
+const worker = process.platform === 'win32' && process.argv.length === 3 && process.argv[2] === '--owned-worker';
+const args = worker ? await ownedArguments() : process.argv.slice(2);
+const {values: options} = parseArgs({args, options: Object.fromEntries(keys.map(name => [name, {type: 'string'}]))});
 assert.ok(keys.every(key => options[key]) && ['summary-sha256', 'build-receipt-sha256', 'browser-sha256'].every(key => isDigest(options[key]))
   && /^[1-9][0-9]{0,6}$/.test(options['protected-wav-bytes']), 'Supply the exact fixture, runtime build and browser digests, locked package archives and a fresh evidence directory.');
-const protectedBytes = BigInt(options['protected-wav-bytes']);
-assert.ok(protectedBytes <= BigInt(mib), 'Protected fixture WAV size exceeds its bound.');
-for (const key of ['summary', 'evidence']) options[key] = path.resolve(options[key]);
-const fixtureInputs = path.dirname(options.summary);
-assert.equal(path.basename(fixtureInputs), 'contact-inputs');
-assert.equal(path.basename(options.summary), 'contact-review.json');
-const media = protectedMedia(path.dirname(fixtureInputs), protectedBytes);
-for (const key of ['build-receipt', 'three', 'three-archive', 'playwright', 'playwright-archive', 'browser']) options[key] = realpathSync(options[key]);
-const tools = dependencies(options, media.protect);
-const fixture = await loadFixture(options.summary, options['summary-sha256'], protectedBytes, media, tools.identity.producerBuild);
-const parent = path.dirname(options.evidence);
-assert.equal(realpathSync(parent), parent);
-for (const input of [fixture.directory, options.three, ...['build-receipt', 'three-archive', 'playwright', 'playwright-archive', 'browser']
-  .map(name => path.dirname(options[name]))]) {
-  const relative = path.relative(input, options.evidence);
-  assert.ok(path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep),
-    'Keep new review evidence outside fixture and tool directories.');
+
+async function review() {
+  const protectedBytes = BigInt(options['protected-wav-bytes']);
+  assert.ok(protectedBytes <= BigInt(mib), 'Protected fixture WAV size exceeds its bound.');
+  for (const key of ['summary', 'evidence']) options[key] = path.resolve(options[key]);
+  const fixtureInputs = path.dirname(options.summary);
+  assert.equal(path.basename(fixtureInputs), 'contact-inputs');
+  assert.equal(path.basename(options.summary), 'contact-review.json');
+  const media = protectedMedia(path.dirname(fixtureInputs), protectedBytes);
+  for (const key of ['build-receipt', 'three', 'three-archive', 'playwright', 'playwright-archive', 'browser']) options[key] = realpathSync(options[key]);
+  const tools = dependencies(options, media.protect);
+  const fixture = await loadFixture(options.summary, options['summary-sha256'], protectedBytes, media, tools.identity.producerBuild);
+  const parent = path.dirname(options.evidence);
+  assert.equal(realpathSync(parent), parent);
+  for (const input of [fixture.directory, options.three, ...['build-receipt', 'three-archive', 'playwright', 'playwright-archive', 'browser']
+    .map(name => path.dirname(options[name]))]) {
+    const relative = path.relative(input, options.evidence);
+    assert.ok(path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep),
+      'Keep new review evidence outside fixture and tool directories.');
+  }
+  const source = await qualificationSource(root);
+  mkdirSync(options.evidence);
+  const protectedRead = checkProtectedReader(options.evidence, protectedBytes);
+  const result = await browserReview(options, fixture.input, tools);
+  const {controls, proof} = checkReview(fixture, result);
+  assert.deepEqual(dependencies(options, media.protect).identity, tools.identity);
+  assert.deepEqual(await qualificationSource(root), source);
+  fixture.recheck();
+  const captures = saveCaptures(options.evidence, result.captures);
+  delete result.captures;
+  const report = {schemaVersion: 'bubo-rendered-contact-review/v1', ...source,
+    scope: 'Synthetic directed take, paused sample seeks and fixture cameras. No audio or game-device qualification.',
+    producer: fixture.evidence, tools: tools.identity, toleranceMeters, protectedRead, controls, result, proof, captures};
+  const bytes = Buffer.from(JSON.stringify(report, null, 2) + '\n');
+  assert.ok(bytes.length <= mib);
+  return bytes;
 }
-const source = await qualificationSource(root);
-mkdirSync(options.evidence);
-const protectedRead = checkProtectedReader(options.evidence, protectedBytes);
-const result = await browserReview(options, fixture.input, tools);
-const {controls, proof} = checkReview(fixture, result);
-assert.deepEqual(dependencies(options, media.protect).identity, tools.identity);
-assert.deepEqual(await qualificationSource(root), source);
-fixture.recheck();
-const captures = saveCaptures(options.evidence, result.captures);
-delete result.captures;
-const report = {schemaVersion: 'bubo-rendered-contact-review/v1', ...source,
-  scope: 'Synthetic directed take, paused sample seeks and fixture cameras. No audio or game-device qualification.',
-  producer: fixture.evidence, tools: tools.identity, toleranceMeters, protectedRead, controls, result, proof, captures};
-const bytes = Buffer.from(JSON.stringify(report, null, 2) + '\n');
-assert.ok(bytes.length <= mib);
-writeFileSync(path.join(options.evidence, 'review.json'), bytes, {flag: 'wx'});
-console.log(JSON.stringify({file: 'review.json', sha256: digest(bytes), uniqueTicks: result.observations.length,
-  cases: Object.fromEntries(Object.entries(proof).map(([name, item]) => [name, {
-    samples: item.samples.length, transitions: item.transitions.length, maxErrorMeters: item.maxErrorMeters
-  }]))}));
+
+// A worker may return candidate bytes, but only the outside process can accept them.
+const bytes = process.platform === 'win32' && !worker ? ownedContactReview(import.meta.filename, args) : await review();
+if (worker) {
+  process.stdout.write(bytes.toString('base64') + '\n');
+} else {
+  assert.ok(bytes.length > 0 && bytes.length <= mib);
+  const {result, proof} = json(bytes);
+  writeFileSync(path.join(options.evidence, 'review.json'), bytes, {flag: 'wx'});
+  console.log(JSON.stringify({file: 'review.json', sha256: digest(bytes), uniqueTicks: result.observations.length,
+    cases: Object.fromEntries(Object.entries(proof).map(([name, item]) => [name, {
+      samples: item.samples.length, transitions: item.transitions.length, maxErrorMeters: item.maxErrorMeters
+    }]))}));
+}

@@ -64,7 +64,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Facial playback adapter checks failed.' }
         node tests/test-performance-review-preview.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Facial review preview checks failed.' }
-        node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs
+        node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs tests/test-performance-contact-job.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Facial browser fixture input and lifecycle checks failed.' }
     }
     python -X utf8 tests/test-floor-plan-authoring.py
