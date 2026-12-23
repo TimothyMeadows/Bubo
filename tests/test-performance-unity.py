@@ -22,6 +22,10 @@ PACKAGE = {"package.json", "bindings.json", "performance.glb"}
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 MAX_SEED_FILES = 8192
 MAX_SEED_BYTES = 512 * 1024 * 1024
+COMMON_BASIS = ("editorVersion", "editorSha256", "seedSha256", "packageSha256", "glbSha256",
+                "rigFingerprint", "clip", "curvesSha256")
+IMPORT_BASIS = ("importerType", "importerAssembly", "importerAsset", "importerAssetGuid",
+                "importerSha256", "importedAssetDigest", "glbMetaSha256")
 
 
 def checked_path(path, *, directory=False):
@@ -52,6 +56,77 @@ def write_json(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2)
         stream.write("\n")
+
+
+def read_exact_json(path, expected, limit=65_536):
+    path = checked_path(path)
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit or hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f"Qualification document differs from its exact reviewed bytes: {path.name}.")
+    return json.loads(raw)
+
+
+def verify_basis(basis, inputs):
+    if not isinstance(basis, dict) or set(basis) != set(COMMON_BASIS + IMPORT_BASIS):
+        raise ValueError("The qualification import basis has missing or unknown fields.")
+    if any(not isinstance(basis[key], str) or not basis[key] for key in basis):
+        raise ValueError("The qualification import basis needs complete string identities.")
+    if (any(basis[key] != inputs[key] for key in COMMON_BASIS)
+            or not SHA.fullmatch(basis["importerSha256"]) or not SHA.fullmatch(basis["glbMetaSha256"])
+            or any(not re.fullmatch(r"[0-9a-f]{32}", basis[key]) for key in ("importedAssetDigest", "importerAssetGuid"))
+            or not basis["importerAsset"].startswith("Assets/") or any(part in {"", ".", ".."} for part in basis["importerAsset"].split("/"))
+            or "\\" in basis["importerAsset"]):
+        raise ValueError("The reviewed basis differs from the selected Editor, physical seed, sealed package, or importer.")
+
+
+def stage_reviewed_routes(route_file, route_hash, inspection_file, inspection_hash, assets, inputs):
+    inspection = read_exact_json(inspection_file, inspection_hash, 1024 * 1024)
+    observations = inspection.get("observations", {})
+    basis = observations.get("bindingBasis")
+    if (observations.get("schemaVersion") != "bubo-unity-performance-editor/v2" or observations.get("status") != "passed"
+            or observations.get("inputs", {}).get("mode") != "inspect" or observations.get("checks") != ["actual-glb-import"]):
+        raise ValueError("The route map requires a successful exact import inspection receipt.")
+    verify_basis(basis, inputs)
+    routes = read_exact_json(route_file, route_hash)
+    if routes.get("schemaVersion") != "bubo-unity-performance-routes/v2" or routes.get("bindingBasis") != basis:
+        raise ValueError("The reviewed routes do not bind the same exact inspected import.")
+    copy_file(route_file, assets / "routes.json", 65_536)
+    if digest(assets / "routes.json") != route_hash:
+        raise ValueError("The staged routes changed after independent review.")
+    original_meta = checked_path(inspection_file).parent / "project" / "Assets" / FOLDER / "performance.glb.meta"
+    copy_file(original_meta, assets / "performance.glb.meta", 65_536)
+    if digest(assets / "performance.glb.meta") != basis["glbMetaSha256"]:
+        raise ValueError("The original importer settings differ from the exact inspection.")
+    return basis
+
+
+def validate_playback(report):
+    samples = report.get("advancingSamples", [])
+    if (not isinstance(samples, list) or len(samples) != 3
+            or any(type(sample) is not int or not 1200 < sample < 49200 for sample in samples)
+            or sorted(set(samples)) != samples or report.get("audioSampleRate") != 24000
+            or report.get("seekStart") != 25200 or not 25200 < report.get("seekPlaybackSample", 0) <= 30000):
+        raise RuntimeError("Missing measured Unity audio playback and seek samples.")
+    if (report.get("bodyClip") != "ForgeIdle" or report.get("bodyJawClip") != "SyntheticBodyJawCompetition"
+            or not math.isclose(report.get("bodyJawDegrees", 0), -11, abs_tol=0.055)
+            or not math.isclose(report.get("signedJawDegrees", 0), math.degrees(0.3), abs_tol=0.055)
+            or not 0 <= report.get("publishedEquipmentDelta", 1) < 0.0001):
+        raise RuntimeError("Missing competing body pose, signed jaw or equipment preservation evidence.")
+    expected = {("blink.left", 0): (0, 0, 0), ("blink.left", 1): (0.004875, 0.053625, 0.04875),
+                ("blink.right", 0): (0, 0.0064, 0.0064), ("blink.right", 1): (0, 0.0064, 0.0064)}
+    surfaces = {}
+    for measurement in report.get("bakedMorphs", []):
+        key = (measurement.get("id"), measurement.get("primitive"))
+        values = expected.pop(key, None)
+        surface = (measurement.get("path"), measurement.get("submesh"))
+        if (values is None or not isinstance(surface[0], str) or not surface[0] or type(surface[1]) is not int or surface[1] < 0
+                or surfaces.setdefault(key[1], surface) != surface
+                or any(not math.isclose(measurement.get(field, 1), value, abs_tol=0.0002)
+                       for field, value in zip(("neutralDelta", "peakDelta", "changeDelta"), values))):
+            raise RuntimeError("Missing independently measured baked morph evidence for an exact source primitive.")
+    if expected or len(set(surfaces.values())) != 2:
+        raise RuntimeError("Missing distinct actual submesh evidence for the two mapped source primitives.")
 
 
 def copy_file(source, target, limit):
@@ -114,7 +189,7 @@ def stage_seed(seed, project):
                     raise ValueError("Install the offline importer within the seed Assets directory.")
                 output = target / name
                 remaining -= copy_file(current / name, output, remaining)
-                inventory.append((output.relative_to(project).as_posix(), digest(output)))
+                inventory.append({"path": output.relative_to(project).as_posix(), "sha256": digest(output)})
             if part == "Assets" and current == source and any(name.casefold() == FOLDER.casefold() for name in children):
                 raise ValueError("The Unity seed contains the reserved qualification asset directory.")
             if part == "Packages" and children:
@@ -129,7 +204,14 @@ def stage_seed(seed, project):
     version = re.search(r"^m_EditorVersion: (6000\.0\.\d+f\d+)$", version_file.read_text(encoding="utf-8"), re.M)
     if not version:
         raise ValueError("Use a disposable seed pinned to a Unity 6.0 Editor release.")
-    return hashlib.sha256(json.dumps(inventory, separators=(",", ":")).encode()).hexdigest(), version.group(1)
+    inventory_bytes = json.dumps({"files": inventory}, separators=(",", ":")).encode()
+    return hashlib.sha256(inventory_bytes).hexdigest(), version.group(1), inventory_bytes
+
+
+def verify_seed(project, inventory_bytes):
+    for entry in json.loads(inventory_bytes)["files"]:
+        if digest(checked_path(project / entry["path"])) != entry["sha256"]:
+            raise RuntimeError(f"The actual staged seed changed: {entry['path']}.")
 
 
 def stage_package(package, staged, expected):
@@ -194,12 +276,16 @@ def main():
     parser.add_argument("--evidence", type=Path, required=True, help="Fresh directory under an existing physical directory")
     parser.add_argument("--routes", type=Path, help="Reviewed importer-specific JSON map")
     parser.add_argument("--routes-sha256", help="Exact map digest")
+    parser.add_argument("--inspection", type=Path, help="Prior exact qualification.json from --inspect-import")
+    parser.add_argument("--inspection-sha256", help="Digest of the independently reviewed import receipt")
     parser.add_argument("--inspect-import", action="store_true", help="Inspect the actual import before choosing explicit routes")
     parser.add_argument("--timeout-seconds", type=int, default=240, help="Bounded Editor runtime between 60 and 1800 seconds")
     args = parser.parse_args()
-    if not SHA.fullmatch(args.package_sha256) or (args.inspect_import and (args.routes or args.routes_sha256)) or (
-            not args.inspect_import and (not args.routes or not SHA.fullmatch(args.routes_sha256 or ""))):
-        parser.error("Supply the exact package digest and either --inspect-import or --routes with --routes-sha256.")
+    review = (args.routes, args.routes_sha256, args.inspection, args.inspection_sha256)
+    if (not SHA.fullmatch(args.package_sha256) or (args.inspect_import and any(review)) or
+            (not args.inspect_import and (not all(review) or not SHA.fullmatch(args.routes_sha256)
+                                          or not SHA.fullmatch(args.inspection_sha256)))):
+        parser.error("Supply the exact package digest and either --inspect-import or both reviewed routes and inspection with their digests.")
     if not 60 <= args.timeout_seconds <= 1800:
         parser.error("The Editor timeout must be between 60 and 1800 seconds.")
     engine = checked_path(args.unity)
@@ -212,11 +298,12 @@ def main():
     evidence.mkdir()
     project = evidence / "project"
     project.mkdir()
-    seed_hash, version = stage_seed(seed, project)
+    seed_hash, version, inventory_bytes = stage_seed(seed, project)
     staging = evidence / "portable"
     sealed = stage_package(package, staging, args.package_sha256)
     assets = project / "Assets" / FOLDER
     assets.mkdir()
+    (assets / "seed-inventory.json").write_bytes(inventory_bytes)
     curves = assets / "curves.json"
     run([sys.executable, str(ENGINES / "export-native-curves.py"), "--package", str(staging),
          "--package-sha256", args.package_sha256, "--output", str(curves)], ROOT, evidence / "conversion.log", 90)
@@ -224,41 +311,45 @@ def main():
                            (ENGINES / "unity/PerformanceFaceDriver.cs", assets / "PerformanceFaceDriver.cs"),
                            (TEST, assets / TEST.name)]:
         copy_file(source, target, 64 * 1024 * 1024)
-    if args.routes:
-        copy_file(args.routes, assets / "routes.json", 65_536)
-        if digest(assets / "routes.json") != args.routes_sha256:
-            raise ValueError("The actual staged importer map differs from its reviewed digest.")
     stage_wav(assets / "diagnostic.wav")
-    inputs = {"mode": "inspect" if args.inspect_import else "playback", "editorVersion": version,
+    inputs = {"mode": "inspect" if args.inspect_import else "playback", "editorVersion": version, "editorSha256": editor_hash,
               "seedSha256": seed_hash, "packageSha256": args.package_sha256, "glbSha256": sealed["glb"]["sha256"],
               "rigFingerprint": sealed["rigFingerprint"], "clip": sealed["clip"], "curvesSha256": digest(curves),
               "driverSha256": digest(assets / "PerformanceFaceDriver.cs"), "fixtureSha256": digest(assets / TEST.name),
-              "routesSha256": args.routes_sha256 or "", "audioSha256": digest(assets / "diagnostic.wav")}
+              "routesSha256": args.routes_sha256 or "", "inspectionSha256": args.inspection_sha256 or "",
+              "audioSha256": digest(assets / "diagnostic.wav")}
+    reviewed_basis = None if args.inspect_import else stage_reviewed_routes(
+        args.routes, args.routes_sha256, args.inspection, args.inspection_sha256, assets, inputs)
     write_json(assets / "inputs.json", inputs)
     if digest(checked_path(engine)) != editor_hash:
         raise ValueError("The selected Editor changed before launch.")
+    verify_seed(project, inventory_bytes)
     run([str(engine), "-batchmode", "-noUpm", "-disable-assembly-updater", "-projectPath", str(project),
          "-executeMethod", "Bubo.Performance.UnityQualification.UnityPerformanceQualification.Execute",
          "-logFile", str(evidence / "editor.log")], project, evidence / "launcher.log", args.timeout_seconds)
     report = bounded_json(checked_path(project / "qualification-result.json"))
+    verify_seed(project, inventory_bytes)
     checks = {"actual-glb-import"}
     if not args.inspect_import:
-        checks.update({"split-primitive-deltas", "two-independent-actors", "body-root-hand-prop", "signed-jaw",
+        checks.update({"split-primitive-deltas", "baked-neutral-and-peak-morphs", "two-independent-actors", "body-root-hand-prop",
+                       "competing-body-jaw", "signed-jaw",
                        "decoded-audio-clock", "pause", "resume", "seek", "interrupt", "actor-retirement-and-rebind"})
-    if (report.get("schemaVersion") != "bubo-unity-performance-editor/v1" or report.get("status") != "passed"
+    if (report.get("schemaVersion") != "bubo-unity-performance-editor/v2" or report.get("status") != "passed"
             or report.get("inputs") != inputs or report.get("editorVersion") != version or digest(engine) != editor_hash
             or set(report.get("checks", [])) != checks):
         raise RuntimeError("Missing evidence for this exact Unity Editor, import and fixture.")
+    basis = report.get("bindingBasis")
+    verify_basis(basis, inputs)
+    if ((reviewed_basis is not None and basis != reviewed_basis)
+            or digest(checked_path(assets / "performance.glb.meta")) != basis["glbMetaSha256"]):
+        raise RuntimeError("The actual Editor import differs from the independently reviewed basis.")
     for file, key in (("performance.glb", "glbSha256"), ("curves.json", "curvesSha256"), ("diagnostic.wav", "audioSha256"),
+                      ("seed-inventory.json", "seedSha256"),
                       ("PerformanceFaceDriver.cs", "driverSha256"), (TEST.name, "fixtureSha256"), ("routes.json", "routesSha256")):
         if inputs[key] and digest(checked_path(assets / file)) != inputs[key]:
             raise RuntimeError(f"The Editor changed its admitted qualification input: {file}.")
     if not args.inspect_import:
-        samples = report.get("advancingSamples", [])
-        if (len(samples) != 3 or sorted(set(samples)) != samples or any(type(sample) is not int or not 1200 < sample < 49200 for sample in samples)
-                or report.get("audioSampleRate") != 24000 or report.get("seekStart") != 25200
-                or not 25200 < report.get("seekPlaybackSample", 0) <= 30000):
-            raise RuntimeError("Missing measured Unity audio playback and seek samples.")
+        validate_playback(report)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=5).strip()
     write_json(evidence / "qualification.json", {"revision": revision, "editorSha256": editor_hash, "observations": report})
     print(f"PASS: Unity Editor synthetic {inputs['mode']} in {evidence}")

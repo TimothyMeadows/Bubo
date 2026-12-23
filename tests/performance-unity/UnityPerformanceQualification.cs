@@ -18,20 +18,30 @@ namespace Bubo.Performance.UnityQualification
     {
         private const string Assets = "Assets/BuboPerformanceQualification/";
         private const int Rate = 24000, Length = 48000, Trim = 1200;
-        private const string FixtureId = "bubo-unity-performance-editor/v1";
+        private const string FixtureId = "bubo-unity-performance-editor/v2";
 
         [Serializable] private sealed class Inputs
         {
-            public string mode, editorVersion, seedSha256, packageSha256, glbSha256, rigFingerprint, clip;
-            public string curvesSha256, driverSha256, fixtureSha256, routesSha256, audioSha256;
+            public string mode, editorVersion, editorSha256, seedSha256, packageSha256, glbSha256, rigFingerprint, clip;
+            public string curvesSha256, driverSha256, fixtureSha256, routesSha256, inspectionSha256, audioSha256;
+        }
+
+        [Serializable] private sealed class ImportBasis
+        {
+            public string editorVersion, editorSha256, seedSha256, packageSha256, glbSha256, rigFingerprint, clip, curvesSha256;
+            public string importerType, importerAssembly, importerAsset, importerAssetGuid, importerSha256, importedAssetDigest, glbMetaSha256;
         }
 
         [Serializable] private sealed class Bindings
         {
-            public string schemaVersion, importer, bodyRoot, hand, hammer;
+            public string schemaVersion, bodyRoot, hand, hammer;
+            public ImportBasis bindingBasis;
             public float[] jawAxis;
             public Binding[] channels;
         }
+
+        [Serializable] private sealed class SeedInventory { public SeedFile[] files; }
+        [Serializable] private sealed class SeedFile { public string path, sha256; }
 
         [Serializable] private sealed class Binding
         {
@@ -49,16 +59,26 @@ namespace Bubo.Performance.UnityQualification
             public string[] morphs;
         }
 
+        [Serializable] private sealed class MorphMovement
+        {
+            public string id, path;
+            public int primitive, submesh;
+            public float neutralDelta, peakDelta, changeDelta;
+        }
+
         [Serializable] private sealed class Report
         {
             public string schemaVersion = FixtureId, status = "passed", editorVersion, importer, importedAssetDigest;
             public Inputs inputs;
+            public ImportBasis bindingBasis;
             public string[] clips, checks;
             public Node[] nodes;
             public int audioSampleRate, trim, playStart, pauseSample, resumedSample, seekStart, seekPlaybackSample, outputSampleRate;
             public int[] advancingSamples;
             public float[] peakWeights;
-            public float signedJawDegrees;
+            public float signedJawDegrees, bodyJawDegrees, publishedEquipmentDelta;
+            public string bodyClip, bodyJawClip;
+            public MorphMovement[] bakedMorphs;
         }
 
         [SerializeField] private GameObject imported;
@@ -75,6 +95,7 @@ namespace Bubo.Performance.UnityQualification
             public Transform bodyRoot, hand, hammer, jaw;
             public PerformanceFaceDriver driver;
             public AudioSource audio;
+            public AnimationClip bodyJaw;
             public Quaternion rest;
             public PerformanceFaceDriver.Route[] routes;
         }
@@ -84,7 +105,10 @@ namespace Bubo.Performance.UnityQualification
             try
             {
                 var input = Read<Inputs>("inputs.json");
-                Require(Application.unityVersion == input.editorVersion, "Use the exact Editor pinned by the seed project.");
+                var executable = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+                Require(Application.unityVersion == input.editorVersion && FileDigest(executable) == input.editorSha256,
+                        "Use the exact executable and Editor build pinned by the inspected seed project.");
+                VerifySeed(input.seedSha256);
                 VerifyFile("performance.glb", input.glbSha256);
                 VerifyFile("curves.json", input.curvesSha256);
                 VerifyFile("diagnostic.wav", input.audioSha256);
@@ -96,10 +120,11 @@ namespace Bubo.Performance.UnityQualification
                 Require(prefab && importer && importer is ScriptedImporter,
                         "The seed needs an offline GLB ScriptedImporter that creates a GameObject asset.");
                 var modelClips = AssetDatabase.LoadAllAssetsAtPath(Assets + "performance.glb").OfType<AnimationClip>().ToArray();
+                var basis = DescribeImport(input, importer);
                 var metadata = new Report
                 {
-                    inputs = input, editorVersion = Application.unityVersion, importer = importer.GetType().FullName,
-                    importedAssetDigest = AssetDatabase.GetAssetDependencyHash(Assets + "performance.glb").ToString(),
+                    inputs = input, editorVersion = Application.unityVersion, importer = basis.importerType,
+                    importedAssetDigest = basis.importedAssetDigest, bindingBasis = basis,
                     clips = modelClips.Select(clip => clip.name).ToArray(), nodes = Describe(prefab.transform)
                 };
                 if (input.mode == "inspect")
@@ -111,7 +136,8 @@ namespace Bubo.Performance.UnityQualification
                 Require(input.mode == "playback", "Unknown Unity qualification mode.");
                 VerifyFile("routes.json", input.routesSha256);
                 var routes = Read<Bindings>("routes.json");
-                Require(routes.schemaVersion == "bubo-unity-performance-routes/v1" && routes.importer == metadata.importer
+                Require(routes.schemaVersion == "bubo-unity-performance-routes/v2" && routes.bindingBasis != null
+                        && JsonUtility.ToJson(routes.bindingBasis) == JsonUtility.ToJson(basis)
                         && routes.channels?.Length == 5 && routes.jawAxis?.Length == 3, "Supply five reviewed exact importer bindings.");
                 var idle = modelClips.SingleOrDefault(clip => clip.name == "ForgeIdle");
                 Require(idle && idle.length >= 1, "The imported GLB must retain its ForgeIdle AnimationClip.");
@@ -159,6 +185,10 @@ namespace Bubo.Performance.UnityQualification
 
         private IEnumerator Exercise()
         {
+            VerifySeed(inputs.seedSha256);
+            var actualImporter = AssetImporter.GetAtPath(Assets + "performance.glb");
+            Require(actualImporter && JsonUtility.ToJson(DescribeImport(inputs, actualImporter)) == JsonUtility.ToJson(report.bindingBasis),
+                    "The physical GLB import or the reviewed importer changed on entry to Play Mode.");
             var first = CreateActor(-2);
             var second = CreateActor(2);
             var wrongOwner = second.root.AddComponent<PerformanceFaceDriver>();
@@ -166,22 +196,27 @@ namespace Bubo.Performance.UnityQualification
                                          inputs.clip, second.root.transform, first.routes));
             Destroy(wrongOwner);
 
-            body.SampleAnimation(first.root, 0);
+            report.bakedMorphs = MeasureDeformation(first);
+            SampleBody(first, 0);
             var initial = Equipment(first);
-            body.SampleAnimation(first.root, 1);
+            first.jaw.localRotation = first.rest;
+            SampleBody(first, 1);
             var animated = Equipment(first);
             Require(!SameMatrix(animated[2], initial[2]) && !SameMatrix(animated[3], initial[3]),
                     "The imported body action must actually move the hand and attached hammer.");
-            Require(Quaternion.Angle(first.jaw.localRotation, ExpectedJaw(first, 24000)) > 0.5f,
-                    "The native body clip did not exercise competing jaw ownership.");
+            report.bodyClip = body.name;
+            report.bodyJawClip = first.bodyJaw.name;
+            report.bodyJawDegrees = SignedJaw(first);
+            Require(Mathf.Abs(report.bodyJawDegrees + 11f) < 0.055f
+                    && Quaternion.Angle(first.jaw.localRotation, ExpectedJaw(first, 24000)) > 20f,
+                    "The explicit test body layer did not write its competing jaw pose before the face overlay.");
             const int secondTick = 6000;
             Present(second, secondTick);
             first.driver.ApplyAtSample(24000);
             AssertEquipment(first, animated);
+            report.publishedEquipmentDelta = MaxEquipmentDelta(Equipment(first), animated);
             report.peakWeights = VerifyPose(first, 24000);
-            var relative = (Quaternion.Inverse(first.rest) * first.jaw.localRotation).normalized;
-            var halfSine = Vector3.Dot(new Vector3(relative.x, relative.y, relative.z), JawAxis());
-            report.signedJawDegrees = 2 * Mathf.Atan2(relative.w < 0 ? -halfSine : halfSine, Mathf.Abs(relative.w)) * Mathf.Rad2Deg;
+            report.signedJawDegrees = SignedJaw(first);
             Require(Mathf.Abs(report.signedJawDegrees - 0.3f * Mathf.Rad2Deg) < 0.055f, "Unexpected signed jaw peak.");
             VerifyPose(second, secondTick);
 
@@ -245,7 +280,7 @@ namespace Bubo.Performance.UnityQualification
             Require(!first.audio.isPlaying && first.audio.timeSamples == 0, "Interrupt left stale audio playback state.");
             VerifyPose(first, 0);
             Reject(() => first.driver.ApplyAtSample(24000));
-            Destroy(first.root);
+            Retire(first);
             yield return null;
             Require(!first.root && !first.audio && !first.driver, "Retired actor retained state or audio ownership.");
             VerifyPose(second, secondTick);
@@ -257,15 +292,16 @@ namespace Bubo.Performance.UnityQualification
             replacement.driver.Unbind();
             VerifyPose(second, 0);
             VerifyPose(replacement, 0);
-            Destroy(second.root);
-            Destroy(replacement.root);
+            Retire(second);
+            Retire(replacement);
             yield return null;
 
             report.audioSampleRate = Rate;
             report.outputSampleRate = AudioSettings.outputSampleRate;
             report.trim = Trim;
-            report.checks = new[] { "actual-glb-import", "split-primitive-deltas", "two-independent-actors", "body-root-hand-prop",
-                "signed-jaw", "decoded-audio-clock", "pause", "resume", "seek", "interrupt", "actor-retirement-and-rebind" };
+            report.checks = new[] { "actual-glb-import", "split-primitive-deltas", "baked-neutral-and-peak-morphs", "two-independent-actors",
+                "body-root-hand-prop", "competing-body-jaw", "signed-jaw", "decoded-audio-clock", "pause", "resume", "seek",
+                "interrupt", "actor-retirement-and-rebind" };
             Finish(report);
         }
 
@@ -286,6 +322,7 @@ namespace Bubo.Performance.UnityQualification
             actor.audio.spatialBlend = 0;
             actor.audio.clip = dialogue;
             var seen = new HashSet<(string, int)>();
+            var primitives = new Dictionary<int, (SkinnedMeshRenderer renderer, int submesh)>();
             actor.routes = bindings.channels.Select(item =>
             {
                 var owner = Resolve(model.transform, item.path);
@@ -309,6 +346,14 @@ namespace Bubo.Performance.UnityQualification
                     route.renderer = owner.GetComponent<SkinnedMeshRenderer>();
                     Require(route.renderer && route.renderer.sharedMesh, "The exact mapped actor has no skinned face mesh.");
                     route.importedMesh = route.renderer.sharedMesh;
+                    var surface = (route.renderer, item.submesh);
+                    if (primitives.TryGetValue(item.primitive, out var existing))
+                        Require(existing == surface, "Both lids of one source primitive must use the same imported submesh.");
+                    else
+                    {
+                        Require(!primitives.ContainsValue(surface), "Distinct source primitives cannot share one imported submesh.");
+                        primitives.Add(item.primitive, surface);
+                    }
                     CheckMorphGeometry(item, route.importedMesh);
                 }
                 return route;
@@ -316,7 +361,38 @@ namespace Bubo.Performance.UnityQualification
             Require(actor.jaw && seen.Count == 4, "Missing signed jaw or split lid bindings.");
             actor.driver.Bind(converted.bytes, inputs.curvesSha256, inputs.packageSha256, inputs.rigFingerprint,
                               inputs.clip, model.transform, actor.routes);
+            actor.bodyJaw = CompetingJawClip(actor);
             return actor;
+        }
+
+        private AnimationClip CompetingJawClip(Actor actor)
+        {
+            // The sealed ForgeIdle writes HandR translation only. Add an
+            // explicit local test clip after ForgeIdle to exercise jaw ownership.
+            var clip = new AnimationClip { name = "SyntheticBodyJawCompetition", legacy = true };
+            var path = AnimationUtility.CalculateTransformPath(actor.jaw, actor.root.transform);
+            var opened = actor.rest * Quaternion.AngleAxis(-11f, JawAxis());
+            for (var component = 0; component < 4; component++)
+            {
+                var name = "m_LocalRotation." + "xyzw"[component];
+                var curve = new AnimationCurve(new Keyframe(0, actor.rest[component]),
+                    new Keyframe(1, opened[component]), new Keyframe(2, opened[component]));
+                AnimationUtility.SetEditorCurve(clip, EditorCurveBinding.FloatCurve(path, typeof(Transform), name), curve);
+            }
+            clip.EnsureQuaternionContinuity();
+            return clip;
+        }
+
+        private void SampleBody(Actor actor, float seconds)
+        {
+            body.SampleAnimation(actor.root, seconds);
+            actor.bodyJaw.SampleAnimation(actor.root, seconds);
+        }
+
+        private static void Retire(Actor actor)
+        {
+            Destroy(actor.bodyJaw);
+            Destroy(actor.root);
         }
 
         private static void CheckMorphGeometry(Binding item, Mesh mesh)
@@ -330,14 +406,91 @@ namespace Bubo.Performance.UnityQualification
             var vertices = mesh.GetIndices(item.submesh);
             Require(vertices.Length > 0, "Imported primitive contains no vertices.");
             var peak = vertices.Max(vertex => deltas[vertex].magnitude);
-            var expected = item.id == "blink.right" ? 0.04f : item.primitive == 0 ? 0f : 0.065f;
-            Require(Mathf.Abs(peak - expected) <= 0.0002f, "The importer dropped or swapped asymmetric primitive deformation.");
+            Require(Mathf.Abs(peak - PrimitiveDelta(item)) <= 0.0002f, "The importer dropped or swapped asymmetric primitive deformation.");
+            var frameWeight = mesh.GetBlendShapeFrameWeight(index, 0);
+            Require(frameWeight > 0 && Mathf.Abs(item.morphScale - frameWeight) <= Mathf.Max(0.0001f, frameWeight * 0.00001f),
+                    "The declared morph scale differs from the actual imported full-deformation frame.");
         }
+
+        private static float PrimitiveDelta(Binding item) =>
+            item.id == "blink.right" ? 0.04f : item.primitive == 0 ? 0f : 0.065f;
+
+        private MorphMovement[] MeasureDeformation(Actor actor)
+        {
+            var neutral = ReadMorphWeights(actor, 0);
+            var peak = ReadMorphWeights(actor, 24000);
+            actor.jaw.localRotation = actor.rest;
+            var results = new List<MorphMovement>();
+            var baked = new Mesh();
+            try
+            {
+                for (var index = 0; index < actor.routes.Length; index++)
+                {
+                    var route = actor.routes[index];
+                    if (!route.renderer) continue;
+                    var item = bindings.channels[index];
+                    var renderer = route.renderer;
+                    var source = route.importedMesh;
+                    var target = source.GetBlendShapeIndex(route.morphName);
+                    var vertices = source.GetIndices(item.submesh);
+                    var saved = Enumerable.Range(0, source.blendShapeCount).Select(renderer.GetBlendShapeWeight).ToArray();
+                    try
+                    {
+                        for (var layer = 0; layer < saved.Length; layer++) renderer.SetBlendShapeWeight(layer, 0);
+                        var zero = Bake(renderer, baked);
+                        renderer.SetBlendShapeWeight(target, neutral[index]);
+                        var resting = Bake(renderer, baked);
+                        renderer.SetBlendShapeWeight(target, peak[index]);
+                        var closing = Bake(renderer, baked);
+                        var measured = new MorphMovement { id = item.id, path = item.path, primitive = item.primitive, submesh = item.submesh,
+                            neutralDelta = MaxVertexDelta(vertices, zero, resting), peakDelta = MaxVertexDelta(vertices, zero, closing),
+                            changeDelta = MaxVertexDelta(vertices, resting, closing) };
+                        var full = PrimitiveDelta(item);
+                        var left = item.id == "blink.left";
+                        var atRest = left ? 0.075f : 0f;
+                        var atPeak = left ? 0.825f : 0.16f;
+                        Require(Mathf.Abs(measured.neutralDelta - full * atRest) < 0.0002f
+                                && Mathf.Abs(measured.peakDelta - full * atPeak) < 0.0002f
+                                && Mathf.Abs(measured.changeDelta - full * (atPeak - atRest)) < 0.0002f,
+                                "The driver did not produce the actual baked neutral-to-peak vertex movement.");
+                        results.Add(measured);
+                    }
+                    finally
+                    {
+                        for (var layer = 0; layer < saved.Length; layer++) renderer.SetBlendShapeWeight(layer, saved[layer]);
+                    }
+                }
+            }
+            finally
+            {
+                Destroy(baked);
+                actor.driver.ApplyAtSample(0);
+            }
+            return results.ToArray();
+        }
+
+        private static float[] ReadMorphWeights(Actor actor, int tick)
+        {
+            actor.driver.ApplyAtSample(tick);
+            return actor.routes.Select(route => route.renderer ?
+                route.renderer.GetBlendShapeWeight(route.importedMesh.GetBlendShapeIndex(route.morphName)) : 0f).ToArray();
+        }
+
+        private static Vector3[] Bake(SkinnedMeshRenderer renderer, Mesh target)
+        {
+            renderer.BakeMesh(target, false);
+            var vertices = target.vertices;
+            Require(vertices.Length == renderer.sharedMesh.vertexCount, "The actual skinned bake did not preserve the vertex inventory.");
+            return vertices;
+        }
+
+        private static float MaxVertexDelta(int[] indices, Vector3[] first, Vector3[] second) =>
+            indices.Max(index => Vector3.Distance(first[index], second[index]));
 
         private void Present(Actor actor, int tick)
         {
             Require(tick >= 0 && tick <= Length, "Audio position lies outside the approved playable interval.");
-            body.SampleAnimation(actor.root, tick / (float)Rate);
+            SampleBody(actor, tick / (float)Rate);
             var equipment = Equipment(actor);
             actor.driver.ApplyAtSample(tick);
             AssertEquipment(actor, equipment);
@@ -350,7 +503,8 @@ namespace Bubo.Performance.UnityQualification
             var observed = actor.routes.Where(route => route.renderer).Select(route =>
             {
                 var index = route.importedMesh.GetBlendShapeIndex(route.morphName);
-                var weight = route.renderer.GetBlendShapeWeight(index) / route.morphScale;
+                var importedFullFrameWeight = route.importedMesh.GetBlendShapeFrameWeight(index, 0);
+                var weight = route.renderer.GetBlendShapeWeight(index) / importedFullFrameWeight;
                 var expected = route.id == "blink.left" ? 0.075f + 0.75f * amount : 0.16f * amount;
                 Require(Mathf.Abs(weight - expected) < 0.0002f, "The imported left/right morph did not reach its authored value.");
                 return weight;
@@ -362,6 +516,13 @@ namespace Bubo.Performance.UnityQualification
 
         private Quaternion ExpectedJaw(Actor actor, int tick) =>
             actor.rest * Quaternion.AngleAxis((1f - Mathf.Abs(tick - 24000) / 24000f) * 0.3f * Mathf.Rad2Deg, JawAxis());
+
+        private float SignedJaw(Actor actor)
+        {
+            var relative = (Quaternion.Inverse(actor.rest) * actor.jaw.localRotation).normalized;
+            var halfSine = Vector3.Dot(new Vector3(relative.x, relative.y, relative.z), JawAxis());
+            return 2 * Mathf.Atan2(relative.w < 0 ? -halfSine : halfSine, Mathf.Abs(relative.w)) * Mathf.Rad2Deg;
+        }
 
         private Vector3 JawAxis()
         {
@@ -385,6 +546,15 @@ namespace Bubo.Performance.UnityQualification
             for (var index = 0; index < 16; index++)
                 if (!(Mathf.Abs(first[index] - second[index]) < 0.0001f)) return false;
             return true;
+        }
+
+        private static float MaxEquipmentDelta(Matrix4x4[] first, Matrix4x4[] second)
+        {
+            var largest = 0f;
+            for (var item = 0; item < first.Length; item++)
+                for (var field = 0; field < 16; field++)
+                    largest = Mathf.Max(largest, Mathf.Abs(first[item][field] - second[item][field]));
+            return largest;
         }
 
         private static Node[] Describe(Transform root)
@@ -428,13 +598,64 @@ namespace Bubo.Performance.UnityQualification
 
         private static void VerifyFile(string name, string expected)
         {
+            Require(FileDigest(StagedPath(name)) == expected, "The staged file changed before Editor use: " + name);
+        }
+
+        private static void VerifySeed(string expected)
+        {
+            VerifyFile("seed-inventory.json", expected);
+            var seed = Read<SeedInventory>("seed-inventory.json");
+            Require(seed.files?.Length > 0 && seed.files.Length <= 8192, "Missing bounded physical seed inventory.");
+            foreach (var entry in seed.files)
+            {
+                var name = entry.path;
+                Require(!string.IsNullOrWhiteSpace(name) && !name.Contains("\\") && !name.Contains(":")
+                        && (name.StartsWith("Assets/", StringComparison.Ordinal) || name.StartsWith("Packages/", StringComparison.Ordinal)
+                            || name.StartsWith("ProjectSettings/", StringComparison.Ordinal))
+                        && name.Split('/').All(part => part.Length > 0 && part != "." && part != "..")
+                        && FileDigest(ProjectPath(name)) == entry.sha256, "The physical staging seed changed: " + name);
+            }
+        }
+
+        private static string FileDigest(string path)
+        {
             using (var hash = SHA256.Create())
-            using (var input = File.OpenRead(StagedPath(name)))
-                Require(BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant() == expected,
-                        "The staged file changed before Editor use: " + name);
+            using (var input = File.OpenRead(path))
+                return BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static ImportBasis DescribeImport(Inputs input, AssetImporter importer)
+        {
+            var type = importer.GetType();
+            var candidates = AssetDatabase.FindAssets("t:MonoScript", new[] { "Assets" })
+                .Select(AssetDatabase.GUIDToAssetPath)
+                .Where(path => AssetDatabase.LoadAssetAtPath<MonoScript>(path)?.GetClass() == type).ToArray();
+            if (candidates.Length == 0)
+            {
+                var assembly = type.Assembly;
+                var filename = assembly.GetName().Name + ".dll";
+                // When the selected importer is precompiled, identify the exact
+                // staged DLL through the bytes of the actual loaded assembly.
+                var loaded = FileDigest(assembly.Location);
+                candidates = AssetDatabase.GetAllAssetPaths().Where(path =>
+                    path.StartsWith("Assets/", StringComparison.Ordinal) && Path.GetFileName(path) == filename
+                    && FileDigest(ProjectPath(path)) == loaded).ToArray();
+            }
+            Require(candidates.Length == 1, "The actual importer needs one exact implementation asset in the offline seed.");
+            var asset = candidates[0];
+            return new ImportBasis {
+                editorVersion = input.editorVersion, editorSha256 = input.editorSha256, seedSha256 = input.seedSha256,
+                packageSha256 = input.packageSha256, glbSha256 = input.glbSha256, rigFingerprint = input.rigFingerprint,
+                clip = input.clip, curvesSha256 = input.curvesSha256, importerType = type.FullName,
+                importerAssembly = type.Assembly.FullName, importerAsset = asset, importerAssetGuid = AssetDatabase.AssetPathToGUID(asset),
+                importerSha256 = FileDigest(ProjectPath(asset)),
+                importedAssetDigest = AssetDatabase.GetAssetDependencyHash(Assets + "performance.glb").ToString(),
+                glbMetaSha256 = FileDigest(StagedPath("performance.glb.meta"))
+            };
         }
 
         private static string StagedPath(string name) => Path.Combine(Application.dataPath, "BuboPerformanceQualification", name);
+        private static string ProjectPath(string relative) => Path.Combine(Path.GetDirectoryName(Application.dataPath), relative);
 
         private static void Reject(Action action)
         {

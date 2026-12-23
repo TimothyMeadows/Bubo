@@ -14,14 +14,14 @@ python -B tests/test-performance-unity.py --unity $unity --seed-project $seed `
   --inspect-import --evidence .bubo/unity-import
 ```
 
-Inspect `qualification.json` for the importer type, actual transform paths and local rest rotations, meshes, submeshes, blend shapes and imported clip names. Verify which imported submesh represents each source primitive and calibrate the expected signed jaw axis against the importer. Use the same Editor, seed and sealed package for playback.
+Inspect `qualification.json` for the actual transform paths and local rest rotations, meshes, submeshes, blend shapes and imported clip names. Reconcile the submesh routes against the source primitive ownership and calibrate the expected signed jaw axis against this importer. Review the route map together with the exact import receipt and keep the inspection directory intact. Its GLB `.meta` records the original import settings and is copied into the separate playback project. Use the same physical Editor, seed contents and sealed package for playback.
 
-Save a local `bubo-unity-performance-routes/v1` JSON with these fields. The importer type and paths depend on the actual selected importer. Use exact names reported by the inspection with no leading slash. Use separate paths and submesh zero for split renderers, or use the verified submesh per primitive if the importer merges them into one renderer.
+Save a local `bubo-unity-performance-routes/v2` JSON with these fields. Use exact names reported by the inspection with no leading slash. Use separate paths and submesh zero for split renderers, or use the distinct verified submesh per primitive if the importer merges them into one renderer.
 
 | Field | Value |
 |---|---|
-| `schemaVersion` | `bubo-unity-performance-routes/v1` |
-| `importer` | Exact fully qualified type from the import report |
+| `schemaVersion` | `bubo-unity-performance-routes/v2` |
+| `bindingBasis` | Exact `observations.bindingBasis` object from the reviewed import report. It binds the Editor executable and version, physical seed, sealed package and GLB, curves, actual importer implementation asset, and native dependency and metadata digests. |
 | `bodyRoot`, `hand`, `hammer` | Imported rig root, `HandR` and its `Hammer` child, relative to the instantiated actor |
 | `jawAxis` | Independently calibrated signed unit XYZ axis in the imported jaw's local-rest space |
 | `channels` | Five exact route objects as described below |
@@ -38,9 +38,14 @@ Each morph route adds `primitive`, `sourceTargetIndex`, `submesh`, `morphName` a
 
 ```powershell
 $routesDigest = (Get-FileHash -Algorithm SHA256 $routes).Hash.ToLowerInvariant()
+$inspection = '.bubo/unity-import/qualification.json'
+$inspectionDigest = (Get-FileHash -Algorithm SHA256 $inspection).Hash.ToLowerInvariant()
 python -B tests/test-performance-unity.py --unity $unity --seed-project $seed `
   --package $portable --package-sha256 $packageSha256 `
-  --routes $routes --routes-sha256 $routesDigest --evidence .bubo/unity-playback
+  --routes $routes --routes-sha256 $routesDigest `
+  --inspection $inspection --inspection-sha256 $inspectionDigest --evidence .bubo/unity-playback
 ```
 
-Playback creates a disposable scene with two independently bound instances of the real imported asset. It reads native blend-shape deltas for both primitives, checks left/right peak weights and signed jaw rotation, samples the imported body action before applying the face, and compares the root, hand and hammer transforms. The scene samples an actual `AudioSource.timeSamples` position, then pauses, resumes and seeks. It interrupts the first actor, checks that audio stopped and the stale binding rejects a sample, and binds a new neutral instance while the second actor stays unchanged. The Editor report identifies the exact import, staging bytes and measured decoded positions. It covers Unity Editor play mode. Packaged player, rendered appearance, hardware output latency and target-device checks remain separate. [Unity AudioSource sample position](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AudioSource-timeSamples.html)
+Playback rechecks the exact import at Play Mode entry and creates a disposable scene with two independently bound instances of the imported asset. It verifies the driver's morph scale against the actual full-deformation frame and measures baked neutral and peak vertex movement for each lid route on both source primitives. It samples imported `ForgeIdle` for hand and hammer motion. The fixture separately creates `SyntheticBodyJawCompetition` to write a measured negative local jaw angle before the positive facial overlay. It checks the root, hand and hammer transforms across those facial writes.
+
+The scene samples the actual `AudioSource.timeSamples` position, then pauses, resumes and seeks. It interrupts the first actor, checks that audio stopped and the stale binding rejects a sample, and binds a new neutral instance while the second actor stays unchanged. The Editor report identifies the exact import, staging bytes, measured deformation and decoded positions. It covers Unity Editor play mode. Packaged player, rendered appearance, hardware output latency and target-device checking remain separate. [Unity AudioSource sample position](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AudioSource-timeSamples.html)

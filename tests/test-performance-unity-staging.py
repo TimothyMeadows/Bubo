@@ -1,6 +1,7 @@
 """CPU-only staging checks for the opt-in Unity Editor receiver fixture."""
 
 import importlib.util
+import json
 import os
 import tempfile
 import unittest
@@ -27,12 +28,15 @@ class UnityStagingTests(unittest.TestCase):
 
     def test_seed_has_stable_inventory_and_never_shares_existing_cache(self):
         project = self.root / "project"
-        fingerprint, version = unity.stage_seed(self.seed, project)
+        fingerprint, version, inventory = unity.stage_seed(self.seed, project)
         self.assertEqual(version, "6000.0.66f1")
         self.assertEqual(fingerprint, unity.stage_seed(self.seed, self.root / "replay")[0])
         self.assertFalse((project / "Library").exists())
+        unity.verify_seed(project, inventory)
         (project / "Assets/Importer.cs").write_bytes(b"local change to disposable copy")
         self.assertNotEqual(unity.digest(project / "Assets/Importer.cs"), unity.digest(self.seed / "Assets/Importer.cs"))
+        with self.assertRaisesRegex(RuntimeError, "actual staged seed changed"):
+            unity.verify_seed(project, inventory)
 
     def test_external_package_dependencies_and_asset_directory_aliases_fail(self):
         manifest = self.seed / "Packages/manifest.json"
@@ -81,6 +85,64 @@ class UnityStagingTests(unittest.TestCase):
             self.assertEqual(audio.readframes(1200), b"\0" * 2400)
             self.assertNotEqual(audio.readframes(48000), b"\0" * 96000)
             self.assertEqual(audio.readframes(1300), b"\0" * 2600)
+
+    def test_reviewed_map_seals_the_exact_physical_import_basis(self):
+        inspection_dir = self.root / "inspection"
+        inspected_assets = inspection_dir / "project" / "Assets" / unity.FOLDER
+        inspected_assets.mkdir(parents=True)
+        meta = inspected_assets / "performance.glb.meta"
+        meta.write_bytes(b"exact importer settings")
+        inputs = {key: str(index) * 64 for index, key in enumerate(unity.COMMON_BASIS)}
+        basis = {**inputs, "importerType": "Fixture.GlbImporter", "importerAssembly": "Fixture.Editor, Version=1.0.0.0",
+                 "importerAsset": "Assets/GLB/Importer.cs", "importerAssetGuid": "a" * 32,
+                 "importerSha256": "b" * 64, "glbMetaSha256": unity.digest(meta), "importedAssetDigest": "c" * 32}
+        inspection = inspection_dir / "qualification.json"
+        unity.write_json(inspection, {"observations": {"schemaVersion": "bubo-unity-performance-editor/v2",
+            "status": "passed", "inputs": {"mode": "inspect"}, "checks": ["actual-glb-import"], "bindingBasis": basis}})
+        routes = self.root / "routes.json"
+        unity.write_json(routes, {"schemaVersion": "bubo-unity-performance-routes/v2", "bindingBasis": basis})
+        args = (routes, unity.digest(routes), inspection, unity.digest(inspection))
+        output = self.root / "good"
+        output.mkdir()
+        self.assertEqual(unity.stage_reviewed_routes(*args, output, inputs), basis)
+        self.assertEqual(unity.digest(output / "performance.glb.meta"), basis["glbMetaSha256"])
+        for key in unity.COMMON_BASIS:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, "reviewed basis differs"):
+                    unity.stage_reviewed_routes(*args, self.root / key, {**inputs, key: "replacement"})
+
+        for index, key in enumerate(unity.IMPORT_BASIS):
+            with self.subTest(key=key):
+                altered = self.root / f"swapped-route-{index}.json"
+                unity.write_json(altered, {"schemaVersion": "bubo-unity-performance-routes/v2",
+                                           "bindingBasis": {**basis, key: "replacement"}})
+                with self.assertRaisesRegex(ValueError, "same exact inspected import"):
+                    unity.stage_reviewed_routes(altered, unity.digest(altered), inspection, unity.digest(inspection), output, inputs)
+
+        meta.write_bytes(b"regenerated importer settings")
+        changed = self.root / "changed-meta"
+        changed.mkdir()
+        with self.assertRaisesRegex(ValueError, "settings differ"):
+            unity.stage_reviewed_routes(*args, changed, inputs)
+
+    def test_result_requires_both_actual_right_lid_primitives_and_a_competing_body_write(self):
+        report = {"advancingSamples": [2000, 3000, 4000], "audioSampleRate": 24000, "seekStart": 25200,
+                  "seekPlaybackSample": 25600, "bodyClip": "ForgeIdle", "bodyJawClip": "SyntheticBodyJawCompetition",
+                  "bodyJawDegrees": -11, "signedJawDegrees": 17.1887, "publishedEquipmentDelta": 0, "bakedMorphs": []}
+        expected = [("blink.left", 0, 0, 0, 0), ("blink.left", 1, 0.004875, 0.053625, 0.04875),
+                    ("blink.right", 0, 0, 0.0064, 0.0064), ("blink.right", 1, 0, 0.0064, 0.0064)]
+        for channel, primitive, neutral, peak, change in expected:
+            report["bakedMorphs"].append({"id": channel, "primitive": primitive, "path": "Skin", "submesh": primitive,
+                                         "neutralDelta": neutral, "peakDelta": peak, "changeDelta": change})
+        unity.validate_playback(report)
+        with self.assertRaisesRegex(RuntimeError, "competing body"):
+            unity.validate_playback({**report, "bodyJawDegrees": 0})
+        with self.assertRaisesRegex(RuntimeError, "distinct actual submesh"):
+            unity.validate_playback({**report, "bakedMorphs": [{**value, "submesh": 0} for value in report["bakedMorphs"]]})
+        with self.assertRaisesRegex(RuntimeError, "independently measured baked morph"):
+            altered = json.loads(json.dumps(report))
+            altered["bakedMorphs"][3]["peakDelta"] *= 0.5
+            unity.validate_playback(altered)
 
 
 if __name__ == "__main__":
