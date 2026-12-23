@@ -31,6 +31,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Timed-viseme authoring checks failed.' }
     python -B -X utf8 tests/test-performance-native-integration.py --self-test
     if ($LASTEXITCODE -ne 0) { throw 'Native performance qualification evidence checks failed.' }
+    python -B -X utf8 tests/test-performance-live-qualification.py --self-test
+    if ($LASTEXITCODE -ne 0) { throw 'Native live qualification harness checks failed.' }
     python -X utf8 tests/test-performance-blender.py --cpu-only
     if ($LASTEXITCODE -ne 0) { throw 'Facial GLB contract checks failed.' }
     python -B -X utf8 tests/test-motion-morph.py

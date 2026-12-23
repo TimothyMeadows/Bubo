@@ -18,6 +18,7 @@ python3 tests/test-cli-contract.py --cli "src/Bubo.Cli/bin/$configuration/net10.
 python3 tests/test-performance-cli.py --cli "src/Bubo.Cli/bin/$configuration/net10.0/bubo.dll"
 python3 -I -B tests/test-performance-timed-visemes.py
 python3 -B tests/test-performance-native-integration.py --self-test
+python3 -B tests/test-performance-live-qualification.py --self-test
 python3 tests/test-performance-blender.py --cpu-only
 python3 -B tests/test-motion-morph.py
 python3 -B tests/test-performance-contact-qa.py

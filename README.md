@@ -43,6 +43,26 @@ Explicit [model-to-action v2](resources/model-to-action/README.md) binds actual 
 
 Optional [model-to-performance](resources/model-to-performance/README.md) composes facial controls against an exact rig and timeline, bakes editable source with Blender 4.5 LTS, and independently verifies the exported GLB. Baked playback uses separate game audio and requires only the selected engine. Check the live performance capability for installed provider options.
 
+### Opt-in native speech qualification
+
+Use a disposable project with a current authorized recording, the exact compatible local x64 Audio2Face SDK and model closure, and an independently verified clean Bubo build. A live run also needs the streaming-capable regression worker, a calibrated rig, a current live decision, and a fresh registered stream request, context and endpoint. The harnesses consume those existing inputs and preserve their native usage accounting.
+
+```bash
+python3 tests/test-performance-native-integration.py --case speech --disposable-fixture \
+  --root "$PROJECT" --bubo "$BUBO" --revision "$REVISION" --catalogue "$CATALOGUE" \
+  --build-receipt-sha256 "$BUILD_RECEIPT_SHA256" \
+  --request "$SPEECH_REQUEST" --context "$SPEECH_CONTEXT" --expectations "$SPEECH_EXPECTATIONS"
+
+python3 tests/test-performance-live-qualification.py --disposable-fixture \
+  --root "$PROJECT" --bubo "$BUBO" --revision "$REVISION" --catalogue "$CATALOGUE" \
+  --build-receipt-sha256 "$BUILD_RECEIPT_SHA256" \
+  --request "$STREAM_REQUEST" --context "$STREAM_CONTEXT" --expectations "$LIVE_EXPECTATIONS"
+```
+
+Request, context and expectations paths are relative to the disposable project. The live expectation document is `bubo-performance-live-qualification-expectations/v1` with the exact `request` reference and an `events` array. Each event has an `id`, articulation `channel`, decimal sample `earliestTick` and `latestTick`, and normalized `minimumValue` and `maximumValue`. Use independently marked windows broad enough for a 120 Hz controlled cursor to sample them. The live driver observes nonneutral poses from the authorized audio ranges over the protected pipe. A complete run checks the actual apphost result, native closure, worker completion packet and exact claim. Use `--terminal cancel` with a separate fresh registered request and early expected events to measure an interrupted line.
+
+Keep reports in private fixture storage. Elapsed observations describe the protected pipe with a controlled playback cursor. Real audio-device synchronization, game-device load, visual evaluation and asset acceptance require separate evidence. Missing local prerequisites return exit 77 with `not-run`. Ordinary CPU tests use `--self-test`.
+
 The Babylon.js and Phaser browser fixture uses a two-second, 24 kHz unvoiced Blender export with split-primitive morphs, a local jaw rotation and a separate `ForgeIdle` body clip. The reference producer is Hephaera `c25b2bcfbb9ea5b1b170b560e90d00c3d6d27083` with its Bubo #64 pin `6f57154fc3638838e7c469ca442045879865f4d4` and Blender 4.5.18 LTS. In a disposable Hephaera source checkout at that revision, build the pinned runtime and generate both installed fixtures.
 
 ```bash
