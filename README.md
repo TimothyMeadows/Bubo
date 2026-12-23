@@ -87,6 +87,20 @@ node tests/test-performance-web-browser.mjs \
 
 The last argument also accepts `babylon` or `phaser`. Both paths check the trusted unvoiced manifest before opening its bounded dependencies. Babylon.js renders two independent actors and measures split morphs, local jaw rotation and the body-owned hammer. Phaser presents a separate test atlas in Canvas and must restore neutral when interrupted during a visible wink. For each engine the report records decoded-audio source offsets and stops, advancing samples, retained pose against the actual audio clock at pause, seek and interruption, renderer and source identities. The evidence directory retains the three source package files, exact fixture and receiver modules, diagnostic audio and rendered captures. Run the focused byte-limit and shutdown tests with `node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs`. Speech articulation requires an independently qualified spoken fixture.
 
+### Opt-in Godot playback qualification
+
+Use the same `PORTABLE` fixture and digest with the selected Godot 4 editor. Add `--pack` to exercise an exported PCK in the editor executable. On Windows ARM64, the following also exports and launches a standalone debug player with its own PCK from a clean working directory. Supply the exact debug template and its SHA-256 from the same Godot build. The runner uses the selected local executable and template files.
+
+```bash
+python tests/test-performance-godot.py --godot GODOT_EDITOR --package PORTABLE \
+  --package-sha256 PACKAGE_SHA256 --evidence NEW_EVIDENCE_DIRECTORY \
+  --audio-driver WASAPI --require-hardware-audio --expect-architecture arm64 --pack \
+  --windows-arm64-debug-template WINDOWS_DEBUG_ARM64_EXE --template-sha256 TEMPLATE_SHA256 \
+  --check-seek-rejections
+```
+
+The `qualification.json` report binds the playable package, executable, decoded audio and rendered evidence. The standalone fixture uses a debug export to keep its engine-side assertions active. Its tests cover two independent actors, split morphs, the body-owned hammer, pause, seek, interruption and reinstantiation. The optional seek controls require both the editor and standalone player to reject deliberately incorrect audio offsets. A release build and production assets need project-specific acceptance on the intended device.
+
 Workflows are `proof-to-model`, `model-to-animation`, `model-to-action`, `blender-inspection`, `media`, dimension-driven `floor-plan-to-model` design/construction/export and `schematic-to-model` design, independent parts, mechanical assembly, sampled readiness and portable export. `capabilities --api-version 2` advertises the supported API/backends and exact build/resource identities without a host project. API v2 results are JSON on stdout; logs are on stderr and bounded task-local files. The result's `data` contains workflow status data; exported motion/action package formats use their new Hephaera identities. API 1 is rejected; existing historical packages and approvals are not silently relabeled.
 
 The host-context contract is implemented in `src/Bubo.Host/` and exercised by its executable tests. Its `bubo-host-context/v1` object contains the absolute project root and task, declared state/staging/tool/input/output roots, selected pipeline/engine and policy fingerprints, hash-bound rights/consent/review/input references, explicit existing native executable hashes, finite process budgets, and provisioning/promotion permissions. Permissions default false. References and input-only roots remain read-only; paths cannot escape or traverse Git metadata, aliases or reparse points. These cooperative checks and native process ownership are not an OS sandbox.
