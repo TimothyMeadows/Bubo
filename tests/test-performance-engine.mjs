@@ -155,6 +155,67 @@ await b.reset();
 assert.equal(b.inspect().state, 'bound');
 await b.dispose();
 
+{
+  const imported = await new GLTFLoader().parseAsync(fixtureGlb({
+    editDocument(data) { data.meshes[0].extras.targetNames[1] = 'JawShape'; }
+  }), '');
+  const actor = imported.scene, face = actor.getObjectByName('Face');
+  const resolve = threeGltfNodeResolver(imported);
+  const clip = imported.animations.find(item => item.name === manifest.clip);
+  const channels = [0, 1].flatMap(primitive => {
+    const row = {kind: 'shapeKeyWeight', node: 0, primitive, min: 0, max: 1};
+    return [{...row, id: 'left-wink', name: 'wink.L', targetIndex: 0, neutral: 0.1},
+      {...row, id: 'jaw-open', name: 'JawShape', targetIndex: 1, neutral: 0.3}];
+  });
+  const bindings = {...manifest, channels};
+  const sealed = {...bindings, schemaVersion: 'hephaera-performance-package/v1', channels: structuredClone(channels)};
+  const expect = (wink, jaw) => {
+    assert.equal(face.children.length, 2);
+    for (const mesh of face.children) {
+      near(mesh.morphTargetInfluences[0], wink);
+      near(mesh.morphTargetInfluences[1], jaw);
+    }
+  };
+  const noResolve = () => assert.fail('Invalid profile reached the actor.');
+  for (const reducedChannels of [null, [], {}, 'jaw-open', ['jaw-open', 'jaw-open'], ['jaw-open', 'unknown'],
+    ['JawShape'], ['jaw-open '], ['jaw-open\n'], [42], new Array(1), Array(257).fill('jaw-open')]) {
+    assert.throws(() => prepareSealedThreePerformance(sealed, bindings, noResolve, {reducedChannels}), /Reduced channels/);
+  }
+  assert.throws(() => prepareSealedThreePerformance({...sealed, channels: channels.slice().reverse()}, bindings,
+    noResolve, {reducedChannels: ['jaw-open']}), /exact sealed/);
+  expect(0.1, 0.3);
+  const legacy = {...bindings, channels: channels.map(row => ({...row, reduced: row.id === 'left-wink'}))};
+  for (const [source, reducedChannels, wink, jaw] of [
+    [bindings, undefined, 0.9, 0.8], [bindings, ['jaw-open'], 0.1, 0.8],
+    [legacy, undefined, 0.9, 0.3], [legacy, ['jaw-open'], 0.1, 0.8]
+  ]) {
+    let now = 0;
+    const performance = prepareSealedThreePerformance({...sealed, channels: structuredClone(source.channels)},
+      source, resolve, {reducedChannels});
+    if (reducedChannels) reducedChannels.length = 0;
+    const controller = bindPerformance({THREE, actor, clip, performance, rigFingerprint: sha, resolveNode: resolve, now: () => now});
+    await controller.prepare();
+    await controller.play();
+    now = 500;
+    controller.present();
+    expect(0.9, 0.8);
+    controller.present('reduced');
+    expect(wink, jaw);
+    now = 600;
+    controller.present('culled');
+    expect(0.1, 0.3);
+    assert.equal(controller.inspect().tick, 14400);
+    now = 750;
+    controller.present();
+    expect(0.5, 0.55);
+    await controller.dispose();
+    expect(0.1, 0.3);
+  }
+  assert.deepEqual(bindings.channels, sealed.channels);
+  assert.ok(makeThreePerformance(bindings, null, resolve).bindings.every(binding => !binding.reduced));
+  console.log('PASS: Three.js reduced detail selects both split jaw targets, retains default and legacy masks, and resumes at the absolute tick.');
+}
+
 for (const mutation of ['reparent', 'array', 'name', 'geometry']) {
   let now = 0;
   const {controller, face} = await actorFixture(null, {now: () => now});

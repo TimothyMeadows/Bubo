@@ -1,4 +1,5 @@
 import {bindClockedPerformance, bindClockedPerformanceReview, playableAudio, playbackBounds, range} from './performance-clock.mjs';
+import {playbackChannels} from './performance-package.mjs';
 
 const hash = /^[a-f0-9]{64}$/;
 
@@ -181,12 +182,13 @@ export function makeThreePerformance(bindingManifest, audio, resolveNode) {
  * Compare metadata after the host has verified the sealed file inventory and
  * exact binding bytes. Resolve only the verified instance's glTF associations.
  */
-export function prepareSealedThreePerformance(sealed, bindingManifest, resolveNode) {
+export function prepareSealedThreePerformance(sealed, bindingManifest, resolveNode, {reducedChannels} = {}) {
   if (sealed?.schemaVersion !== 'hephaera-performance-package/v1' || !bindingManifest
       || sealed.clip !== bindingManifest.clip || sealed.rigFingerprint !== bindingManifest.rigFingerprint
       || sealed.clock?.rate !== bindingManifest.clock?.rate || sealed.clock?.length !== bindingManifest.clock?.length)
     fail('The sealed package and facial bindings describe different performances.');
-  return makeThreePerformance(bindingManifest, playableAudio(sealed), resolveNode);
+  const channels = playbackChannels(sealed, bindingManifest, reducedChannels);
+  return makeThreePerformance({...bindingManifest, channels}, playableAudio(sealed), resolveNode);
 }
 
 /**

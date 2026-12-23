@@ -1,4 +1,5 @@
 import {bindClockedPerformance, playableAudio, playbackBounds, range} from './performance-clock.mjs';
+import {playbackChannels} from './performance-package.mjs';
 
 function requireActorNode(actor, node) {
   if (!node || node === actor || !node.isDescendantOf?.(actor))
@@ -41,7 +42,7 @@ function checkFrames(animation, validate, duration, tolerance, copy, interpolate
  * Use a right-handed scene so the verified local quaternion is preserved.
  */
 export function bindBabylonPerformance({
-  actor, sealed, bindings, rigFingerprint, faceGroup, resolveNode, audio, Quaternion, now, releaseMs
+  actor, sealed, bindings, rigFingerprint, faceGroup, resolveNode, audio, Quaternion, now, releaseMs, reducedChannels
 }) {
   if (sealed?.schemaVersion !== 'hephaera-performance-package/v1' || !/^[a-f0-9]{64}$/.test(rigFingerprint)
       || bindings?.schemaVersion !== 'bubo-performance-blender-bindings/v1'
@@ -50,8 +51,7 @@ export function bindBabylonPerformance({
       || !faceGroup.getScene?.().useRightHandedSystem || actor?.getScene?.() !== faceGroup.getScene()
       || sealed.clock?.rate !== bindings.clock?.rate || sealed.clock?.length !== bindings.clock?.length)
     throw new Error('The Babylon scene, independent facial group or exact package identity is incompatible.');
-  if (!Array.isArray(bindings.channels) || !bindings.channels.length || bindings.channels.length > 512)
-    throw new Error('A bounded explicit facial mask is required.');
+  const channels = playbackChannels(sealed, bindings, reducedChannels);
   const performance = {...sealed, frameRate: bindings.frameRate, audio: playableAudio(sealed)};
   const {duration, frameDuration} = playbackBounds(performance);
   const tracks = new Map();
@@ -63,7 +63,7 @@ export function bindBabylonPerformance({
   }
   const accepted = new Set(), owned = new Set(), inspectedManagers = new Set();
   const budget = {remaining: 600000};
-  const curves = bindings.channels.map(channel => {
+  const curves = channels.map(channel => {
     if (!Number.isSafeInteger(channel.node) || channel.node < 0) throw new Error('Invalid glTF node index.');
     const node = requireActorNode(actor, resolveNode(channel.node, channel.primitive));
     const reduced = channel.reduced === true;

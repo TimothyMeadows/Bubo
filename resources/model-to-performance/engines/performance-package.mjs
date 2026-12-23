@@ -19,6 +19,37 @@ function same(left, right) {
     && leftKeys.every(key => Object.hasOwn(right, key) && same(left[key], right[key]));
 }
 
+const semanticId = /^[a-z][a-z0-9]*(?:[-._][a-z0-9]+)*$/;
+const validId = id => typeof id === 'string' && id.length <= 64 && semanticId.test(id);
+
+/** Apply the game's reduced-detail selection to a private copy of the verified binding rows. */
+export function playbackChannels(sealed, bindings, reducedChannels) {
+  const channels = bindings?.channels;
+  ensure(Array.isArray(channels) && channels.length > 0 && channels.length <= 512,
+    'A bounded explicit facial mask is required.');
+  if (reducedChannels === undefined) {
+    // Earlier hand-authored bindings can already carry an explicit reduced mask.
+    const legacy = channels.some(channel => channel?.reduced === true);
+    return channels.map(channel => ({...channel, reduced: !legacy || channel.reduced === true}));
+  }
+  ensure(Array.isArray(reducedChannels) && reducedChannels.length > 0 && reducedChannels.length <= 256,
+    'Reduced channels must be a nonempty array of at most 256 semantic IDs.');
+  ensure(Array.isArray(sealed.channels) && sealed.channels.length === channels.length && same(sealed.channels, channels),
+    'Reduced channels require the exact sealed facial bindings.');
+  const available = new Set();
+  for (const channel of channels) {
+    ensure(validId(channel?.id), 'Reduced channels require valid semantic IDs in the sealed bindings.');
+    available.add(channel.id);
+  }
+  const selected = new Set();
+  for (const id of reducedChannels) {
+    ensure(validId(id) && available.has(id) && !selected.has(id),
+      'Reduced channels must identify distinct, known semantic IDs.');
+    selected.add(id);
+  }
+  return channels.map(channel => ({...channel, reduced: selected.has(channel.id)}));
+}
+
 function glbIsSelfContained(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   ensure(bytes.length >= 28 && view.getUint32(0, true) === 0x46546c67 && view.getUint32(4, true) === 2
