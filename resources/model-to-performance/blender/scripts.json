@@ -1,10 +1,12 @@
 {
   "schemaVersion": 1,
   "files": {
-    "resources/model-to-performance/blender/performance.py": "31397dbf1e7a31601d9e49b2288f4252ac5ec63438322b8aeca503054ae33e83",
+    "resources/model-to-performance/blender/performance.py": "522359c3b17aeb44cfae5d3f1f817f6b34c6d802953090d6f2d173a628333609",
     "resources/model-to-performance/blender/rig_preparation.py": "f8f26a51365c41006db131b9afb32986dd5f0ceaeeea76c14b7a15eb79dd06bc",
-    "resources/model-to-performance/blender/contact_qa.py": "337d4c8413cba5069018b3114bd7393fbcb364185371dfd12d0921a4747286b8",
-    "resources/model-to-performance/blender/performance_glb.py": "11ba4e7e85d6929eb685c3054453e59f796f8b122274b4b727cb3912fd73e06b",
-    "resources/model-to-animation/blender/morph.py": "96ed09602bbe4187b7851cd74e4d66a9cea9c3c60f4714bc8f3821bd36a47573"
+    "resources/model-to-performance/blender/contact_qa.py": "0898ed859447fc0ad846eb2237d05fcb17677407e0063b9b6263d66f81148d42",
+    "resources/model-to-performance/blender/performance_glb.py": "d3a0f8aa351b281169aeefb7892be124e96458ba41dbded50166273affacb11f",
+    "resources/model-to-animation/blender/morph.py": "96ed09602bbe4187b7851cd74e4d66a9cea9c3c60f4714bc8f3821bd36a47573",
+    "resources/model-to-performance/blender/morph_geometry.py": "b4bb4c8c1cbf8192583ad8f0e5040b5ae8f9be94f2ecd231b517b0d45492b5e1",
+    "resources/model-to-performance/blender/morph_scene_geometry.py": "29c506ab7716abdde026e4ad4da25b8df1826d920d0ed8c28b9b9309b6fb7e3c"
   }
 }

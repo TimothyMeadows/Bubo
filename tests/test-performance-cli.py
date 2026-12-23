@@ -855,6 +855,13 @@ def qualified_contact_handoff(project, context, references, prefix, state, blend
     invoke("compose", manifest=manifest)
     baked = invoke("bake", **authoring, rigReview=accepted)
     exact_bake = {"manifest": manifest, "bakeReceipt": admit(baked["bakeReceipt"])}
+    native_bake = json.loads((project / baked["bakeReceipt"]["path"]).read_bytes())
+    verification = json.loads((project / baked["verification"]["path"]).read_bytes())
+    geometry = native_bake["morphGeometry"]
+    assert ref(geometry["path"]) == geometry == verification["morphGeometry"]
+    assert verification["geometrySource"] == source and verification["metrics"]["morphGeometry"]["animatedTargets"] == 3
+    assert not list((project / geometry["path"]).parent.glob("export-actor-*"))
+    assert not (project / geometry["path"]).with_name("native-export.glb").exists()
     private_wav = private_wav or fixture_private_wav(project, prefix, ref)
     assert invoke("verify-package", **exact_bake, private_media=(private_wav,)) == baked
     package_path = project / baked["package"]["path"]
@@ -944,7 +951,20 @@ def qualified_contact_handoff(project, context, references, prefix, state, blend
     print(f"PASS: independent qualification refused the overlapping WAV and checked {len(expected)} actual Blender lip closures "
           f"(median upper {score['medianUpperMs']:.3f} ms, p95 upper {score['p95UpperMs']:.3f} ms).")
     print(f"Synthetic timing receipt SHA-256 {score['receipt']['sha256']}")
-    qualified_lip_tooth_timing(project, prefix, exact_bake, baked, package, glb, binary, ref, admit, save, invoke)
+    signed = qualified_lip_tooth_timing(project, prefix, exact_bake, baked, package, glb, binary, ref, admit, save, invoke)
+    rig_receipt = native_bake["rigReceipt"]
+    rig_evidence = json.loads((project / rig_receipt["path"]).read_bytes())
+    manifest_evidence = json.loads((project / manifest["path"]).read_bytes())
+    assert ref(rig_receipt["path"]) == rig_receipt
+    assert rig_evidence["blenderSha256"] == hashlib.sha256(blender.read_bytes()).hexdigest()
+    protected_size = str((project / private_wav["path"]).stat().st_size)
+    summary = save(prefix + "/contact-review.json", {"schemaVersion": "bubo-performance-contact-review-fixture/v1",
+                  "bilabial": score["receipt"], **signed,
+                  "producer": {"runtimeBuildSha256": manifest_evidence["runtimeBuildSha256"],
+                               "resourceCatalogSha256": rig_evidence["resourceCatalogSha256"],
+                               "blenderSha256": rig_evidence["blenderSha256"], "rigReceipt": rig_receipt},
+                  "protectedWav": {"path": private_wav["path"], "bytes": protected_size}})
+    print(f"Synthetic contact review summary {summary['path']} SHA-256 {summary['sha256']} with protected fixture bytes {protected_size}")
 
 
 def qualified_lip_tooth_timing(project, prefix, exact_bake, baked, package, glb, binary, ref, admit, save, invoke):
@@ -992,6 +1012,7 @@ def qualified_lip_tooth_timing(project, prefix, exact_bake, baked, package, glb,
     invoke("contact-timing", **exact_bake, contactTiming=payload, expected="penetration")
     print(f"PASS: {len(markers)} measured lip-tooth onsets and releases with separate penetration refusal. "
           f"Timing receipt {scored['evidence']['sha256']}.")
+    return {"labiodental": scored["evidence"], "intrusion": payload["report"]}
 
 
 def native_rig_copy(blender, project, context, admit, save, ref, invoke, execute, original, prefix):

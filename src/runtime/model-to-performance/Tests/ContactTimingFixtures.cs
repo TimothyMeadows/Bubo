@@ -135,6 +135,28 @@ internal static class ContactTimingFixtures
         PerformanceService.CheckLipToothObservations(observations, schedule);
         var windows = PerformanceService.TimingWindows(spec, [onset, release]);
         var samples = PerformanceService.TimingSamples(observations, windows, clock, 5);
+        var split = spec.DeepClone().AsObject();
+        var second = probe.DeepClone();
+        second["id"] = "second-tooth";
+        second["teeth"]!["node"] = 4;
+        split["probes"]!.AsArray().Add(second);
+        split["windows"]![0]!["probes"]!.AsArray().Add("second-tooth");
+        var events = new[] { onset, onset with { Id = "second-onset", Probe = "second-tooth" } };
+        var lip = new string('a', 64);
+        var tooth = new string('b', 64);
+        var endpoints = new JsonObject();
+        foreach (var expected in events)
+            endpoints[expected.Probe] = new JsonObject { ["first"] = lip, ["second"] = tooth };
+        var repeats = samples.Concat(samples.Select(sample => sample with { Probe = "second-tooth" })).ToArray();
+        LipContactWindow[] Measured(bool surface) => PerformanceService.TimingWindows(split, events, sampledPoints: endpoints, sampledTeeth: surface);
+        reject(() => ContactTiming.Score(clock, events, Measured(true), repeats),
+            "coincident signed tooth surfaces at distinct nodes cannot count one closure twice");
+        endpoints["second-tooth"]!["second"] = new string('c', 64);
+        check(ContactTiming.Score(clock, events, Measured(true), repeats).MatchedEvents == 2,
+            "signed surfaces with different nearest world locations retain separate transitions");
+        foreach (var expected in events) endpoints[expected.Probe]!.AsObject().Remove("second");
+        reject(() => ContactTiming.Score(clock, events, Measured(false), repeats),
+            "a historical signed measurement cannot distinguish overlapping surfaces from their node labels");
         var mixed = ContactTiming.Score(clock, [lipContact.Event, onset, release], [lipContact.Window, .. windows],
             [.. lipContact.Samples, .. samples]);
         check(mixed.MatchedEvents == 3 && mixed.Events[1].Bracket == new MeasuredContactTransition(new(0), new(40))
@@ -241,6 +263,63 @@ internal static class ContactTimingFixtures
             "distinct authored boundaries can round to one Blender contact identity");
         reject(() => ContactTiming.Score(clock, events, windows, aliases.SelectMany(alias => alias.Samples).ToArray()),
             "twenty Blender-equivalent probes cannot turn one measured crossing into a passing timing report");
+        for (var index = 0; index < retained.Count; index++)
+        {
+            retained[index]!["first"] = JsonSerializer.SerializeToNode(Point(0, [1, 0, 0]));
+            retained[index]!["first"]!["vertices"] = new JsonArray(index * 3, index * 3 + 1, index * 3 + 2);
+        }
+        windows = PerformanceService.TimingWindows(spec, events, (node, row) => node == 0 ? row % 3 : row);
+        check(windows.Select(item => item.PhysicalPair).Distinct().Count() == 1,
+            "all primitive copies of one editable lip point retain one physical identity");
+        reject(() => ContactTiming.Score(clock, events, windows, aliases.SelectMany(alias => alias.Samples).ToArray()),
+            "twenty split-vertex aliases cannot turn one physical crossing into a passing timing report");
+
+        windows = PerformanceService.TimingWindows(spec, events);
+        reject(() => ContactTiming.Score(clock, events, windows, aliases.SelectMany(alias => alias.Samples).ToArray()),
+            "overlapping historical bone-only windows cannot claim distinct imported points without proof");
+        var isolated = ContactTiming.Score(clock, [events[0]], [windows[0]], aliases[0].Samples);
+        check(isolated.MatchedEvents == 1, "a historical search with a single physical transition remains usable");
+
+        var motionPoints = new JsonObject();
+        foreach (var (probe, index) in probes.Select((probe, index) => (probe, index)))
+        {
+            var first = new string('a', 64);
+            var second = new string('b', 64);
+            motionPoints[probe.id] = new JsonObject { ["first"] = index % 2 == 0 ? first : second, ["second"] = index % 2 == 0 ? second : first };
+        }
+        foreach (var rowMap in new Func<int, int, int>?[] { null, (_, row) => row })
+        {
+            windows = PerformanceService.TimingWindows(spec, events, rowMap, motionPoints);
+            check(windows.Select(item => item.MotionPair).Distinct().Count() == 1
+                && windows.Select(item => item.PhysicalPair).Distinct().Count() == 20,
+                "unchanged imported motion collapses twenty distinct row pairs with either bone-only or editable geometry");
+            reject(() => ContactTiming.Score(clock, events, windows, aliases.SelectMany(alias => alias.Samples).ToArray()),
+                "the same imported motion cannot earn twenty overlapping timing matches");
+        }
+        var distinctStatic = new JsonObject();
+        foreach (var (probe, index) in probes.Select((probe, index) => (probe, index)))
+            distinctStatic[probe.id] = new JsonObject { ["first"] = index.ToString("x64"), ["second"] = new string('f', 64) };
+        var commonSamples = PerformanceService.TimingWindows(spec, events, motionPoints: distinctStatic, sampledPoints: motionPoints);
+        check(commonSamples.Select(item => item.MotionPair).Distinct().Count() == 20
+            && commonSamples.Select(item => item.SampledPair).Distinct().Count() == 1,
+            "dormant shape differences never split one sampled trajectory into separate closure pairs");
+        reject(() => ContactTiming.Score(clock, events, commonSamples, aliases.SelectMany(alias => alias.Samples).ToArray()),
+            "twenty dormant-shape seam copies cannot satisfy p95 score cardinality");
+        var distinctSamples = PerformanceService.TimingWindows(spec, events, motionPoints: distinctStatic, sampledPoints: distinctStatic);
+        check(ContactTiming.Score(clock, events, distinctSamples, aliases.SelectMany(alias => alias.Samples).ToArray()).Passed,
+            "twenty genuinely distinct sampled pairs with measured transitions can still satisfy p95");
+        for (var index = 0; index < retained.Count; index++)
+            retained[index]!["first"]!["mesh"]!["node"] = index + 2;
+        var crossNodeHistorical = PerformanceService.TimingWindows(spec, events, motionPoints: distinctStatic,
+            sampledPoints: distinctStatic, worldSamples: false);
+        reject(() => ContactTiming.Score(clock, events, crossNodeHistorical, aliases.SelectMany(alias => alias.Samples).ToArray()),
+            "historical node-tagged traces cannot establish distinct world motion on overlapping searches");
+        var historicalStatic = PerformanceService.TimingWindows(spec, events, motionPoints: distinctStatic);
+        reject(() => ContactTiming.Score(clock, events, historicalStatic, aliases.SelectMany(alias => alias.Samples).ToArray()),
+            "historical imported identities alone cannot distinguish dormant shapes on overlapping searches");
+
+        motionPoints.Remove(probes[0].id);
+        reject(() => PerformanceService.TimingWindows(spec, events, null, motionPoints), "missing imported endpoint evidence is rejected");
 
         static double[] Weights(int offset) =>
             [Math.ScaleB(4 * (scaleBase + offset), -54), Math.ScaleB(5 * (scaleBase + offset), -54), Math.ScaleB(6 * (scaleBase + offset), -54)];

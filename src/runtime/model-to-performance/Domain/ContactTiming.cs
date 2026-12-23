@@ -8,6 +8,9 @@ public sealed record LipContactWindow(string Id, string Probe, string PhysicalPa
     public string Kind { get; init; } = ContactTiming.LipContactKind;
     public double MinimumGap { get; init; }
     public string? EvaluatedPair { get; init; }
+    public string? MotionPair { get; init; }
+    public string? SampledPair { get; init; }
+    public string? UnverifiedMotionScope { get; init; }
 }
 
 public sealed record LipContactSample(string Window, string Probe, Tick Tick, double Gap, double MaximumGap, bool Contact)
@@ -61,6 +64,9 @@ public static class ContactTiming
         {
             if (window is null || string.IsNullOrEmpty(window.Id) || string.IsNullOrEmpty(window.Probe) || !Mixer.IsDigest(window.PhysicalPair)
                 || window.EvaluatedPair is not null && !Mixer.IsDigest(window.EvaluatedPair)
+                || window.MotionPair is not null && !Mixer.IsDigest(window.MotionPair)
+                || window.SampledPair is not null && !Mixer.IsDigest(window.SampledPair)
+                || window.UnverifiedMotionScope is not null && !Mixer.IsDigest(window.UnverifiedMotionScope)
                 || window.Start.Value < 0 || window.End.Value <= window.Start.Value || window.End.Value > clock.Length.Value
                 || window.Step.Value < 1 || window.Step.Value > clock.Length.Value
                 || !IsValidContactBand(window.Kind, window.MinimumGap, window.MaximumGap)
@@ -90,7 +96,7 @@ public static class ContactTiming
         }
 
         var eventIds = new HashSet<string>(StringComparer.Ordinal);
-        var searches = new Dictionary<(string Pair, string Transition, bool Evaluated), List<LipContactWindow>>();
+        var searches = new Dictionary<(string Pair, string Transition, string Basis), List<LipContactWindow>>();
         var results = new List<ContactEventTiming>(events.Count);
         foreach (var expected in events)
         {
@@ -100,18 +106,23 @@ public static class ContactTiming
                 || expected.EarliestTick.Value < window.Start.Value || expected.LatestTick.Value < expected.EarliestTick.Value
                 || expected.LatestTick.Value > window.End.Value)
                 throw new InvalidOperationException("A contact timing event must use a unique id and exact bounds inside its measured window.");
-            AddSearch((window.PhysicalPair, expected.Transition, false), window);
-            if (window.EvaluatedPair is { } evaluated) AddSearch((evaluated, expected.Transition, true), window);
+            AddSearch((window.PhysicalPair, expected.Transition, "declared"), window);
+            if (window.EvaluatedPair is { } evaluated) AddSearch((evaluated, expected.Transition, "evaluated"), window);
+            if (window.MotionPair is { } motion) AddSearch((motion, expected.Transition, "motion"), window);
+            if (window.SampledPair is { } sampled) AddSearch((sampled, expected.Transition, "sampled"), window);
+            if (window.UnverifiedMotionScope is { } scope) AddSearch((scope, expected.Transition, "historical"), window);
             results.Add(Measure(expected, sampleGroups[(expected.Window, expected.Probe)]));
         }
 
         return Summarize(clock, results);
 
-        void AddSearch((string Pair, string Transition, bool Evaluated) search, LipContactWindow window)
+        void AddSearch((string Pair, string Transition, string Basis) search, LipContactWindow window)
         {
             if (!searches.TryGetValue(search, out var usedWindows)) searches.Add(search, usedWindows = []);
             if (usedWindows.Any(previous => previous.Start.Value < window.End.Value && window.Start.Value < previous.End.Value))
-                throw new InvalidOperationException("Search windows for the same contact transition and physical probe pair must not overlap.");
+                throw new InvalidOperationException(search.Basis == "historical"
+                    ? "Historical contact windows might count the same physical transition. Rerun contact QA to establish independent probe motion."
+                    : "Search windows for the same contact transition and physical probe pair must not overlap.");
             usedWindows.Add(window);
         }
     }

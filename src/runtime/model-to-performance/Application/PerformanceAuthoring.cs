@@ -25,7 +25,7 @@ public sealed partial class PerformanceService
     sealed record BakeReceipt(string SchemaVersion, FileIdentity Manifest, FileIdentity RigReceipt, FileIdentity RigReview,
         FileIdentity Curves, string Attempt, FileIdentity Blend, FileIdentity AuthoredGlb, FileIdentity AuthoredBindings,
         FileIdentity Package, FileIdentity Verification,
-        string? BodyClip = null, AudioInterval? Audio = null);
+        string? BodyClip = null, AudioInterval? Audio = null, FileIdentity? MorphGeometry = null);
 
     sealed record PackageFile(string Path, string Sha256, long Bytes);
     sealed record Package(string SchemaVersion, string RigFingerprint, string Clip, Clock Clock, JsonArray Channels,
@@ -119,9 +119,11 @@ public sealed partial class PerformanceService
         var blend = ReadArtifact(report, "blend", attempt + "/bake/performance.blend");
         var glb = ReadArtifact(report, "glb", attempt + "/bake/performance.glb");
         var bindings = ReadArtifact(report, "bindings", attempt + "/bake/bindings.json");
+        var geometry = ReadMorphGeometry(report, attempt, curves);
         var packet = ReadBindings(bindings, curves, request.BodyClip);
-        await RunBlender(executable, attempt, "verify", glb, cancellation, curveRef, bindings);
-        var verification = ReadVerification(attempt + "/verify/verification.json", glb, bindings, curveRef);
+        await RunBlender(executable, attempt, "verify", glb, cancellation, curveRef, bindings, morphGeometry: geometry,
+            geometrySource: geometry is null ? null : source);
+        var verification = ReadVerification(attempt + "/verify/verification.json", glb, bindings, curveRef, geometry, source);
         _ = ReadFile(blend.Path, blend);
 
         var portable = attempt + "/portable";
@@ -132,8 +134,8 @@ public sealed partial class PerformanceService
             packet["channels"]!.AsArray(), portableGlb, portableBindings, request.Audio);
         var packageRef = PerformanceJson.Write(workspace, portable + "/package.json", package);
         var receipt = new BakeReceipt(BakeReceiptSchema, manifestRef, rig.Identity, request.RigReview!, curveRef,
-            attempt, blend, glb, bindings, packageRef, verification.Identity, request.BodyClip, request.Audio);
-        VerifyProduct(receipt, curves, cancellation);
+            attempt, blend, glb, bindings, packageRef, verification.Identity, request.BodyClip, request.Audio, geometry);
+        VerifyProduct(receipt, curves, source, cancellation);
         CheckFresh(inputs, cancellation);
         _ = AdmitRig(rig.Value.Source, rig.Value.Authorization);
         VerifyTool(rig.Value);
@@ -160,7 +162,7 @@ public sealed partial class PerformanceService
             throw new InvalidOperationException("Saved bake receipt differs from the exact manifest, rig or composition.");
         CheckAudio(manifest.Mode, curves.Clock, data.Audio);
         CheckRigReview(data.RigReview, rig.Value.Inspection);
-        VerifyProduct(data, curves, cancellation);
+        VerifyProduct(data, curves, rig.Value.Source, cancellation);
         CheckFresh(inputs, cancellation);
         _ = AdmitRig(rig.Value.Source, rig.Value.Authorization);
     }
@@ -181,7 +183,7 @@ public sealed partial class PerformanceService
         }
     }
 
-    void VerifyProduct(BakeReceipt receipt, Curves curves, CancellationToken cancellation)
+    void VerifyProduct(BakeReceipt receipt, Curves curves, FileIdentity authoringSource, CancellationToken cancellation)
     {
         CheckAttempt(receipt.Attempt, "bake");
         var portable = receipt.Attempt + "/portable";
@@ -214,7 +216,16 @@ public sealed partial class PerformanceService
         var authored = ReadBindings(receipt.AuthoredBindings, curves, receipt.BodyClip);
         if (!JsonNode.DeepEquals(authored["channels"], package.Channels))
             throw new InvalidOperationException("Portable package channel map differs from measured GLB bindings.");
-        if (ReadVerification(receipt.Verification.Path, receipt.AuthoredGlb, receipt.AuthoredBindings, receipt.Curves).Identity != receipt.Verification)
+        if ((receipt.MorphGeometry is not null) != curves.Channels.Any(channel => channel.Target.Kind == "shapeKeyWeight"))
+            throw new InvalidOperationException("The current shape bake requires exact private morph geometry evidence.");
+        if (receipt.MorphGeometry is { } geometry)
+        {
+            if (geometry.Path != receipt.Attempt + "/bake/morph-geometry.json")
+                throw new InvalidOperationException("Unexpected private morph geometry evidence path.");
+            _ = ReadFile(geometry.Path, geometry);
+        }
+        if (ReadVerification(receipt.Verification.Path, receipt.AuthoredGlb, receipt.AuthoredBindings, receipt.Curves,
+                receipt.MorphGeometry, authoringSource).Identity != receipt.Verification)
             throw new InvalidOperationException("Fresh-process Blender verification report changed.");
     }
 
@@ -328,14 +339,23 @@ public sealed partial class PerformanceService
         return value;
     }
 
-    Packet<JsonObject> ReadVerification(string path, FileIdentity glb, FileIdentity bindings, FileIdentity curves)
+    FileIdentity? ReadMorphGeometry(JsonObject report, string attempt, Curves curves) =>
+        curves.Channels.Any(channel => channel.Target.Kind == "shapeKeyWeight")
+            ? ReadArtifact(report, "morphGeometry", attempt + "/bake/morph-geometry.json")
+            : null;
+
+    Packet<JsonObject> ReadVerification(string path, FileIdentity glb, FileIdentity bindings, FileIdentity curves,
+        FileIdentity? geometry, FileIdentity authoringSource)
     {
         var packet = PerformanceJson.Load<JsonObject>(workspace, path, 1_048_576);
         var value = packet.Value;
         CheckBlenderReport(value, "bubo-performance-blender-verification/v1");
         if (value["freshImport"]?.GetValue<bool>() != true || ReadReference(value, "glb") != glb
             || ReadReference(value, "bindings") != bindings || ReadReference(value, "curves") != curves
-            || value["metrics"] is not JsonObject)
+            || value["metrics"] is not JsonObject metrics
+            || geometry is not null && (ReadReference(value, "morphGeometry") != geometry
+                || ReadReference(value, "geometrySource") != authoringSource || metrics["morphGeometry"] is not JsonObject)
+            || geometry is null && (value["morphGeometry"] is not null || value["geometrySource"] is not null))
             throw new InvalidOperationException("Fresh GLB verification failed to bind the exact exported candidate, bindings and composition.");
         return packet;
     }
@@ -423,12 +443,14 @@ public sealed partial class PerformanceService
 
     async Task RunBlender(string executable, string attempt, string operation, FileIdentity input, CancellationToken cancellation,
         FileIdentity? curves = null, FileIdentity? bindings = null, string? bodyClip = null, FileIdentity? probes = null,
-        FileIdentity? rigPreparation = null, FileIdentity? candidate = null)
+        FileIdentity? rigPreparation = null, FileIdentity? candidate = null, FileIdentity? morphGeometry = null,
+        FileIdentity? geometrySource = null)
     {
         cancellation.ThrowIfCancellationRequested();
         var path = attempt + "/" + operation + "-job.json";
         var job = new BlenderPerformanceJob("bubo-performance-blender-job/v1", operation, workspace.Root, input,
-            attempt + "/" + operation, curves, bindings, bodyClip, probes) { RigPreparation = rigPreparation, Candidate = candidate };
+            attempt + "/" + operation, curves, bindings, bodyClip, probes)
+            { RigPreparation = rigPreparation, Candidate = candidate, MorphGeometry = morphGeometry, GeometrySource = geometrySource };
         _ = PerformanceJson.Write(workspace, path, job);
         await authoring.Run(executable, path, attempt + "/" + operation + ".log", cancellation);
     }

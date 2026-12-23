@@ -44,8 +44,9 @@ def main():
     check('model-to-performance' in capabilities['workflows']
           and {'compose', 'prepare-rig', 'calibrate', 'bake', 'verify-package'} <= set(performance['operations'])
           and performance['schemaVersions']['package'] == 'hephaera-performance-package/v1'
-          and performance['schemaVersions']['calibration'] == 'bubo-performance-calibration-plan/v1',
-          'additive performance operations and package identity')
+          and performance['schemaVersions']['calibration'] == 'bubo-performance-calibration-plan/v1'
+          and performance['schemaVersions']['morphGeometry'] == 'bubo-performance-morph-geometry/v1',
+          'additive performance operations, package identity and morph geometry evidence')
     live = performance['audio2FaceLive']
     check('stream' in performance['operations'] and live['operation'] == 'stream'
           and live['profile'] == 'audio2face-3d-regression' and live['transport'] == 'local-named-pipe'

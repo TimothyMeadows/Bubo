@@ -60,6 +60,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["contactProbes"] = "bubo-performance-contact-probes/v1", ["calibration"] = CalibrationPlanSchema,
             ["captureSelection"] = CaptureSelectionSchema, ["contactTimingAnnotations"] = ContactTimingAnnotationSchema,
             ["contactTiming"] = ContactTimingSchema, ["rigPreparation"] = RigPreparationSchema,
+            ["morphGeometry"] = "bubo-performance-morph-geometry/v1",
             ["audio2FaceLiveOpen"] = Audio2FaceLiveSchema, ["audio2FaceLiveAdmission"] = Audio2FaceLiveAdmissionSchema,
             ["audio2EmotionInstallation"] = "bubo-audio2emotion-installation/v1",
             ["audio2EmotionTerms"] = "bubo-audio2emotion-terms/v1"

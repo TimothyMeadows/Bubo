@@ -20,7 +20,8 @@ public sealed partial class PerformanceService
         var rig = ReadPreparedRig(manifestRef, manifest, inputs.Rig);
         var attempt = manifest.Directory + "/contact-qa/" + Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(workspace.ResolveWrite(attempt));
-        await RunBlender(rig.Value.Blender, attempt, "contact-qa", glb, cancellation, baked.Value.Curves, bindings, probes: probes);
+        await RunBlender(rig.Value.Blender, attempt, "contact-qa", glb, cancellation, baked.Value.Curves, bindings, probes: probes,
+            morphGeometry: baked.Value.MorphGeometry);
         var report = PerformanceJson.Load<JsonObject>(workspace, attempt + "/contact-qa/contact-qa.json", 2_097_152);
         var (_, passed, observedFailures) = CheckContactReport(report.Value, probes, glb, bindings, baked.Value.Curves, clock, lipToothSchedule);
         var retained = ReadBakeReceipt(manifest, request.BakeReceipt);
@@ -44,6 +45,9 @@ public sealed partial class PerformanceService
         if (Text(spec, "schemaVersion") != "bubo-performance-contact-probes/v1" || ReadReference(spec, "glb") != glb
             || Text(spec, "clip") != Clip || Text(spec, "units") != "meters" || !JsonNode.DeepEquals(spec["clock"], clock))
             throw new InvalidOperationException("Contact probes must bind the exact verified portable GLB, face clip and master clock.");
+        foreach (var probe in ContactEntries(spec, "probes", 32).Values)
+            if (Text(probe, "kind") == ContactTiming.LipContactKind)
+                PhysicalContactPair(probe);
         return LipToothSchedule(spec, length);
     }
 

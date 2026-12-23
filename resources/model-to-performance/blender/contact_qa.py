@@ -1,8 +1,13 @@
 """Measure calibrated contact and deformation on one evaluated portable clip."""
 
 from collections import Counter, defaultdict
+from base64 import b64decode
+from fractions import Fraction
+from hashlib import sha256
+import json
 import math
 import re
+import struct
 
 
 SCHEMA = "bubo-performance-contact-probes/v1"
@@ -50,6 +55,112 @@ def surface_point(value):
             and abs(math.fsum(weights) - 1) <= 1e-8, "Contact points need an exact triangle and normalized barycentric weights")
 
 
+def point_identity(point, vertex_identity=None, evaluated=False):
+    weights = point["weights"]
+    if evaluated:
+        weights = struct.unpack("<3f", struct.pack("<3f", *weights))
+    weights = [Fraction(weight) for weight in weights]
+    total = sum(weights)
+    coefficients = defaultdict(Fraction)
+    for vertex, weight in zip(point["vertices"], weights, strict=True):
+        if weight:
+            identity = vertex_identity(vertex) if vertex_identity else vertex
+            coefficients[identity] += weight / total
+    return point["mesh"]["node"], frozenset(coefficients.items())
+
+
+def node_row_counts(document, max_rows):
+    counts = []
+    total = 0
+    for node_index, node in enumerate(document["nodes"]):
+        if "mesh" not in node:
+            continue
+        mesh = document["meshes"][node["mesh"]]
+        count = sum(document["accessors"][primitive["attributes"]["POSITION"]]["count"]
+                    for primitive in mesh["primitives"])
+        require(0 < count <= max_rows - total, "Invalid contact mesh row bounds")
+        counts.append([node_index, count])
+        total += count
+    return counts
+
+
+def source_rows(document, correspondence, max_rows, expected_counts=None):
+    require(isinstance(correspondence, str) and len(correspondence) <= 4 * ((4 * max_rows + 2) // 3),
+            "Invalid retained contact split-vertex correspondence")
+    rows = b64decode(correspondence, validate=True)
+    counts = node_row_counts(document, max_rows)
+    require(expected_counts is None or counts == expected_counts, "Contact split layout differs from the verified geometry")
+    offsets = {}
+    offset = 0
+    for node_index, count in counts:
+        offsets[node_index] = offset, count
+        offset += count
+    require(len(rows) == 4 * offset, "Unexpected contact split-vertex inventory length")
+
+    def source_index(node, index, imported_count):
+        start, count = offsets[node]
+        require(count == imported_count and index < count, "Contact import changed the verified split-vertex rows")
+        return struct.unpack_from("<I", rows, 4 * (start + index))[0]
+
+    return source_index
+
+
+def validate_lip_points(probes, meshes, source_index=None):
+    # A timing proof uses only vertices referenced by the bounded probe inventory.
+    # Material splits and duplicate editable indices need not imply different motion.
+    rows, points = {}, {}
+
+    def coordinates(vector):
+        require(all(math.isfinite(value) for value in vector), "Contact motion coordinates must be finite")
+        return struct.pack("<3f", *(value if value != 0 else 0.0 for value in vector))
+
+    def motion_row(ref, index):
+        if (ref, index) in rows:
+            return rows[ref, index]
+        mesh = meshes[ref].data
+        require(index < len(mesh.vertices), "Contact vertex is missing after fresh import")
+        vertex = mesh.vertices[index]
+        layers = mesh.shape_keys.key_blocks if mesh.shape_keys else ()
+        require(len(layers) <= 1024 and len(vertex.groups) <= 1024, "Contact motion signature exceeds its skin or morph bound")
+        skin = sorted((group.group, group.weight) for group in vertex.groups if group.weight)
+        signature = sha256()
+        signature.update(coordinates(vertex.co))
+        signature.update(struct.pack("<II", len(layers), len(skin)))
+        for layer in layers:
+            signature.update(coordinates(layer.data[index].co))
+        for group, weight in skin:
+            require(math.isfinite(weight), "Contact skin weights must be finite")
+            signature.update(struct.pack("<If", group, weight))
+        rows[ref, index] = signature.hexdigest()
+        return rows[ref, index]
+
+    def motion_point(point):
+        ref = key(point["mesh"])
+        node, coefficients = point_identity(point, lambda index: motion_row(ref, index), evaluated=True)
+        terms = sorted((row, weight.numerator, weight.denominator) for row, weight in coefficients)
+        return sha256(json.dumps([node, terms], separators=(",", ":")).encode("ascii")).hexdigest()
+
+    for probe_id, probe in probes.items():
+        kind = probe["kind"]
+        if kind not in ("lip-contact", "lip-tooth-contact"):
+            continue
+        first = probe["first"]
+        endpoints = {"first": motion_point(first)}
+        if kind == "lip-contact":
+            second = probe["second"]
+            ref = key(first["mesh"])
+            if ref == key(second["mesh"]) and source_index is not None:
+                def source_vertex(index):
+                    return source_index(ref[0], index, len(meshes[ref].data.vertices))
+
+                require(point_identity(first, source_vertex) != point_identity(second, source_vertex)
+                        and point_identity(first, source_vertex, evaluated=True) != point_identity(second, source_vertex, evaluated=True),
+                        "Lip-contact evidence requires distinct editable points across export seams")
+            endpoints["second"] = motion_point(second)
+            require(endpoints["first"] != endpoints["second"], "Lip-contact evidence requires separate motion across split mesh rows")
+        points[probe_id] = endpoints
+    return points
+
 def tick(value, maximum):
     require(isinstance(value, str) and TICK.fullmatch(value) and int(value) <= maximum,
             "Contact windows use exact bounded decimal sample ticks")
@@ -92,6 +203,10 @@ def parse(spec, candidate, clock):
                     "Lip-to-tooth contact needs separate lip and tooth mesh nodes")
         if "second" in probe:
             surface_point(probe["second"])
+            if kind == "lip-contact":
+                require(point_identity(probe["first"]) != point_identity(probe["second"])
+                        and point_identity(probe["first"], evaluated=True) != point_identity(probe["second"], evaluated=True),
+                        "Lip-contact evidence requires two distinct calibrated lip points")
         probes[id_] = probe
     schedule, seen, used = defaultdict(list), set(), set()
     maximum, count = int(clock["length"]), 0
@@ -158,8 +273,16 @@ def point_for(point, meshes):
     require(triangle < len(faces) and faces[triangle] == tuple(point["vertices"]), "Contact triangle binding changed after fresh import")
     a, b, c = (vertices[index] for index in faces[triangle])
     require((b - a).cross(c - a).length_squared > 1e-24, "Contact probe triangle is degenerate")
-    u, v, w = point["weights"]
-    return a * u + b * v + c * w
+    return interpolate_point(point, a, b, c)
+
+
+def interpolate_point(point, a, b, c):
+    # Use the exact authored barycentric point on the evaluated binary32 vertices.
+    # An affine sum must give the same trajectory across equivalent triangle descriptions.
+    weights = [Fraction(value) for value in point["weights"]]
+    total = sum(weights)
+    return tuple(sum(weight * Fraction(value) for weight, value in zip(weights, axis)) / total
+                 for axis in zip(a, b, c))
 
 
 def check_coplanar_faces(vertices, triangles, extent):
@@ -278,20 +401,23 @@ def tooth_surface(vertices, triangles):
 
             require(not trimmed(triangles[left]).overlap(trimmed(triangles[right])),
                     "Tooth surface contains intersecting faces near a shared vertex")
-    return tree, vertices, triangles
+    return vertices, triangles
 
 
-def signed_clearance(point, surface):
-    tree, vertices, triangles = surface
-    _, _, index, gap = tree.find_nearest(point)
-    require(index is not None and gap is not None and math.isfinite(gap), "Tooth surface nearest point is unavailable")
-    if gap <= 1e-8:
+def signed_clearance(point, nearest, surface):
+    vertices, triangles = surface
+    delta = difference(point, nearest)
+    if not any(delta):
         return 0.0
+    gap = math.hypot(*delta)
 
     def angle(indices):
-        a, b, c = (vertices[i] - point for i in indices)
-        denominator = a.length * b.length * c.length + a.dot(b) * c.length + b.dot(c) * a.length + c.dot(a) * b.length
-        return 2 * math.atan2(a.dot(b.cross(c)), denominator)
+        # Subtract exactly before converting to double, even at a distant world origin.
+        a, b, c = (tuple(map(float, difference(tuple(map(Fraction, vertices[i])), point))) for i in indices)
+        la, lb, lc = math.hypot(*a), math.hypot(*b), math.hypot(*c)
+        cross = (b[1]*c[2] - b[2]*c[1], b[2]*c[0] - b[0]*c[2], b[0]*c[1] - b[1]*c[0])
+        denominator = la * lb * lc + dot(a, b) * lc + dot(b, c) * la + dot(c, a) * lb
+        return 2 * math.atan2(dot(a, cross), denominator)
 
     winding = abs(math.fsum(angle(triangle) for triangle in triangles))
     require(winding <= .05 or abs(winding - 4 * math.pi) <= .05,
@@ -299,19 +425,105 @@ def signed_clearance(point, surface):
     return -gap if winding > 2 * math.pi else gap
 
 
-def evaluate(document, importer, plan, clock):
-    import bpy
-    from io_scene_gltf2.blender.imp.animation import BlenderAnimation
+# Blender world coordinates are binary32. Integer coordinates on the smallest
+# binary32 grid keep projections and equal-distance tie decisions independent
+# of face order, triangulation and winding on the same geometric surface.
+FLOAT_GRID = 1 << 149
 
+
+def grid_point(point):
+    return tuple(n * (FLOAT_GRID // d) for n, d in (float(value).as_integer_ratio() for value in point))
+
+
+def difference(a, b):
+    return tuple(x - y for x, y in zip(a, b))
+
+
+def dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def proximity_triangles(surface):
+    vertices, faces = surface
+    grid = [grid_point(v) for v in vertices]
+    for indices in faces:
+        triangle = [grid[i] for i in indices]
+        yield triangle, [(min(axis), max(axis)) for axis in zip(*triangle)]
+
+
+def nearest_world_point(world, triangles):
+    p = tuple(Fraction(value) * FLOAT_GRID for value in world)
+    best = None
+    for (a, b, c), bounds in triangles:
+        if best and sum(max(low - x, 0, x - high)**2 for x, (low, high) in zip(p, bounds)) > best[0]:
+            continue
+        u, v, w = difference(b, a), difference(c, a), difference(p, a)
+        uu, uv, vv, wu, wv = dot(u, u), dot(u, v), dot(v, v), dot(w, u), dot(w, v)
+        denom = uu * vv - uv * uv
+        x, y = wu * vv - wv * uv, wv * uu - wu * uv
+        if x >= 0 and y >= 0 and x + y <= denom:
+            candidates = [tuple(origin + Fraction(x * dx + y * dy, denom) for origin, dx, dy in zip(a, u, v))]
+        else:
+            candidates = []
+            for start, end in ((a, b), (b, c), (c, a)):
+                edge = difference(end, start)
+                length = dot(edge, edge)
+                along = min(length, max(0, dot(difference(p, start), edge)))
+                candidates.append(tuple(origin + Fraction(along * dx, length) for origin, dx in zip(start, edge)))
+        for location in candidates:
+            delta = difference(p, location)
+            candidate = (dot(delta, delta), location)
+            if best is None or candidate < best:
+                best = candidate
+    return tuple(Fraction(value) / FLOAT_GRID for value in best[1])
+
+
+def sample_streams(probes):
+    streams = {}
+    for probe_id, probe in probes.items():
+        if probe["kind"] not in ("lip-contact", "lip-tooth-contact"):
+            continue
+        for role in ("first", "second"):
+            if role in probe:
+                point = probe[role]
+                streams[probe_id, role] = point, sha256()
+    return streams
+
+
+def update_sample(stream, tick, coordinate):
+    require(all(math.isfinite(v) and abs(v) <= 1_000_000 for v in coordinate), "Invalid sampled contact point")
+    stream.update(struct.pack("<Q", tick))
+    for value in coordinate:
+        # Reduced signed fractions are canonical and retain sub-ULP spatial separation.
+        for integer in (value.numerator, value.denominator):
+            data = integer.to_bytes((integer.bit_length() + 8) // 8, "little", signed=True)
+            stream.update(struct.pack("<H", len(data)))
+            stream.update(data)
+
+
+def sampled_identities(streams):
+    identities = {}
+    for (probe_id, role), (_, stream) in streams.items():
+        identities.setdefault(probe_id, {})[role] = stream.hexdigest()
+    return identities
+
+
+def evaluate(document, importer, plan, clock, source_index, face_playback):
     probes, schedule = plan
     meshes = meshes_for(document, importer, probes)
-    action = bpy.data.actions.get(CLIP)
-    require(action is not None, "Fresh Blender import lost the sampled face clip")
-    BlenderAnimation.restore_animation(importer, CLIP)
+    motion_points = validate_lip_points(probes, meshes, source_index)
+    with face_playback(document, CLIP, meshes.values(), importer) as action:
+        return sample_contacts(probes, schedule, clock, meshes, motion_points, action)
+
+
+def sample_contacts(probes, schedule, clock, meshes, motion_points, action):
+    import bpy
+    streams = sample_streams(probes)
+    tooth_streams = {name: sha256() for name, probe in probes.items() if probe["kind"] == "lip-tooth-contact"}
     scene = bpy.context.scene
     fps = scene.render.fps / scene.render.fps_base
     offset = action.frame_range[0]
-    require(math.isfinite(fps) and 1 <= fps <= 240 and math.isfinite(offset)
+    require(math.isfinite(fps) and fps > 0 and math.isfinite(offset)
             and abs((action.frame_range[1] - offset) / fps - int(clock["length"]) / clock["rate"]) <= 1 / fps,
             "Contact sampling clock differs from the imported facial action")
     observations, remaining_vertices, remaining_winding = [], MAX_VERTEX_EVALUATIONS, MAX_WINDING_TRIANGLES
@@ -324,9 +536,40 @@ def evaluate(document, importer, plan, clock):
         selected = [probes[probe] for _, probe in checks]
         used = {key(point["mesh"]) for probe in selected for role in ("first", "second") if (point := probe.get(role))}
         used.update(key(probe["teeth"]) for probe in selected if "teeth" in probe)
+        used.update(key(probes[name]["teeth"]) for name in tooth_streams)
         for ref in sorted(used):
             evaluated[ref] = evaluated_mesh(meshes[ref], depsgraph, remaining_vertices)
             remaining_vertices -= len(evaluated[ref][0])
+        # Every contact point uses the same ordered sample ticks, including probes
+        # whose own windows are idle. Read just three evaluated rows on idle meshes.
+        sparse = {}
+        lip_positions = {}
+        for (name, role), (point, stream) in streams.items():
+            ref = key(point["mesh"])
+            if ref in evaluated:
+                vertices = evaluated[ref][0]
+                a, b, c = (vertices[i] for i in point["vertices"])
+            else:
+                if ref not in sparse:
+                    obj = meshes[ref].evaluated_get(depsgraph)
+                    require(len(obj.data.vertices) == len(meshes[ref].data.vertices), "Contact sample mesh topology changed")
+                    sparse[ref] = obj
+                obj = sparse[ref]
+                a, b, c = (obj.matrix_world @ obj.data.vertices[i].co for i in point["vertices"])
+            position = interpolate_point(point, a, b, c)
+            update_sample(stream, sample, position)
+            if name in tooth_streams and role == "first":
+                lip_positions[name] = position
+        proximity, nearest = {}, {}
+        for name, stream in tooth_streams.items():
+            ref = key(probes[name]["teeth"])
+            remaining_winding -= len(evaluated[ref][1])
+            require(remaining_winding >= 0, "Tooth proximity geometry work budget exceeded")
+            if ref not in proximity:
+                surfaces[ref] = tooth_surface(*evaluated[ref])
+                proximity[ref] = list(proximity_triangles(surfaces[ref]))
+            nearest[name] = nearest_world_point(lip_positions[name], proximity[ref])
+            update_sample(stream, sample, nearest[name])
         for window, id_ in checks:
             probe = probes[id_]
             first = point_for(probe["first"], evaluated)
@@ -336,15 +579,24 @@ def evaluate(document, importer, plan, clock):
                 require(remaining_winding >= 0, "Tooth clearance geometry work budget exceeded")
                 if ref not in surfaces:
                     surfaces[ref] = tooth_surface(*evaluated[ref])
-                value = signed_clearance(first, surfaces[ref])
+                if id_ not in nearest:
+                    remaining_winding -= len(evaluated[ref][1])
+                    require(remaining_winding >= 0, "Tooth proximity geometry work budget exceeded")
+                    if ref not in proximity:
+                        proximity[ref] = list(proximity_triangles(surfaces[ref]))
+                    nearest[id_] = nearest_world_point(first, proximity[ref])
+                value = signed_clearance(first, nearest[id_], surfaces[ref])
                 low, high = probe["minimumClearance"], probe.get("maximumGap")
             else:
-                value = (first - point_for(probe["second"], evaluated)).length
+                value = math.hypot(*difference(first, point_for(probe["second"], evaluated)))
                 low = probe.get("minimumDistance", 0)
                 high = probe["maximumGap"] if probe["kind"] == "lip-contact" else probe["maximumDistance"]
             error = max(0, low - value, value - high if high is not None else 0)
             observations.append({"window": window, "probe": id_, "kind": probe["kind"], "tick": str(sample),
                                  "value": value, "minimum": low, "maximum": high, "error": error, "passed": error == 0})
     failures = [item for item in observations if not item["passed"]]
-    return {"frames": len(schedule), "observations": observations, "failureCount": len(failures),
+    endpoints = sampled_identities(streams)
+    for name, stream in tooth_streams.items():
+        endpoints[name]["second"] = stream.hexdigest()
+    return {"frames": len(schedule), "motionPoints": motion_points, "sampledPointSpace": "world/v3", "sampledPoints": endpoints, "observations": observations, "failureCount": len(failures),
             "worst": max(failures, key=lambda item: item["error"], default=None), "passed": not failures}
