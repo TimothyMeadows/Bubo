@@ -1,6 +1,7 @@
 """Convert explicit, sample-timed viseme poses to a Bubo speech track."""
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
 import re
 import sys
@@ -34,6 +35,13 @@ def bounded_integer(value):
     return int(value)
 
 
+def exact_decimal(value):
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        raise ValueError("The input contains an unsupported JSON decimal.") from None
+
+
 def fields(value, keys, label):
     if not isinstance(value, dict) or value.keys() != keys:
         raise ValueError(f"{label} requires exactly {', '.join(sorted(keys))}.")
@@ -48,12 +56,14 @@ def sample(value, maximum, label):
 def control_map(value, label, minimum):
     if not isinstance(value, dict) or not minimum <= len(value) <= MAX_CHANNELS:
         raise ValueError(f"{label} has an invalid number of controls.")
+    controls = {}
     for channel, weight in value.items():
         if not SEMANTIC_ID.fullmatch(channel):
             raise ValueError(f"{label} has an invalid semantic channel ID.")
-        if type(weight) not in (float, int) or not -1 <= weight <= 1:
+        if type(weight) not in (float, int, Decimal) or not -1 <= weight <= 1:
             raise ValueError(f"{label} requires finite control values between -1 and 1.")
-    return value
+        controls[channel] = float(weight) if isinstance(weight, Decimal) else weight
+    return controls
 
 
 def compile_track(document):
@@ -63,22 +73,27 @@ def compile_track(document):
 
     clock = document["clock"]
     fields(clock, {"rate", "length"}, "Clock")
-    rate = clock["rate"]
-    if type(rate) is not int or not 1 <= rate <= 1_000_000_000:
+    declared_rate = clock["rate"]
+    if (type(declared_rate) not in (int, Decimal) or not 1 <= declared_rate <= 1_000_000_000
+            or declared_rate != int(declared_rate)):
         raise ValueError("Clock rate must be an integer from 1 to 1000000000 samples per second.")
+    rate = int(declared_rate)
     length = sample(clock["length"], rate * 3600, "Clock length")
     if length == 0:
         raise ValueError("Clock length must be positive.")
 
     neutral = control_map(document["neutral"], "Neutral pose", 1)
-    visemes = document["visemes"]
-    if not isinstance(visemes, dict) or not 1 <= len(visemes) <= MAX_VISEMES:
+    table = document["visemes"]
+    if not isinstance(table, dict) or not 1 <= len(table) <= MAX_VISEMES:
         raise ValueError("The table requires between 1 and 512 named visemes.")
-    for name, pose in visemes.items():
+    visemes = {}
+    for name, pose in table.items():
         if not SEMANTIC_ID.fullmatch(name):
             raise ValueError("The table contains an invalid viseme ID.")
-        if control_map(pose, f"Viseme {name}", 0).keys() - neutral.keys():
+        controls = control_map(pose, f"Viseme {name}", 0)
+        if controls.keys() - neutral.keys():
             raise ValueError(f"Viseme {name} writes a channel without a declared neutral.")
+        visemes[name] = controls
 
     cues = document["cues"]
     if not isinstance(cues, list) or not 1 <= len(cues) <= MAX_KEYS // len(neutral):
@@ -111,7 +126,10 @@ def compile_track(document):
         }
         for name, base in sorted(neutral.items())
     ]
-    return {"schemaVersion": "bubo-face-track/v1", "kind": "speech", "clock": clock, "channels": channels}
+    return {
+        "schemaVersion": "bubo-face-track/v1", "kind": "speech",
+        "clock": {"rate": rate, "length": clock["length"]}, "channels": channels,
+    }
 
 
 def main():
@@ -122,7 +140,7 @@ def main():
             raise ValueError("The cue sheet exceeds the 4 MiB input limit.")
         document = json.loads(
             raw.decode("utf-8"), object_pairs_hook=unique_properties,
-            parse_constant=bad_constant, parse_int=bounded_integer,
+            parse_constant=bad_constant, parse_int=bounded_integer, parse_float=exact_decimal,
         )
         track = compile_track(document)
         serialized = json.dumps(track, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)

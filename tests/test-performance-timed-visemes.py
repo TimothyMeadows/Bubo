@@ -100,6 +100,19 @@ class TimedVisemes(unittest.TestCase):
                 self.assertEqual((process.returncode, process.stdout), (2, b""))
                 self.assertIn(message, process.stderr)
 
+    def test_exact_decimal_and_exponent_clock_spellings(self):
+        raw = json.dumps(cue_sheet()).encode()
+        baseline = run(raw)
+        original = b'"rate": 24000'
+        self.assertEqual(baseline.returncode, 0)
+        for spelling in (b"24000.0", b"2.4e4", b"240000e-1"):
+            with self.subTest(spelling=spelling):
+                result = run(raw.replace(original, b'"rate": ' + spelling))
+                self.assertEqual((result.returncode, result.stdout), (0, baseline.stdout))
+        fractional = run(raw.replace(original, b'"rate": 24000.000000000000000000000000000001'))
+        self.assertEqual((fractional.returncode, fractional.stdout), (2, b""))
+        self.assertIn(b"Clock rate", fractional.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

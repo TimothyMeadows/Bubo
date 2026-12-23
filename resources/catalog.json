@@ -141,7 +141,7 @@
     "resources/model-to-performance/audio2face/pcm_packet.h": "3513136e85b1e2a89a5faf21bde8cce8bdb401067656582d0ab81471cb8bf9ec",
     "resources/model-to-performance/audio2face/stream_packets.h": "ba792a2ebc75edabbce1159f5e0b5a8f816a66e82a672a3d168519f3d73245b2",
     "resources/model-to-performance/audio2face/worker.cpp": "3f9444c945fef94625875868a2f910b8d9c9648584f856b99b2a0349cf2dde64",
-    "resources/model-to-performance/authoring/timed_visemes.py": "415ffb26b59d9625a151eeb6d063f780ef18017fb41936025e08ce8b9681df97",
+    "resources/model-to-performance/authoring/timed_visemes.py": "6e5a17a0261b8859d7b745dfa08a9670f838ce1511a3b45f683734a6ceea799d",
     "resources/model-to-performance/blender/contact_qa.py": "ad516172f1714d70197d1285f7ed90c1899ce481d400de6123f4ba0720caf4fc",
     "resources/model-to-performance/blender/performance.py": "31397dbf1e7a31601d9e49b2288f4252ac5ec63438322b8aeca503054ae33e83",
     "resources/model-to-performance/blender/performance_glb.py": "11ba4e7e85d6929eb685c3054453e59f796f8b122274b4b727cb3912fd73e06b",
