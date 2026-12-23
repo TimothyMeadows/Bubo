@@ -78,6 +78,12 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["operation"] = "provision", ["mode"] = "verify-existing-local", ["canDownload"] = false,
             ["canInstall"] = false, ["permitsInference"] = false
         },
+        ["phaserAtlasBake"] = new JsonObject
+        {
+            ["engine"] = "PHASERJS", ["handoff"] = "hephaera-performance-atlas/v1",
+            ["module"] = "resources/model-to-performance/engines/phaserjs-atlas.mjs",
+            ["mode"] = "offline"
+        },
         ["bufferedPlayback"] = new JsonObject
         {
             ["operation"] = "stream", ["profile"] = "prepared-mono-pcm", ["transport"] = "local-named-pipe",

@@ -44,6 +44,7 @@ python3 -B tests/test-performance-unreal-player-staging.py
 if command -v node >/dev/null 2>&1; then
   node tests/test-performance-live-browser.mjs --self-test
   node tests/test-performance-web-adapters.mjs
+  node --test tests/test-performance-phaser-atlas.mjs
   node tests/test-performance-review-preview.mjs
   node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs tests/test-performance-contact-job.mjs
 fi

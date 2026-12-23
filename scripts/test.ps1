@@ -62,6 +62,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Live browser pipe framing checks failed.' }
         node tests/test-performance-web-adapters.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Facial playback adapter checks failed.' }
+        node --test tests/test-performance-phaser-atlas.mjs
+        if ($LASTEXITCODE -ne 0) { throw 'Phaser atlas bake checks failed.' }
         node tests/test-performance-review-preview.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Facial review preview checks failed.' }
         node --test tests/test-performance-web-browser-input.mjs tests/test-performance-web-browser-lifecycle.mjs tests/test-performance-contact-job.mjs
