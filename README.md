@@ -43,7 +43,7 @@ Explicit [model-to-action v2](resources/model-to-action/README.md) binds actual 
 
 Optional [model-to-performance](resources/model-to-performance/README.md) composes facial controls against an exact rig and timeline, bakes editable source with Blender 4.5 LTS, and independently verifies the exported GLB. Baked playback uses separate game audio and requires only the selected engine. Check the live performance capability for installed provider options.
 
-Use the [opt-in Unity Editor qualification fixture](tests/performance-unity/README.md) to exercise an explicitly selected offline GLB importer, face driver and synthetic package.
+Use the [opt-in Unity qualification fixture](tests/performance-unity/README.md) to exercise an explicitly selected offline GLB importer, face driver and synthetic package in the Editor or a separately launched Windows standalone player.
 
 The [opt-in Unreal Editor qualification fixture](tests/performance-unreal/README.md) checks an imported synthetic skeletal mesh, morph sections, jaw route and body animation against the sealed Blender package and the actual Bubo receiver.
 

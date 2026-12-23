@@ -1,4 +1,4 @@
-# Unity Editor facial performance qualification
+# Unity facial performance qualification
 
 The test uses the existing Unity receiver, Bubo's sealed-package converter, and the same unvoiced two-second Blender fixture described in the [Godot fixture producer instructions](../performance-godot/README.md). It generates a separate synthetic PCM test tone. The first 1,200 samples and the last 1,300 samples lie outside the 48,000-sample playable interval.
 
@@ -50,4 +50,20 @@ Inspection records `observations.importedOutput` from the actual imported prefab
 
 Playback creates a disposable scene with two independently bound instances of the imported asset. It verifies the driver's morph scale against the actual full-deformation frame and measures baked neutral and peak vertex movement for each lid route on both source primitives. It samples imported `ForgeIdle` for hand and hammer motion. The fixture separately creates `SyntheticBodyJawCompetition` to write a measured negative local jaw angle before the positive facial overlay. It checks the root, hand and hammer transforms across those facial writes.
 
-The scene samples the actual `AudioSource.timeSamples` position, then pauses, resumes and seeks. It interrupts the first actor, checks that audio stopped and the stale binding rejects a sample, and binds a new neutral instance while the second actor stays unchanged. The Editor report identifies the exact import, staging bytes, measured deformation and decoded positions. It covers Unity Editor play mode. Packaged player, rendered appearance, hardware output latency and target-device checking remain separate. [Unity AudioSource sample position](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AudioSource-timeSamples.html)
+The scene samples the actual `AudioSource.timeSamples` position, then pauses, resumes and seeks. It interrupts the first actor, checks that audio stopped and the stale binding rejects a sample, and binds a new neutral instance while the second actor stays unchanged. The Editor report identifies the exact import, staging bytes, measured deformation and decoded positions. [Unity AudioSource sample position](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AudioSource-timeSamples.html)
+
+## Windows standalone player
+
+Use the same reviewed import and routes with a Windows Unity Editor installation that already supports the Windows 64-bit standalone build target. Run on the Windows device intended for the qualification. Use a fresh evidence directory alongside the preceding Editor runs.
+
+```powershell
+python -B tests/test-performance-unity.py --unity $unity --seed-project $seed `
+  --package $portable --package-sha256 $packageSha256 `
+  --routes $routes --routes-sha256 $routesDigest `
+  --inspection $inspection --inspection-sha256 $inspectionDigest `
+  --standalone-player --evidence .bubo/unity-player --timeout-seconds 1200
+```
+
+The Editor verifies the import, serializes the reviewed assets into the disposable scene and builds the standalone executable. The runner inventories that build and launches its executable as a separate process. The Player exercises the baked morph, body playback, audio position, interruption and replacement assertions with the packed assets. It records the build GUID, executable identity and run nonce. The evidence retains separate Editor build and Player reports, logs and the exact build inventory. If the packed geometry check finds stripped vertex data, review the seed’s Optimize Mesh Data setting and repeat the import inspection against the revised seed. [Unity custom player builds](https://docs.unity3d.com/6000.0/Documentation/Manual/build-script-build.html) · [Unity Windows Player settings](https://docs.unity.com/en-us/engine/6000.0/manual/platform-specific/windows/playersettings)
+
+The Player lane measures decoded audio position and the receiver's deformed geometry on the selected machine. Rendered appearance, acoustic latency and performance under game load require separate evidence.

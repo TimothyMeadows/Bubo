@@ -1,13 +1,16 @@
-#if UNITY_EDITOR
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Text;
+#if UNITY_EDITOR
 using UnityEditor;
 using UnityEditor.AssetImporters;
+using UnityEditor.Build.Reporting;
 using UnityEditor.SceneManagement;
+#endif
 using UnityEngine;
 
 namespace Bubo.Performance.UnityQualification
@@ -17,8 +20,13 @@ namespace Bubo.Performance.UnityQualification
     public sealed class UnityPerformanceQualification : MonoBehaviour
     {
         private const string Assets = "Assets/BuboPerformanceQualification/";
-        private const int Rate = 24000, Length = 48000, Trim = 1200;
+        private const int Rate = 24000, Length = 48000, Trim = 1200, AudioSamples = 50500;
         private const string FixtureId = "bubo-unity-performance-editor/v3";
+        private const string BuildFixtureId = "bubo-unity-performance-build/v1";
+        private const string PlayerFixtureId = "bubo-unity-performance-player/v1";
+        private const string PlayerExecutable = "BuboPerformanceQualification.exe";
+        private const string PlayerRelativeExecutable = "Player/" + PlayerExecutable;
+        private const string PlayerDataDirectory = "BuboPerformanceQualification_Data";
 
         [Serializable] private sealed class Inputs
         {
@@ -41,8 +49,25 @@ namespace Bubo.Performance.UnityQualification
             public Binding[] channels;
         }
 
+#if UNITY_EDITOR
         [Serializable] private sealed class SeedInventory { public SeedFile[] files; }
         [Serializable] private sealed class SeedFile { public string path, sha256; }
+
+        [Serializable] private sealed class PlayerBuildReport
+        {
+            public string schemaVersion = BuildFixtureId, status = "passed";
+            public string nonce, buildGuid, relativeExecutable = PlayerRelativeExecutable, editorVersion;
+            public Inputs inputs;
+            public ImportBasis bindingBasis;
+            public UnityImportedOutput.Snapshot importedOutput;
+            public string[] checks = { "actual-glb-import", "standalone-build" };
+        }
+#endif
+
+        [Serializable] private sealed class PlayerIdentity
+        {
+            public string nonce, buildGuid, executableSha256, platform, graphicsDevice, processorType;
+        }
 
         [Serializable] private sealed class Binding
         {
@@ -81,6 +106,7 @@ namespace Bubo.Performance.UnityQualification
             public float signedJawDegrees, bodyJawDegrees, publishedEquipmentDelta;
             public string bodyClip, bodyJawClip;
             public MorphMovement[] bakedMorphs;
+            public PlayerIdentity player;
         }
 
         [SerializeField] private GameObject imported;
@@ -90,6 +116,7 @@ namespace Bubo.Performance.UnityQualification
         [SerializeField] private Inputs inputs;
         [SerializeField] private Bindings bindings;
         [SerializeField] private Report report;
+        [SerializeField] private string playerNonce;
 
         private sealed class Actor
         {
@@ -102,6 +129,7 @@ namespace Bubo.Performance.UnityQualification
             public PerformanceFaceDriver.Route[] routes;
         }
 
+#if UNITY_EDITOR
         public static void Execute()
         {
             try
@@ -137,7 +165,9 @@ namespace Bubo.Performance.UnityQualification
                     Finish(metadata);
                     return;
                 }
-                Require(input.mode == "playback", "Unknown Unity qualification mode.");
+                var standalone = input.mode == "standalone";
+                Require(standalone || input.mode == "playback", "Unknown Unity qualification mode.");
+                var nonce = standalone ? HexArgument("-buboQualificationNonce=", 32) : null;
                 VerifyFile("routes.json", input.routesSha256);
                 var routes = Read<Bindings>("routes.json");
                 Require(routes.schemaVersion == "bubo-unity-performance-routes/v3" && routes.bindingBasis != null
@@ -152,11 +182,12 @@ namespace Bubo.Performance.UnityQualification
                 settings.loadType = AudioClipLoadType.DecompressOnLoad;
                 settings.compressionFormat = AudioCompressionFormat.PCM;
                 settings.sampleRateSetting = AudioSampleRateSetting.PreserveSampleRate;
+                if (standalone) settings.preloadAudioData = true;
                 wav.defaultSampleSettings = settings;
                 wav.SaveAndReimport();
                 var audio = AssetDatabase.LoadAssetAtPath<AudioClip>(Assets + "diagnostic.wav");
                 var curves = AssetDatabase.LoadAssetAtPath<TextAsset>(Assets + "curves.json");
-                Require(audio && audio.channels == 1 && audio.frequency == Rate && audio.samples == 50500 && curves,
+                Require(audio && audio.channels == 1 && audio.frequency == Rate && audio.samples == AudioSamples && curves,
                         "The native importer changed the verified PCM clock or omitted the curves.");
                 var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
                 var host = new GameObject("Synthetic performance qualification");
@@ -169,11 +200,63 @@ namespace Bubo.Performance.UnityQualification
                 runner.inputs = input;
                 runner.bindings = routes;
                 runner.report = metadata;
-                Require(EditorSceneManager.SaveScene(scene, Assets + "Qualification.unity"), "Could not save the disposable scene.");
-                EditorApplication.EnterPlaymode();
+                runner.playerNonce = nonce;
+                const string scenePath = Assets + "Qualification.unity";
+                Require(EditorSceneManager.SaveScene(scene, scenePath), "Could not save the disposable scene.");
+                if (standalone)
+                    BuildStandalone(scenePath, input, basis, observedOutput, nonce);
+                else
+                    EditorApplication.EnterPlaymode();
             }
             catch (Exception error) { Fail(error); }
         }
+
+        private static void BuildStandalone(string scenePath, Inputs input, ImportBasis basis,
+                                            UnityImportedOutput.Snapshot importedOutput, string nonce)
+        {
+            const BuildTarget target = BuildTarget.StandaloneWindows64;
+            Require(Application.platform == RuntimePlatform.WindowsEditor
+                    && EditorUserBuildSettings.activeBuildTarget == target
+                    && BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.Standalone, target),
+                    "Select and install the Unity 6.0 Win64 standalone build target before running qualification.");
+            var executable = ProjectPath(PlayerRelativeExecutable);
+            var buildDirectory = Path.GetDirectoryName(executable);
+            Require(!Directory.Exists(buildDirectory) && !File.Exists(buildDirectory),
+                    "The standalone build output must be fresh.");
+            Directory.CreateDirectory(buildDirectory);
+            var built = BuildPipeline.BuildPlayer(new BuildPlayerOptions {
+                scenes = new[] { scenePath },
+                locationPathName = executable,
+                target = target,
+                subtarget = (int)StandaloneBuildSubtarget.Player,
+                options = BuildOptions.StrictMode
+            });
+            var summary = built.summary;
+            Require(summary.result == BuildResult.Succeeded && summary.totalErrors == 0
+                    && summary.platform == target && File.Exists(executable),
+                    "The selected Unity Editor did not build the standalone qualification Player.");
+            WriteReport(ProjectPath("player-build-result.json"), new PlayerBuildReport {
+                inputs = input, nonce = nonce, buildGuid = CanonicalGuid(summary.guid.ToString()),
+                editorVersion = Application.unityVersion, bindingBasis = basis, importedOutput = importedOutput
+            });
+            EditorApplication.Exit(0);
+        }
+
+        private void VerifyEditorPlayback()
+        {
+            VerifySeed(inputs.seedSha256);
+            var actualImporter = AssetImporter.GetAtPath(Assets + "performance.glb");
+            var actualPrefab = AssetDatabase.LoadAssetAtPath<GameObject>(Assets + "performance.glb");
+            var actualBody = AssetDatabase.LoadAllAssetsAtPath(Assets + "performance.glb").OfType<AnimationClip>()
+                .SingleOrDefault(clip => clip.name == "ForgeIdle");
+            Require(actualImporter && actualPrefab && actualBody && actualPrefab == imported && actualBody == body,
+                    "The active Play Mode scene changed its imported prefab or body source.");
+            var currentBasis = DescribeImport(inputs, actualImporter, actualPrefab, actualBody, out var currentOutput);
+            Require(JsonUtility.ToJson(currentBasis) == JsonUtility.ToJson(bindings.bindingBasis)
+                    && JsonUtility.ToJson(currentOutput) == JsonUtility.ToJson(report.importedOutput),
+                    "The physical importer, hierarchy, mesh or body curves changed on entry to Play Mode.");
+        }
+#endif
 
         private IEnumerator Start()
         {
@@ -190,17 +273,11 @@ namespace Bubo.Performance.UnityQualification
 
         private IEnumerator Exercise()
         {
-            VerifySeed(inputs.seedSha256);
-            var actualImporter = AssetImporter.GetAtPath(Assets + "performance.glb");
-            var actualPrefab = AssetDatabase.LoadAssetAtPath<GameObject>(Assets + "performance.glb");
-            var actualBody = AssetDatabase.LoadAllAssetsAtPath(Assets + "performance.glb").OfType<AnimationClip>()
-                .SingleOrDefault(clip => clip.name == "ForgeIdle");
-            Require(actualImporter && actualPrefab && actualBody && actualPrefab == imported && actualBody == body,
-                    "The active Play Mode scene changed its imported prefab or body source.");
-            var currentBasis = DescribeImport(inputs, actualImporter, actualPrefab, actualBody, out var currentOutput);
-            Require(JsonUtility.ToJson(currentBasis) == JsonUtility.ToJson(bindings.bindingBasis)
-                    && JsonUtility.ToJson(currentOutput) == JsonUtility.ToJson(report.importedOutput),
-                    "The physical importer, hierarchy, mesh or body curves changed on entry to Play Mode.");
+#if UNITY_EDITOR
+            VerifyEditorPlayback();
+#else
+            VerifyPlayerAdmission();
+#endif
             var first = CreateActor(-2);
             var second = CreateActor(2);
             var wrongOwner = second.root.AddComponent<PerformanceFaceDriver>();
@@ -311,7 +388,8 @@ namespace Bubo.Performance.UnityQualification
             report.audioSampleRate = Rate;
             report.outputSampleRate = AudioSettings.outputSampleRate;
             report.trim = Trim;
-            report.checks = new[] { "actual-glb-import", "split-primitive-deltas", "baked-neutral-and-peak-morphs", "two-independent-actors",
+            report.checks = new[] { Application.isEditor ? "actual-glb-import" : "packaged-scene",
+                "split-primitive-deltas", "baked-neutral-and-peak-morphs", "two-independent-actors",
                 "body-root-hand-prop", "competing-body-jaw", "signed-jaw", "decoded-audio-clock", "pause", "resume", "seek",
                 "interrupt", "actor-retirement-and-rebind" };
             Finish(report);
@@ -382,14 +460,18 @@ namespace Bubo.Performance.UnityQualification
             // The sealed ForgeIdle writes HandR translation only. Add an
             // explicit local test clip after ForgeIdle to exercise jaw ownership.
             var clip = new AnimationClip { name = "SyntheticBodyJawCompetition", legacy = true };
-            var path = AnimationUtility.CalculateTransformPath(actor.jaw, actor.root.transform);
+            var path = UnityImportedOutput.TransformPath(actor.jaw, actor.root.transform);
             var opened = actor.rest * Quaternion.AngleAxis(-11f, JawAxis());
             for (var component = 0; component < 4; component++)
             {
                 var name = "m_LocalRotation." + "xyzw"[component];
                 var curve = new AnimationCurve(new Keyframe(0, actor.rest[component]),
                     new Keyframe(1, opened[component]), new Keyframe(2, opened[component]));
+#if UNITY_EDITOR
                 AnimationUtility.SetEditorCurve(clip, EditorCurveBinding.FloatCurve(path, typeof(Transform), name), curve);
+#else
+                clip.SetCurve(path, typeof(Transform), name, curve);
+#endif
             }
             clip.EnsureQuaternionContinuity();
             return clip;
@@ -569,6 +651,7 @@ namespace Bubo.Performance.UnityQualification
             return largest;
         }
 
+#if UNITY_EDITOR
         private static Node[] Describe(Transform root)
         {
             var nodes = root.GetComponentsInChildren<Transform>(true);
@@ -581,6 +664,7 @@ namespace Bubo.Performance.UnityQualification
                     morphs = mesh ? Enumerable.Range(0, mesh.blendShapeCount).Select(mesh.GetBlendShapeName).ToArray() : Array.Empty<string>() };
             }).ToArray();
         }
+#endif
 
         private static Transform Resolve(Transform root, string relative)
         {
@@ -601,6 +685,7 @@ namespace Bubo.Performance.UnityQualification
             return new Quaternion(xyzw[0], xyzw[1], xyzw[2], xyzw[3]);
         }
 
+#if UNITY_EDITOR
         private static T Read<T>(string name) where T : class
         {
             var decoded = JsonUtility.FromJson<T>(File.ReadAllText(StagedPath(name)));
@@ -627,13 +712,6 @@ namespace Bubo.Performance.UnityQualification
                         && name.Split('/').All(part => part.Length > 0 && part != "." && part != "..")
                         && FileDigest(ProjectPath(name)) == entry.sha256, "The physical staging seed changed: " + name);
             }
-        }
-
-        private static string FileDigest(string path)
-        {
-            using (var hash = SHA256.Create())
-            using (var input = File.OpenRead(path))
-                return BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
         }
 
         private static ImportBasis DescribeImport(Inputs input, AssetImporter importer, GameObject prefab, AnimationClip body,
@@ -671,6 +749,123 @@ namespace Bubo.Performance.UnityQualification
 
         private static string StagedPath(string name) => Path.Combine(Application.dataPath, "BuboPerformanceQualification", name);
         private static string ProjectPath(string relative) => Path.Combine(Path.GetDirectoryName(Application.dataPath), relative);
+#endif
+
+#if !UNITY_EDITOR
+        private void VerifyPlayerAdmission()
+        {
+            Require(Application.platform == RuntimePlatform.WindowsPlayer && inputs?.mode == "standalone"
+                    && Application.unityVersion == inputs.editorVersion && report != null && report.bindingBasis != null
+                    && JsonUtility.ToJson(report.inputs) == JsonUtility.ToJson(inputs)
+                    && bindings?.bindingBasis != null
+                    && JsonUtility.ToJson(report.bindingBasis) == JsonUtility.ToJson(bindings.bindingBasis),
+                    "Use the reviewed Windows standalone qualification scene.");
+            var nonce = HexArgument("-buboQualificationNonce=", 32);
+            Require(nonce == playerNonce, "The Player launch nonce differs from the packed scene.");
+            var executableSha256 = HexArgument("-buboQualificationPlayerSha256=", 64);
+            Require(FileDigest(StandaloneExecutable()) == executableSha256,
+                    "The running Player differs from the exact built executable.");
+            Require(imported && body && body.name == "ForgeIdle" && body.length >= 1 && converted
+                    && report.importedOutput != null && report.importedOutput.forgeIdlePresent
+                    && UnityImportedOutput.Digest(report.importedOutput) == report.bindingBasis.importedOutputSha256,
+                    "The Player lacks the reviewed imported actor, body clip or converter admission.");
+            UnityImportedOutput.VerifyPackedGeometry(imported, report.importedOutput);
+            VerifyPackedAudio();
+            Application.runInBackground = true;
+            report.schemaVersion = PlayerFixtureId;
+            report.player = new PlayerIdentity {
+                nonce = nonce,
+                buildGuid = CanonicalGuid(Application.buildGUID),
+                executableSha256 = executableSha256,
+                platform = Application.platform.ToString(),
+                graphicsDevice = SystemInfo.graphicsDeviceType.ToString(),
+                processorType = SystemInfo.processorType
+            };
+        }
+
+        private void VerifyPackedAudio()
+        {
+            Require(dialogue && dialogue.channels == 1 && dialogue.frequency == Rate && dialogue.samples == AudioSamples,
+                    "The packed dialogue changed the admitted PCM format or clock.");
+            var samples = new float[AudioSamples];
+            Require(dialogue.GetData(samples, 0), "Could not read the admitted PCM from the packed AudioClip.");
+            // The runner stages one standard 16-bit mono RIFF/WAV. Rebuild it from the decoded
+            // samples so the same source digest can verify the packaged audio without a WAV file.
+            const int pcmBytes = AudioSamples * sizeof(short);
+            using (var wav = new MemoryStream(44 + pcmBytes))
+            using (var output = new BinaryWriter(wav, Encoding.ASCII, true))
+            {
+                output.Write(Encoding.ASCII.GetBytes("RIFF"));
+                output.Write(pcmBytes + 36);
+                output.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+                output.Write(16);
+                output.Write((short)1);
+                output.Write((short)1);
+                output.Write(Rate);
+                output.Write(Rate * sizeof(short));
+                output.Write((short)sizeof(short));
+                output.Write((short)16);
+                output.Write(Encoding.ASCII.GetBytes("data"));
+                output.Write(pcmBytes);
+                foreach (var sample in samples)
+                {
+                    var pcm = Math.Round(sample * 32768.0);
+                    Require(pcm >= short.MinValue && pcm <= short.MaxValue, "Packed PCM contains an invalid sample.");
+                    output.Write((short)pcm);
+                }
+                output.Flush();
+                wav.Position = 0;
+                Require(StreamDigest(wav) == inputs.audioSha256, "The packed decoded PCM differs from the admitted WAV bytes.");
+            }
+        }
+
+        private static string StandaloneExecutable()
+        {
+            var data = Path.GetFullPath(Application.dataPath);
+            var directory = Directory.GetParent(data);
+            Require(Path.GetFileName(data) == PlayerDataDirectory && directory != null && directory.Name == "Player"
+                    && directory.Parent != null, "Launch the guarded standalone Player from its staged build directory.");
+            var executable = Path.Combine(directory.FullName, PlayerExecutable);
+            var process = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            Require(string.Equals(Path.GetFullPath(process), executable, StringComparison.OrdinalIgnoreCase)
+                    && (File.GetAttributes(executable) & FileAttributes.ReparsePoint) == 0,
+                    "The running executable differs from the admitted staged Player path.");
+            return executable;
+        }
+#endif
+
+        private static string FileDigest(string path)
+        {
+            using (var input = File.OpenRead(path))
+                return StreamDigest(input);
+        }
+
+        private static string StreamDigest(Stream input)
+        {
+            using (var hash = SHA256.Create())
+                return BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static string HexArgument(string prefix, int width)
+        {
+            var values = Environment.GetCommandLineArgs().Where(arg => arg.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+            Require(values.Length == 1, "Supply one guarded Player argument: " + prefix);
+            var value = values[0].Substring(prefix.Length);
+            Require(IsLowerHex(value, width), "Invalid guarded Player argument: " + prefix);
+            return value;
+        }
+
+        private static string CanonicalGuid(string value)
+        {
+            var canonical = value?.Replace("-", "").ToLowerInvariant();
+            Require(IsLowerHex(canonical, 32) && canonical.Any(character => character != '0'),
+                    "Unity did not identify the actual standalone build.");
+            return canonical;
+        }
+
+        private static bool IsLowerHex(string value, int width) =>
+            value != null && value.Length == width
+            && value.All(character => (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'));
 
         private static void Reject(Action action)
         {
@@ -684,20 +879,33 @@ namespace Bubo.Performance.UnityQualification
             if (!condition) throw new InvalidOperationException(message);
         }
 
-        private static void Finish(Report value)
+        private static void WriteReport(string path, object value)
         {
-            var result = Path.Combine(Path.GetDirectoryName(Application.dataPath), "qualification-result.json");
-            using (var output = new FileStream(result, FileMode.CreateNew, FileAccess.Write))
+            using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
             using (var writer = new StreamWriter(output))
                 writer.WriteLine(JsonUtility.ToJson(value, true));
+        }
+
+        private static void Finish(Report value)
+        {
+#if UNITY_EDITOR
+            WriteReport(ProjectPath("qualification-result.json"), value);
             EditorApplication.Exit(0);
+#else
+            var project = Directory.GetParent(Path.GetDirectoryName(StandaloneExecutable()));
+            WriteReport(Path.Combine(project.FullName, "player-result.json"), value);
+            Application.Quit(0);
+#endif
         }
 
         private static void Fail(Exception error)
         {
             Debug.LogException(error);
+#if UNITY_EDITOR
             EditorApplication.Exit(1);
+#else
+            Application.Quit(1);
+#endif
         }
     }
 }
-#endif
