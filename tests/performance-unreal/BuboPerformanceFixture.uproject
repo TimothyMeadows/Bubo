@@ -1,0 +1,10 @@
+{
+  "FileVersion": 3,
+  "Modules": [
+    {
+      "Name": "BuboPerformanceFixture",
+      "Type": "Runtime",
+      "LoadingPhase": "Default"
+    }
+  ]
+}
