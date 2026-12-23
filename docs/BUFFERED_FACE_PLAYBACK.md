@@ -1,6 +1,6 @@
 # Buffered local facial playback
 
-`Bubo.Performance.Application.BufferedPerformanceTransport` is a callable .NET port for one completed, authorized mono WAV and an already prepared, synchronized face take. It loads an exact playable interval, keeps audio and poses in bounded memory, and uses the device's presented audio sample position. The port supports selected games or local tools that opt into a buffered NPC path. Native inference, streaming synthesis, microphone capture, physical device latency, and real-device interruption qualification remain outside this port.
+`Bubo.Performance.Application.BufferedPerformanceTransport` is a callable .NET port for one completed, authorized mono WAV and an already prepared, synchronized face take. It loads an exact playable interval, keeps audio and poses in bounded memory, and uses the device's presented audio sample position. The port supports selected games or local tools that opt into a buffered NPC path. The game or a qualification fixture owns the output device.
 
 ## Admit the prepared line
 
@@ -58,7 +58,7 @@ bubo model-to-performance stream --api-version 2 --root PROJECT \
 
 The host registers the launch request as an input and supplies `operation: "stream"` in the existing `bubo-performance-request/v1` envelope. Its `stream` object contains `optIn: true`, the exact registered `open` request identity and a fresh `bubo-face-` endpoint from `BufferedPerformancePipe.CreateEndpoint()`. The host starts Bubo and connects the audio port while the command is running. The first pipe command must select that exact open request. The CLI returns its ordinary machine-readable execution result after the session terminates. The private attempt receipt records queued samples, samples from fully transmitted `read-audio` responses, the last position reported by playback, and the terminal status. PCM, transcripts and face arrays remain outside the receipt.
 
-Capability discovery reports this as `bufferedPlayback` with a local pipe and prepared mono PCM. The optional operation has no native inference or playback device qualification.
+Capability discovery reports this as `bufferedPlayback` with a local pipe and prepared mono PCM. Use the optional device fixture below to observe the selected output.
 
 ## Use an incremental Audio2Face take
 
@@ -75,4 +75,15 @@ dotnet run --project src/runtime/model-to-performance/Tests/Performance.Tests.cs
   --stream-cli src/Bubo.Cli/bin/Debug/net10.0/bubo.dll
 ```
 
-The synthetic fixture drives exact decoded WAV samples and prepared face poses through the managed port and an actual local named pipe. It exercises an unapproved request, mismatched intervals, startup buffering, exact sequences and acknowledgments, byte bounds, backpressure, a stale actor generation, expiry, and current cancellation. The fixture uses a simulated device sample cursor. It provides no timing or capacity measurement for a physical audio device.
+The default synthetic fixture drives exact decoded WAV samples and prepared face poses through the managed port and an actual local named pipe. It exercises an unapproved request, mismatched intervals, startup buffering, exact sequences and acknowledgments, byte bounds, backpressure, a stale actor generation, expiry, and current cancellation with a simulated device sample cursor.
+
+On Windows, this opt-in command plays a quiet synthetic chirp through the selected output and exercises full drain and active cancellation in two fresh protected sessions. Supply the exact published local apphost, its clean revision, catalogue digest and `build-info.json` digest. `DEVICE_INDEX` selects a WinMM output explicitly.
+
+```bash
+python -B tests/test-performance-live-device.py \
+  --bubo "$BUBO" --revision "$REVISION" --catalogue "$CATALOGUE" \
+  --build-receipt-sha256 "$BUILD_RECEIPT_SHA256" --device-index "$DEVICE_INDEX" \
+  --retain-evidence
+```
+
+The fixture checks that the protected pipe delivers the original synthetic PCM, observes a matching authored jaw pose at device-reported positions, and binds both terminal receipts to their exact sessions. In the cancel case it pauses the device and confirms unread PCM and a driver-owned header immediately before reset. The optional evidence flag retains two disposable fixture projects under `.bubo/live-device-fixture/`. Ordinary tests use `--self-test` and leave the audio output idle. This fixture qualifies the prepared path through the selected device stream. Acoustic latency, native inference and gameplay acceptance need their own runs.
