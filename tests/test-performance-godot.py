@@ -1,4 +1,4 @@
-"""Run the original synthetic face fixture with an existing Godot 4 editor binary."""
+"""Run the synthetic face fixture with an existing Godot 4 editor or Windows export template."""
 
 import argparse
 import hashlib
@@ -21,6 +21,8 @@ PROJECT = '''config_version=5
 
 [application]
 config/name="Bubo synthetic performance qualification"
+run/main_loop_type="BuboGodotPerformanceQualification"
+run/main_scene="res://main.tscn"
 
 [display]
 window/size/viewport_width=720
@@ -29,6 +31,10 @@ window/size/viewport_height=420
 [rendering]
 renderer/rendering_method="gl_compatibility"
 renderer/rendering_method.mobile="gl_compatibility"
+'''
+MAIN_SCENE = '''[gd_scene format=3]
+
+[node name="Qualification" type="Node"]
 '''
 EXPORT_PRESET = '''[preset.0]
 name="Synthetic Windows ARM64"
@@ -81,10 +87,14 @@ def diagnostic_wav(path):
         audio.writeframes(pcm)
 
 
-def run(command, directory, log, timeout=75, expected_failure=None):
+def run(command, directory, log, timeout=75, expected_failure=None, runtime_log=None):
     with log.open("xb") as output:
         result = subprocess.run(command, cwd=directory, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
     text = log.read_text(encoding="utf-8", errors="replace")
+    if runtime_log is not None:
+        if not runtime_log.is_file():
+            raise RuntimeError(f"The exported player did not produce its own log. Inspect {log}.")
+        text = runtime_log.read_text(encoding="utf-8", errors="replace")
     if expected_failure is not None:
         if result.returncode == 0 or expected_failure not in text or any(line.startswith(REPORT_PREFIX) for line in text.splitlines()):
             raise RuntimeError(f"{log.name} did not reject as expected. Inspect {log}.\n{text[-5000:]}")
@@ -104,7 +114,7 @@ def git(*arguments):
     return subprocess.check_output(["git", *arguments], cwd=ROOT, text=True, timeout=5).strip()
 
 
-def playback(godot, project_args, workdir, evidence, options, engine, expected_engine_digest):
+def playback(godot, project_args, workdir, evidence, options, engine, expected_engine_digest, *, standalone=False):
     evidence.mkdir()
     flags, script_args = [], []
     if options.audio_driver:
@@ -115,26 +125,69 @@ def playback(godot, project_args, workdir, evidence, options, engine, expected_e
         script_args += ["--capture", str(evidence)]
     if options.require_hardware_audio:
         script_args += ["--require-hardware-audio"]
-    command = godot + flags + project_args + ["--script", "res://" + SCRIPT.name,
-        "--max-fps", "60", "--quit-after", "900", "--", *script_args]
-    log = run(command, workdir, evidence / "playback.log")
+    runtime_log = evidence / "player.log" if standalone else None
+    entry = ["--log-file", str(runtime_log)] if standalone else ["--script", "res://" + SCRIPT.name]
+    command = godot + flags + project_args + entry + ["--max-fps", "60", "--quit-after", "900", "--", *script_args]
+    log = run(command, workdir, evidence / "playback.log", runtime_log=runtime_log)
     reports = [json.loads(line[len(REPORT_PREFIX):]) for line in log.splitlines() if line.startswith(REPORT_PREFIX)]
     if len(reports) != 1:
         raise RuntimeError(f"Missing complete Godot playback evidence. Inspect {evidence / 'playback.log'}.")
     observed = reports[0]
+    architecture = "arm64" if standalone else options.expect_architecture
     if (not Path(observed["runtime_executable"]).samefile(engine)
             or observed["runtime_sha256"] != expected_engine_digest or digest(engine) != expected_engine_digest
-            or (options.expect_architecture and observed["runtime_architecture"] != options.expect_architecture)):
+            or (architecture and observed["runtime_architecture"] != architecture)
+            or observed["export_template"] is not standalone or observed["debug_build"] is not True):
         raise RuntimeError("The running Godot binary or architecture differs from the selected engine.")
     images = {name.name: digest(name) for name in evidence.glob("*.png")}
     if not options.headless_display and set(images) != {"two-actors.png", "paused.png", "held.png"}:
         raise RuntimeError("Godot did not produce each requested rendered frame.")
     if images and not observed["pause"]["rendered"]:
         raise RuntimeError("Godot did not compare its rendered pause and hold.")
-    return {"images": images, "observed": observed}
+    return {"images": images, "log_sha256": digest(runtime_log or evidence / "playback.log"), "observed": observed}
 
 
-def seek_negatives(godot, project, evidence, options):
+def standalone_player(godot, project, evidence, options, inputs, template, editor_version):
+    runtime = evidence / "windows-arm64-game"
+    runtime.mkdir()
+    empty = evidence / "standalone-empty-cwd"
+    empty.mkdir()
+    player = runtime / "synthetic-performance.exe"
+    pack = player.with_suffix(".pck")
+    staged_template = evidence / "windows_debug_arm64.exe"
+    shutil.copyfile(template, staged_template)
+    if digest(staged_template) != options.template_sha256:
+        raise ValueError("The staged Godot export template differs from the selected digest.")
+    source = evidence / "standalone-project"
+    shutil.copytree(project, source, ignore=shutil.ignore_patterns(".godot", "*.import", "export_presets.cfg"))
+    shutil.copyfile(source / "performance.glb", source / "fixture-glb.bin")
+    standalone_inputs = {**inputs, "engine_sha256": options.template_sha256, "expected_architecture": "arm64"}
+    (source / "fixture-inputs.json").write_text(json.dumps(standalone_inputs, indent=2) + "\n", encoding="utf-8")
+    (source / "export_presets.cfg").write_text(EXPORT_PRESET + '\n' + '\n'.join([
+        f'custom_template/debug={json.dumps(staged_template.as_posix(), ensure_ascii=False)}',
+        'application/modify_resources=false',
+        'binary_format/embed_pck=false',
+        'debug/export_console_wrapper=0',
+        '']), encoding="utf-8")
+    run(godot + ["--headless", "--path", str(source), "--editor", "--import"], source, evidence / "import-player.log")
+    run(godot + ["--headless", "--path", str(source), "--export-debug", "Synthetic Windows ARM64", str(player)],
+        source, evidence / "export-player.log")
+    if set(runtime.iterdir()) != {player, pack} or digest(player) != options.template_sha256:
+        raise RuntimeError("Expected exactly the verified template executable and its separate exported PCK.")
+    pack_sha256 = digest(pack)
+    result = playback([str(player)], [], empty, evidence / "standalone-playback", options, player,
+        options.template_sha256, standalone=True)
+    if options.check_seek_rejections:
+        negatives = evidence / "standalone-negative-controls"
+        negatives.mkdir()
+        result["wrong_trim_rejected"] = seek_negatives([str(player)], [], empty, negatives, options, standalone=True)
+    if result["observed"]["engine"] != editor_version or digest(pack) != pack_sha256:
+        raise RuntimeError("The exported pack or the Godot build identity changed.")
+    return {"executable_sha256": options.template_sha256, "pack_sha256": pack_sha256,
+        "pack_bytes": pack.stat().st_size, **result}
+
+
+def seek_negatives(godot, project_args, workdir, evidence, options, *, standalone=False):
     flags, script_args = ["--display-driver", "headless"], []
     if options.audio_driver:
         flags += ["--audio-driver", options.audio_driver]
@@ -143,13 +196,15 @@ def seek_negatives(godot, project, evidence, options):
     results = {}
     for name, action, direction in (("resume", "Resume", 1), ("playing", "Playing seek", -1)):
         log = evidence / f"wrong-{name}-trim.log"
+        runtime_log = evidence / f"wrong-{name}-trim-player.log" if standalone else None
+        entry = ["--log-file", str(runtime_log)] if standalone else ["--script", "res://" + SCRIPT.name]
         marker = f"{action} started at the wrong decoded offset"
-        text = run(godot + flags + ["--path", str(project), "--script", "res://" + SCRIPT.name, "--max-fps", "60",
-            "--quit-after", "240", "--", *script_args, f"--negative-{name}-trim"], project, log, expected_failure=marker)
+        text = run(godot + flags + project_args + entry + ["--max-fps", "60", "--quit-after", "240", "--", *script_args,
+            f"--negative-{name}-trim"], workdir, log, expected_failure=marker, runtime_log=runtime_log)
         match = re.search(re.escape(marker) + r" \((-?\d+) samples\)", text)
         if match is None or direction * int(match[1]) <= 480:
             raise RuntimeError("Wrong-trim control did not measure the intended decoded offset error.")
-        results[name] = {"log_sha256": digest(log), "diagnostic": marker, "offset_error_samples": int(match[1])}
+        results[name] = {"log_sha256": digest(runtime_log or log), "diagnostic": marker, "offset_error_samples": int(match[1])}
     return results
 
 
@@ -163,9 +218,20 @@ def main():
     parser.add_argument("--require-hardware-audio", action="store_true", help="Require a non-Dummy output driver")
     parser.add_argument("--headless-display", action="store_true", help="Use a headless display while retaining the selected audio driver")
     parser.add_argument("--pack", action="store_true", help="Also export a Windows ARM64 PCK and play it from an empty directory")
+    parser.add_argument("--windows-arm64-debug-template", type=Path, help="Also run a full Windows ARM64 debug export")
+    parser.add_argument("--template-sha256", help="Exact SHA-256 of the selected Windows ARM64 debug template")
     parser.add_argument("--expect-architecture", default="", help="Expected Godot binary architecture such as arm64")
     parser.add_argument("--check-seek-rejections", action="store_true", help="Verify both seek paths reject a full trim error")
     options = parser.parse_args()
+    template = None
+    if options.windows_arm64_debug_template is not None:
+        if sys.platform != "win32" or not re.fullmatch(r"[0-9a-f]{64}", options.template_sha256 or ""):
+            parser.error("A standalone export requires Windows and an exact --template-sha256.")
+        template = options.windows_arm64_debug_template.resolve(strict=True)
+        if not template.is_file() or digest(template) != options.template_sha256:
+            parser.error("The selected Godot export template differs from its digest.")
+    elif options.template_sha256 is not None:
+        parser.error("--template-sha256 requires --windows-arm64-debug-template.")
     executable = options.godot.resolve(strict=True)
     engine = executable
     if executable.name.lower().endswith("_console.exe"):
@@ -186,6 +252,7 @@ def main():
     shutil.copyfile(ENGINES / "godot/performance_face_driver.gd", driver)
     shutil.copyfile(SCRIPT, project / SCRIPT.name)
     (project / "project.godot").write_text(PROJECT, encoding="utf-8")
+    (project / "main.tscn").write_text(MAIN_SCENE, encoding="utf-8")
     diagnostic = evidence / "diagnostic.wav"
     diagnostic_wav(diagnostic)
     shutil.copyfile(diagnostic, project / "diagnostic-wav.bin")
@@ -199,7 +266,7 @@ def main():
     run(godot + ["--headless", "--path", str(project), "--editor", "--import"], project, evidence / "import.log")
     report = {"revision": git("rev-parse", "HEAD"), "source_dirty": bool(git("status", "--porcelain")),
               "godot_launcher_sha256": digest(executable), "engine_sha256": engine_digest, "driver_sha256": digest(driver),
-              "test_sha256": digest(SCRIPT), "project": playback(godot, ["--path", str(project)],
+              "test_sha256": digest(project / SCRIPT.name), "project": playback(godot, ["--path", str(project)],
                   project, evidence / "project-playback", options, engine, engine_digest)}
     if options.pack:
         shutil.copyfile(project / "performance.glb", project / "fixture-glb.bin")
@@ -212,7 +279,14 @@ def main():
         report["pack"] = {"sha256": digest(pack), "bytes": pack.stat().st_size,
                           **playback(godot, ["--main-pack", str(pack)], clean, evidence / "pack-playback", options, engine, engine_digest)}
     if options.check_seek_rejections:
-        report["wrong_trim_rejected"] = seek_negatives(godot, project, evidence, options)
+        report["wrong_trim_rejected"] = seek_negatives(godot, ["--path", str(project)], project, evidence, options)
+    if template is not None:
+        report["standalone"] = standalone_player(godot, project, evidence, options, inputs, template,
+            report["project"]["observed"]["engine"])
+    for lane in ("project", "pack", "standalone"):
+        if lane in report and any(report[lane]["observed"][key] != inputs[key]
+                for key in ("package_sha256", "curves_sha256", "audio_sha256")):
+            raise RuntimeError(f"The {lane} player observed a different fixture identity.")
     write_json(evidence / "qualification.json", report)
     print(f"PASS: Godot synthetic playback in {evidence}")
 

@@ -1,4 +1,4 @@
-extends SceneTree
+class_name BuboGodotPerformanceQualification extends SceneTree
 
 const FaceDriver = preload("res://performance_face_driver.gd")
 const RATE := 24000
@@ -141,6 +141,7 @@ func _qualify() -> void:
 	var report := {
 		"engine": Engine.get_version_info(), "display": DisplayServer.get_name(),
 		"runtime_executable": runtime_path, "runtime_sha256": runtime_digest, "runtime_architecture": runtime_arch,
+		"export_template": OS.has_feature("template"), "debug_build": OS.is_debug_build(),
 		"video_adapter": RenderingServer.get_video_adapter_name(), "audio_driver": AudioServer.get_driver_name(),
 		"audio_device": AudioServer.output_device, "output_latency_seconds": _latency,
 		"package_sha256": _fixture.package_sha256, "curves_sha256": _fixture.curves_sha256,
