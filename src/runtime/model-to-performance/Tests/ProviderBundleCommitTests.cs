@@ -6,6 +6,8 @@ using Hephaera.AssetProduction;
 
 internal static class ProviderBundleCommitTests
 {
+    enum Scenario { Unchanged, ChangePayload, RevokeGrant }
+
     internal static async Task Run(Action<bool, string> check)
     {
         if (!PerformanceDirectoryMove.NativePlatformSupported)
@@ -13,15 +15,15 @@ internal static class ProviderBundleCommitTests
             Console.WriteLine("SKIP: provider bundle commit requires native no-replace directory moves.");
             return;
         }
-        foreach (var mutate in new[] { false, true })
+        foreach (var scenario in Enum.GetValues<Scenario>())
         {
             var root = Directory.CreateDirectory(Path.Combine(".bubo", "bundle-move", Guid.NewGuid().ToString("N"))).FullName;
-            try { await Exercise(root, mutate, check); }
+            try { await Exercise(root, scenario, check); }
             finally { Directory.Delete(root, recursive: true); }
         }
     }
 
-    static async Task Exercise(string root, bool mutate, Action<bool, string> check)
+    static async Task Exercise(string root, Scenario scenario, Action<bool, string> check)
     {
         const string task = "bundle-commit";
         const string source = "delivery";
@@ -55,11 +57,12 @@ internal static class ProviderBundleCommitTests
             notices = new[] { new FileIdentity(notice.Path, notice.Sha256) }, accepted = true, expiresAt
         });
         var evidence = Register("evidence", "rights", new { syntheticFixtureOnly = true });
-        var authorization = Register("grant", "rights", new
+        var grant = new
         {
             schemaVersion = "bubo-performance-provider-bundle-authorization/v1", task, purpose = "materialize-local-bundle",
             bundle = selection, terms, destination, authorized = true, expiresAt, evidence
-        });
+        };
+        var authorization = Register("grant", "rights", grant);
         var request = Register("request", "input", new PerformanceRequest("bubo-performance-request/v1", task, "provision")
             { BundleProvision = new(selection, authorization) });
         var media = Register("policy", "policy", new { fixture = true });
@@ -88,13 +91,28 @@ internal static class ProviderBundleCommitTests
             var path = Path.Combine(directory, member);
             check(++moves == 1 && Workspace.Hash(path) == data.Sha256 && File.Exists(Path.Combine(directory, "receipt.json")),
                 "the native move reached the verified provider payload and its staged receipt exactly once");
-            if (mutate) File.WriteAllBytes(path, changed);
+            if (scenario == Scenario.ChangePayload) File.WriteAllBytes(path, changed);
         }
 
         var mover = new NativePerformanceDirectoryMover(beforeWindowsRename: AtRename, afterLinuxRename: AtRename);
-        var service = new PerformanceService(workspace, host, build, null!, null!, null!, mover);
+        var grantPath = setup.Resolve(authorization.Path);
+        var revoking = new RevokeAfterVerification(mover, () =>
+            File.WriteAllBytes(grantPath, PerformanceJson.Encode(grant with { authorized = false })));
+        var service = new PerformanceService(workspace, host, build, null!, null!, null!,
+            scenario == Scenario.RevokeGrant ? revoking : mover);
         Task<PerformanceExecution<object>> Execute() => service.Execute("provision", request.Path, default, execute: true);
-        if (!mutate)
+        if (scenario == Scenario.RevokeGrant)
+        {
+            try { _ = await Execute(); }
+            catch (InvalidOperationException error) when (error.Message.Contains("Host reference hash changed", StringComparison.Ordinal))
+            {
+                check(Workspace.Hash(grantPath) != authorization.Sha256 && !revoking.MoveAttempted && moves == 0
+                    && !Path.Exists(installed), "a grant revoked after staged verification prevents any move or published version");
+                return;
+            }
+            throw new InvalidOperationException("Provider publication accepted a grant revoked after staged verification.");
+        }
+        if (scenario == Scenario.Unchanged)
         {
             var first = PerformanceJson.Encode((await Execute()).Data);
             var result = PerformanceJson.Decode<JsonElement>(first);
@@ -118,5 +136,31 @@ internal static class ProviderBundleCommitTests
             }
             throw new InvalidOperationException($"Provider {attempt} reported success for bytes changed at the native move.");
         }
+    }
+
+    sealed class RevokeAfterVerification(NativePerformanceDirectoryMover mover, Action revoke)
+        : IPerformanceProviderBundleStore, IPerformanceDirectoryMover
+    {
+        readonly IPerformanceProviderBundleStore store = mover;
+        public bool MoveAttempted { get; private set; }
+
+        public void VerifyInstalled(Workspace workspace, ProviderBundle bundle, string payload, CancellationToken cancellation)
+        {
+            store.VerifyInstalled(workspace, bundle, payload, cancellation);
+            if (!MoveAttempted) revoke();
+        }
+
+        public bool MoveNoReplace(string source, string destination, PerformanceDirectoryIdentity identity)
+        {
+            MoveAttempted = true;
+            return mover.MoveNoReplace(source, destination, identity);
+        }
+
+        public void Materialize(Workspace workspace, ProviderBundle bundle, string payload, Action verifyAuthority,
+            CancellationToken cancellation) => store.Materialize(workspace, bundle, payload, verifyAuthority, cancellation);
+        public PerformanceDirectoryIdentity InspectBundleDirectory(string directory) => store.InspectBundleDirectory(directory);
+        public byte[] ReadBundleReceipt(string directory, int maximum, CancellationToken cancellation) =>
+            store.ReadBundleReceipt(directory, maximum, cancellation);
+        public void WriteBundleReceipt(string path, byte[] contents) => store.WriteBundleReceipt(path, contents);
     }
 }

@@ -141,7 +141,7 @@ public sealed partial class PerformanceService
         store.WriteBundleReceipt(workspace.ResolveWrite(stage + "/receipt.json"), receiptBytes);
         Fresh();
         store.VerifyInstalled(workspace, bundle, payload, token);
-        EnsureCurrent();
+        Fresh();
         if (!directoryMover.MoveNoReplace(workspace.ResolveWrite(stage), workspace.ResolveWrite(plan.Destination), identity))
             throw new InvalidOperationException("The selected performance provider version was created concurrently.");
         VerifyCommitted(identity);

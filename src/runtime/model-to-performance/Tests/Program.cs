@@ -287,6 +287,7 @@ catch (InvalidOperationException error) when (error.Message.Contains("compositio
 }
 
 ProviderBundleTests.Run(Check, Reject);
+await ProviderBundleCommitTests.Run(Check);
 Audio2FaceStreamTests.Run(Check, Reject);
 await Audio2FacePacketCaptureFixtures.Run(Check);
 await Audio2FaceOfflineGuardianFixture.Run(Check);
