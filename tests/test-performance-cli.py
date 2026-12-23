@@ -1,6 +1,7 @@
 """Exercise protected CPU dispatch and optional native Blender using synthetic fixtures."""
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import partial
 import hashlib
@@ -23,10 +24,13 @@ def main():
     parser.add_argument("--cli", type=Path, default=ROOT / "artifacts/bubo/bubo.dll")
     parser.add_argument("--blender", type=Path, help="Run the protected synthetic fixture on an exact Blender 4.5 LTS executable.")
     parser.add_argument("--contact-handoff-only", action="store_true", help="Run the real Blender contact timing qualification fixture alone.")
+    parser.add_argument("--retain-contact-evidence", action="store_true", help="Retain the private synthetic handoff artifacts under .bubo/performance-cli.")
     parser.add_argument("--validate-schema", action="store_true", help="Validate residual recipes with installed jsonschema.")
     options = parser.parse_args()
     if options.contact_handoff_only and not options.blender:
         parser.error("--contact-handoff-only requires --blender.")
+    if options.retain_contact_evidence and not options.contact_handoff_only:
+        parser.error("--retain-contact-evidence requires --contact-handoff-only.")
     validator = None
     if options.validate_schema:
         from jsonschema import Draft202012Validator
@@ -60,6 +64,7 @@ def main():
     assert {"compose", "speech", "poses", "capture", "contact-timing", "prepare-rig-copy"} <= set(capability["performance"]["operations"])
     versions = capability["performance"]["schemaVersions"]
     assert versions["contactTiming"] == "bubo-performance-contact-timing/v1"
+    assert set(capability["performance"]["contactProbeKinds"]) == {"lip-contact", "lip-tooth-contact", "tooth-clearance", "deformation"}
     assert versions["rigPreparation"] == "bubo-performance-rig-preparation/v1"
     assert versions["recipe"] == "bubo-performance-recipe/v1"
     assert versions["recipeExpressionResidual"] == "bubo-performance-recipe/v2"
@@ -68,8 +73,12 @@ def main():
 
     parent = ROOT / ".bubo/performance-cli"
     parent.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=parent, prefix="cpu-") as temp:
+    directory = (nullcontext(tempfile.mkdtemp(dir=parent, prefix="retained-contact-")) if options.retain_contact_evidence
+                 else tempfile.TemporaryDirectory(dir=parent, prefix="cpu-"))
+    with directory as temp:
         project = Path(temp).resolve()
+        if options.retain_contact_evidence:
+            print(f"Private synthetic contact evidence {project}", flush=True)
         version = ".hephaera/.cache/tasks/fixture/model-to-performance/actor/take"
         references = {}
 
@@ -801,7 +810,7 @@ def contact_timing_fixture(project, prefix, glb, binary, baked, package, exact_b
 
 
 def qualified_contact_handoff(project, context, references, prefix, state, blender, ref, admit, save, invoke, private_wav=None):
-    """Score independently marked closures on real deformed geometry without using the private provider WAV."""
+    """Score independently marked contacts on deformed geometry without opening the private provider WAV."""
     references.clear()
     context["roots"]["state"] = state
     context["roots"]["staging"] = "contact-handoff-staging"
@@ -811,24 +820,29 @@ def qualified_contact_handoff(project, context, references, prefix, state, blend
     admit(ref("inputs/style.json"), "policy")
     execute = partial(fixture_blender, blender, project)
     source_path = prefix + "/contact.blend"
-    execute("fixtures/rigs/create_contact_actor.py", "--output", project / source_path)
+    execute("fixtures/rigs/create_contact_actor.py", "--output", project / source_path, "--labiodental")
     source = admit(ref(source_path))
     inspection_dir = prefix + "/inspection"
     inspection_job = save(prefix + "/inspection-job.json", {"schemaVersion": "bubo-performance-blender-job/v1", "operation": "inspect",
                           "root": str(project), "input": source, "outputDir": inspection_dir})
     execute("blender/performance.py", "--job", project / inspection_job["path"])
     inspection = json.loads((project / inspection_dir / "inspection.json").read_bytes())
+    targets = [("lip.seal", "Seal"), ("lip.tooth", "Labiodental"), ("lip.intrude", "Intrude")]
     rig = admit(save(prefix + "/rig.json", {"schemaVersion": "bubo-face-rig/v1", "rigFingerprint": inspection["rigFingerprint"],
-        "channels": [{"id": "lip.seal", "region": "articulation", "neutral": 0, "minimum": 0, "maximum": 1,
-                      "target": {"kind": "shapeKeyWeight", "object": "LowerLip", "name": "Seal"}}]}))
-    clock = {"rate": 24000, "length": "50400"}
-    # Author the motion from its periodic cue. The independent windows are fixed in the fixture file below.
-    samples = [(0, 0)]
-    for tick in range(2400, 48001, 2400):
-        samples.extend(((tick - 200, 0), (tick, 1), (tick + 400, 1), (tick + 600, 0)))
-    samples.append((int(clock["length"]), 0))
+        "channels": [{"id": channel, "region": "articulation", "neutral": 0, "minimum": 0, "maximum": 1,
+                      "target": {"kind": "shapeKeyWeight", "object": "LowerLip", "name": target}}
+                     for channel, target in targets]}))
+    clock = {"rate": 24000, "length": "103200"}
+
+    def pulses(peaks):
+        # Annotated windows are stored separately from the authoring keys.
+        return [(0, 0), *((position, value) for peak in peaks for position, value in
+                         ((peak - 200, 0), (peak, 1), (peak + 400, 1), (peak + 600, 0))), (int(clock["length"]), 0)]
+
+    schedules = [pulses(range(2400, 48001, 2400)), pulses([*range(52800, 98401, 2400), 100800]), pulses([100800])]
     track = admit(save(prefix + "/track.json", {"schemaVersion": "bubo-face-track/v1", "kind": "authored", "clock": clock,
-        "channels": [{"id": "lip.seal", "neutral": 0, "keys": [{"tick": str(at), "value": value} for at, value in samples]}]}))
+        "channels": [{"id": channel, "neutral": 0, "keys": [{"tick": str(at), "value": value} for at, value in samples]}
+                     for (channel, _), samples in zip(targets, schedules, strict=True)]}))
     recipe = admit(save(prefix + "/recipe.json", {"schemaVersion": "bubo-performance-recipe/v1", "mode": "directed",
         "rig": rig, "clock": clock, "frameRate": {"numerator": 120, "denominator": 1}, "sources": [{"track": track}]}))
     grant = admit(save(prefix + "/rights.json", {"schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture",
@@ -930,6 +944,54 @@ def qualified_contact_handoff(project, context, references, prefix, state, blend
     print(f"PASS: independent qualification refused the overlapping WAV and checked {len(expected)} actual Blender lip closures "
           f"(median upper {score['medianUpperMs']:.3f} ms, p95 upper {score['p95UpperMs']:.3f} ms).")
     print(f"Synthetic timing receipt SHA-256 {score['receipt']['sha256']}")
+    qualified_lip_tooth_timing(project, prefix, exact_bake, baked, package, glb, binary, ref, admit, save, invoke)
+
+
+def qualified_lip_tooth_timing(project, prefix, exact_bake, baked, package, glb, binary, ref, admit, save, invoke):
+    candidate = ref(glb.relative_to(project).as_posix())
+    markers = json.loads((ROOT / "tests/fixtures/performance-lip-tooth-timing-markers.json").read_bytes())
+    assert len(markers) == 40 and len({marker["id"] for marker in markers}) == len(markers)
+    windows = [{"id": marker["id"], "probes": ["lip-tooth"], "stepTicks": "200",
+                "startTick": str(int(marker["earliestTick"]) - 200), "endTick": str(int(marker["latestTick"]) + 200)}
+               for marker in markers]
+    weights = [1 / 3] * 3
+    specification = {"schemaVersion": "bubo-performance-contact-probes/v1", "glb": candidate, "units": "meters",
+                     "clock": package["clock"], "clip": package["clip"], "probes": [
+                         {"id": "lip-tooth", "kind": "lip-tooth-contact", "first": contact_point(binary, "LowerLip", weights),
+                          "teeth": contact_point(binary, "UpperTooth", weights)["mesh"],
+                          "minimumClearance": -.0001, "maximumGap": .001}], "windows": windows}
+
+    def measure(name, spec, events):
+        probes = admit(save(f"{prefix}/{name}-probes.json", spec))
+        measurement = invoke("contact-qa", **exact_bake, contactProbes=probes)
+        report = admit(measurement["evidence"])
+        annotations = admit(save(f"{prefix}/{name}-annotations.json", {
+            "schemaVersion": "bubo-performance-contact-timing-annotations/v1", "package": baked["package"],
+            "probes": probes, "clip": package["clip"], "clock": package["clock"], "events": events}))
+        payload = {"report": report, "probes": probes, "annotations": annotations}
+        return json.loads((project / report["path"]).read_bytes())["metrics"], payload
+
+    events = [{**marker, "window": marker["id"], "probe": "lip-tooth"} for marker in markers]
+    metrics, payload = measure("labiodental", specification, events)
+    samples = metrics["observations"]
+    assert all(row["kind"] == "lip-tooth-contact" and -.0001 <= row["value"] for row in samples)
+    assert any(abs(row["value"]) <= .0001 and row["passed"] for row in samples)
+    assert any(row["value"] > .02 and not row["passed"] for row in samples)
+    scored = invoke("contact-timing", **exact_bake, contactTiming=payload)
+    assert scored["passed"] and scored["matchedEvents"] == len(markers) and scored["ambiguousEvents"] == scored["missedEvents"] == 0
+    report = json.loads((project / scored["evidence"]["path"]).read_bytes())
+    for measured, marker in zip(report["metrics"]["events"], markers, strict=True):
+        assert measured["outcome"] == "within" and measured["id"] == marker["id"]
+        assert measured["bracket"] == {"beforeTick": marker["earliestTick"], "afterTick": marker["latestTick"]}
+
+    crossing = {"id": "intrusion", "window": "intrusion", "probe": "lip-tooth", "transition": "close",
+                "earliestTick": "100600", "latestTick": "100800"}
+    invalid, payload = measure("penetration", {**specification, "windows": [{"id": "intrusion", "probes": ["lip-tooth"],
+        "startTick": "100400", "endTick": "101000", "stepTicks": "200"}]}, [crossing])
+    assert any(row["value"] < -.001 and not row["passed"] for row in invalid["observations"])
+    invoke("contact-timing", **exact_bake, contactTiming=payload, expected="penetration")
+    print(f"PASS: {len(markers)} measured lip-tooth onsets and releases with separate penetration refusal. "
+          f"Timing receipt {scored['evidence']['sha256']}.")
 
 
 def native_rig_copy(blender, project, context, admit, save, ref, invoke, execute, original, prefix):

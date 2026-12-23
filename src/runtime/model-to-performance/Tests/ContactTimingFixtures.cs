@@ -88,6 +88,7 @@ internal static class ContactTimingFixtures
         check(Score([aliases[0], Alias(single, 1, new string('b', 64))]).MatchedEvents == 2,
             "different calibrated endpoints remain independently measurable in overlapping windows");
         CheckProbeReader(clock, single, check, reject);
+        CheckLipToothContact(clock, single, check, reject);
         if (PerformanceDirectoryMove.NativePlatformSupported) CheckReceiptPublication(check);
 
         ContactTimingReport Score(IEnumerable<TimingCase> data)
@@ -99,6 +100,99 @@ internal static class ContactTimingFixtures
     }
 
     sealed record TimingCase(VisualContactEvent Event, LipContactWindow Window, LipContactSample[] Samples);
+
+    static void CheckLipToothContact(Clock clock, TimingCase lipContact, Action<bool, string> check, Action<Action, string> reject)
+    {
+        const double minimum = -.0002;
+        const double maximum = .001;
+        const string probeId = "lower-lip-to-upper-teeth";
+        const string windowId = "labiodental-search";
+        var probe = JsonSerializer.SerializeToNode(new
+        {
+            id = probeId,
+            kind = ContactTiming.LipToothContactKind,
+            first = new { mesh = new { node = 2, name = "LowerLip" }, triangle = 0, vertices = new[] { 0, 1, 2 }, weights = new[] { .25, .25, .5 } },
+            teeth = new { node = 3, name = "UpperTeeth" },
+            minimumClearance = minimum,
+            maximumGap = maximum
+        })!.AsObject();
+        var spec = new JsonObject
+        {
+            ["probes"] = new JsonArray(probe),
+            ["windows"] = JsonSerializer.SerializeToNode(new[]
+                { new { id = windowId, startTick = "0", endTick = "125", stepTicks = "40", probes = new[] { probeId } } })
+        };
+        var onset = new VisualContactEvent("labiodental-onset", windowId, probeId, "close", new(0), new(40));
+        var release = new VisualContactEvent("labiodental-release", windowId, probeId, "open", new(80), new(120));
+        var schedule = PerformanceService.LipToothSchedule(spec, clock.Length);
+        check(schedule.Keys.Select(key => key.Tick.Value).SequenceEqual(new long[] { 0, 40, 80, 120, 125 }),
+            "signed lip-tooth contact QA retains the exact sample schedule including its fractional final interval");
+        var oversizedStep = spec.DeepClone().AsObject();
+        oversizedStep["windows"]![0]!["stepTicks"] = (clock.Length.Value + 1).ToString();
+        reject(() => PerformanceService.LipToothSchedule(oversizedStep, clock.Length),
+            "signed lip-tooth contact QA rejects a sampling step beyond the master clock");
+        var observations = new JsonArray(Sample(0, .006), Sample(40, minimum), Sample(80, maximum), Sample(120, .004), Sample(125, .006));
+        PerformanceService.CheckLipToothObservations(observations, schedule);
+        var windows = PerformanceService.TimingWindows(spec, [onset, release]);
+        var samples = PerformanceService.TimingSamples(observations, windows, clock, 5);
+        var mixed = ContactTiming.Score(clock, [lipContact.Event, onset, release], [lipContact.Window, .. windows],
+            [.. lipContact.Samples, .. samples]);
+        check(mixed.MatchedEvents == 3 && mixed.Events[1].Bracket == new MeasuredContactTransition(new(0), new(40))
+            && mixed.Events[2].Bracket == new MeasuredContactTransition(new(80), new(120)),
+            "bilabial and labiodental timing score distinct onset and release brackets with inclusive signed contact thresholds");
+        var penetrating = observations.DeepClone().AsArray();
+        penetrating[2] = Sample(80, -.001);
+        PerformanceService.CheckLipToothObservations(penetrating, schedule);
+        check(penetrating[2]?["passed"]?.GetValue<bool>() == false,
+            "negative clearance outside the calibrated band is retained as a failed geometry measurement");
+        reject(() => ContactTiming.Score(clock, [release], windows, PerformanceService.TimingSamples(penetrating, windows, clock, 5)),
+            "penetration from the contact band cannot count as an opening transition even with an otherwise valid observation");
+        penetrating[2]!["passed"] = true;
+        reject(() => PerformanceService.CheckLipToothObservations(penetrating, schedule), "penetration cannot be rewritten as contact");
+        var missing = observations.DeepClone().AsArray();
+        missing.RemoveAt(4);
+        reject(() => PerformanceService.CheckLipToothObservations(missing, schedule), "a missing terminal signed observation fails QA coverage");
+        var forged = observations.DeepClone().AsArray();
+        forged[2]!["minimum"] = -.01;
+        reject(() => PerformanceService.CheckLipToothObservations(forged, schedule), "QA refuses an altered signed tolerance");
+        reject(() => ContactTiming.Score(clock, [onset], windows, PerformanceService.TimingSamples(forged, windows, clock, 5)),
+            "timing refuses an altered signed tolerance");
+        forged[2] = Sample(80, maximum);
+        forged[2]!["maximum"] = .01;
+        reject(() => ContactTiming.Score(clock, [onset], windows, PerformanceService.TimingSamples(forged, windows, clock, 5)),
+            "timing refuses an altered maximum lip-tooth gap");
+        forged[2] = Sample(80, maximum);
+        forged[2]!["kind"] = ContactTiming.LipContactKind;
+        reject(() => PerformanceService.TimingSamples(forged, windows, clock, 5), "timing refuses a lip-to-lip observation substituted for a lip-tooth observation");
+
+        var alias = probe.DeepClone().AsObject();
+        alias["id"] = "same-contact";
+        alias["maximumGap"] = .002;
+        alias["first"]!["weights"] = new JsonArray(.5, .25, .25);
+        alias["first"]!["vertices"] = new JsonArray(2, 1, 0);
+        spec["probes"]!.AsArray().Add(alias);
+        spec["windows"]![0]!["probes"]!.AsArray().Add("same-contact");
+        var aliasOnset = onset with { Id = "aliased-onset", Probe = "same-contact" };
+        windows = PerformanceService.TimingWindows(spec, [onset, aliasOnset]);
+        check(windows[0].PhysicalPair == windows[1].PhysicalPair,
+            "canonical lip point and tooth node identify signed contact independently of vertex order, tolerance and probe name");
+        var aliasSamples = samples.Select(sample => sample with { Probe = "same-contact", MaximumGap = .002 }).ToArray();
+        reject(() => ContactTiming.Score(clock, [onset, aliasOnset], windows, [.. samples, .. aliasSamples]),
+            "two aliases of the same point-to-tooth transition cannot inflate timing evidence");
+        alias["teeth"]!["node"] = 2;
+        reject(() => PerformanceService.TimingWindows(spec, [onset, aliasOnset]), "a lip-tooth probe cannot measure its own mesh");
+        check(PerformanceService.Capabilities()["contactProbeKinds"]!.AsArray().Select(item => item!.GetValue<string>())
+            .SequenceEqual([ContactTiming.LipContactKind, "deformation", "tooth-clearance", ContactTiming.LipToothContactKind]),
+            "performance capability discovery advertises the legacy probe kinds and signed lip-tooth contact");
+
+        static JsonObject Sample(long tick, double value)
+        {
+            var error = Math.Max(0, Math.Max(minimum - value, value - maximum));
+            return new() { ["window"] = windowId, ["probe"] = probeId, ["kind"] = ContactTiming.LipToothContactKind,
+                ["tick"] = tick.ToString(), ["value"] = value, ["minimum"] = minimum, ["maximum"] = maximum,
+                ["error"] = error, ["passed"] = error == 0 };
+        }
+    }
 
     static void CheckProbeReader(Clock clock, TimingCase single, Action<bool, string> check, Action<Action, string> reject)
     {

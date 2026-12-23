@@ -74,15 +74,22 @@ def parse(spec, candidate, clock):
             fields(probe, "id", "kind", "first", "second", "minimumDistance", "maximumDistance")
             require(bounded_number(probe["maximumDistance"], 0, 10)
                     and bounded_number(probe["minimumDistance"], 0, probe["maximumDistance"]), "Invalid deformation distance range")
-        elif kind == "tooth-clearance":
-            fields(probe, "id", "kind", "first", "teeth", "minimumClearance")
+        elif kind in ("tooth-clearance", "lip-tooth-contact"):
+            band = kind == "lip-tooth-contact"
+            fields(probe, "id", "kind", "first", "teeth", "minimumClearance", *(("maximumGap",) if band else ()))
             mesh_ref(probe["teeth"])
-            require(bounded_number(probe["minimumClearance"], -.01, 10), "Invalid minimum signed tooth clearance")
+            require(bounded_number(probe["minimumClearance"], -.01, 0 if band else 10),
+                    "Invalid minimum signed tooth clearance")
+            if band:
+                require(bounded_number(probe["maximumGap"], 0, 10), "Invalid maximum lip-to-tooth contact gap")
         else:
             raise ValueError("Unknown contact probe kind")
         id_ = probe["id"]
         require(isinstance(id_, str) and ID.fullmatch(id_) and id_ not in probes, "Missing or repeated contact probe id")
         surface_point(probe["first"])
+        if kind == "lip-tooth-contact":
+            require(probe["first"]["mesh"]["node"] != probe["teeth"]["node"],
+                    "Lip-to-tooth contact needs separate lip and tooth mesh nodes")
         if "second" in probe:
             surface_point(probe["second"])
         probes[id_] = probe
@@ -323,13 +330,14 @@ def evaluate(document, importer, plan, clock):
         for window, id_ in checks:
             probe = probes[id_]
             first = point_for(probe["first"], evaluated)
-            if probe["kind"] == "tooth-clearance":
+            if "teeth" in probe:
                 ref = key(probe["teeth"])
                 remaining_winding -= len(evaluated[ref][1])
                 require(remaining_winding >= 0, "Tooth clearance geometry work budget exceeded")
                 if ref not in surfaces:
                     surfaces[ref] = tooth_surface(*evaluated[ref])
-                value, low, high = signed_clearance(first, surfaces[ref]), probe["minimumClearance"], None
+                value = signed_clearance(first, surfaces[ref])
+                low, high = probe["minimumClearance"], probe.get("maximumGap")
             else:
                 value = (first - point_for(probe["second"], evaluated)).length
                 low = probe.get("minimumDistance", 0)
