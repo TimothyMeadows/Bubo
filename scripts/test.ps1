@@ -33,6 +33,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native performance qualification evidence checks failed.' }
     python -B -X utf8 tests/test-performance-live-qualification.py --self-test
     if ($LASTEXITCODE -ne 0) { throw 'Native live qualification harness checks failed.' }
+    python -B -X utf8 tests/test-performance-live-device.py --self-test
+    if ($LASTEXITCODE -ne 0) { throw 'Buffered playback device fixture checks failed.' }
+    python -B -X utf8 tests/test-performance-waveout.py
+    if ($LASTEXITCODE -ne 0) { throw 'Windows playback adapter checks failed.' }
     python -X utf8 tests/test-performance-blender.py --cpu-only
     if ($LASTEXITCODE -ne 0) { throw 'Facial GLB contract checks failed.' }
     python -B -X utf8 tests/test-motion-morph.py

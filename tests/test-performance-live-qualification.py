@@ -1,12 +1,12 @@
 """Opt-in qualification of the published Bubo apphost's inferred live pipe.
 
 The live client consumes PCM and presents at the corresponding sample ticks.
-It supplies a controlled cursor, not an engine or audio-device measurement.
+It uses a controlled cursor by default or the selected Windows device cursor.
 The apphost runs with an existing protected request and host context only.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 import io
@@ -106,7 +106,7 @@ def exchange(stream, reader, deadline, operation, *, connection=None, **fields):
     return reply
 
 
-def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
+def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline, device=None):
     start = time.monotonic()
     mark = lambda: round((time.monotonic() - start) * 1000)
     length = native.clock_length(opened["speech"]["clock"])
@@ -120,12 +120,16 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
                    and info["rigFingerprint"] == rig["rigFingerprint"] and info["audioChannels"] == 1
                    and channels == sorted(binding) and type(block) is int and 0 < block <= 4096,
                    "The negotiated live rig, clock, channels or audio block does not match the selected configuration.")
-    queued = delivered = sequence = 0
+    queued = delivered = presented = sequence = 0
     flushed = False
     queue_limit = length if terminal == "close" else length - 1
     first_audio = first_face = None
     measured = {}
-    step = max(1, info["clock"]["rate"] // 120)
+    rate = info["clock"]["rate"]
+    step = max(1, rate // (120 if device is None else 40))
+    device_started = device_first = None
+    device_starved = False
+    queue_empty_events = 0
 
     def request(operation, **fields):
         reply = send(operation, ticket=ticket, **fields)
@@ -134,7 +138,7 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
                        "The exact active generation did not accept " + operation + ".")
         return reply
 
-    while delivered < length:
+    while presented < length:
         remaining(deadline)
         if queued < queue_limit:
             frames = min(block, queue_limit - queued)
@@ -152,26 +156,60 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
                            "The live session did not acknowledge the complete authorized line.")
             flushed = True
 
-        frames = min(block, step, length - delivered)
-        block_data = request("read-audio", frames=frames)["data"]
-        samples, count = block_data["samples"], block_data["frames"]
-        native.require(type(count) is int and 0 <= count <= frames and count == len(samples)
-                       and delivered + count <= queued and all(native.finite(item) and abs(item) <= 1 for item in samples),
-                       "The session violated its authorized PCM range or finite sample bounds.")
-        if not count:
-            time.sleep(min(0.01, remaining(deadline)))
+        count = 0
+        if delivered < queue_limit and (device is None or device.available):
+            frames = min(block, step, queue_limit - delivered)
+            block_data = request("read-audio", frames=frames)["data"]
+            samples, count = block_data["samples"], block_data["frames"]
+            native.require(type(count) is int and 0 <= count <= frames and count == len(samples)
+                           and delivered + count <= queued and all(native.finite(item) and abs(item) <= 1 for item in samples),
+                           "The session violated its authorized PCM range or finite sample bounds.")
+            if count:
+                if first_audio is None:
+                    first_audio = mark()
+                if device is not None:
+                    device.submit(samples)
+                delivered += count
+
+        played = delivered
+        if device is not None:
+            # Prefill for scheduling jitter, then start even after a shorter
+            # block if no more PCM can be handed off without presentation.
+            if device_started is None and delivered and (
+                    delivered >= min(rate // 25, queue_limit) or not count or not device.available):
+                old_generation = ticket["generation"] - 1 if ticket["generation"] > 1 else 2
+                stale = dict(ticket, generation=old_generation)
+                stale_reply = send("present", ticket=stale, position="0")
+                native.require(stale_reply.get("status") == "stale" and stale_reply.get("data") == {"ticket": stale},
+                               "A stale actor generation could present against the new device session.")
+                device.start()
+                device_started = mark()
+            played = device.position() if device_started is not None else 0
+            native.require(type(played) is int and presented <= played <= delivered,
+                           "The device cursor regressed or exceeded the PCM handed to it.")
+            if played and device_first is None:
+                device_first = mark()
+            # This is a cursor observation of an empty submitted queue, not a
+            # measured hardware underrun or acoustic playback latency.
+            starved = device_started is not None and played == delivered < queue_limit
+            queue_empty_events += int(starved and not device_starved)
+            device_starved = starved
+
+        if played == presented:
+            if not count or device_started is not None:
+                time.sleep(min(0.004 if device is not None else 0.01, remaining(deadline)))
             continue
-        if first_audio is None:
-            first_audio = mark()
-        delivered += count
-        pose = request("present", position=str(delivered))["data"]
+        presented = played
+        pose = request("present", position=str(presented))["data"]
         values = pose["values"]
         state = pose["pose"]
         native.require(state in {"Waiting", "Applied", "Held", "Released", "Pause", "Ended"}
                        and len(values) == len(channels) and all(native.finite(value) and abs(value) <= 1 for value in values),
                        "The live session returned an unknown pose state or invalid signed facial controls.")
-        if state == "Ended" or delivered == length:
-            native.require(state == "Ended" and delivered == length
+        native.require(device is None or state != "Pause",
+                       "The device observer cannot qualify a line that requests a playback pause.")
+        if state == "Ended" or presented == length:
+            native.require(state == "Ended" and presented == length
                            and all(abs(value - binding[channel]) <= 1e-6 for channel, value in zip(channels, values, strict=True)),
                            "Full-line playback must end at the exact sample with its calibrated neutral pose.")
         if state == "Applied":
@@ -181,23 +219,74 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
             for label, (first, last, expected) in events.items():
                 channel = expected["channel"]
                 value = mapped[channel]
-                if (label not in measured and first <= delivered <= last and
+                if (label not in measured and first <= presented <= last and
                         expected["minimumValue"] <= value <= expected["maximumValue"] and
                         abs(value - binding[channel]) > 1e-4):
-                    measured[label] = {"tick": str(delivered), "value": value}
-        if terminal == "cancel" and measured.keys() == events.keys():
+                    measured[label] = {"tick": str(presented), "value": value}
+        if terminal == "cancel" and measured.keys() == events.keys() and (device is None or presented < delivered):
             break
+        native.require(terminal != "cancel" or presented < queue_limit,
+                       "The admitted cancellation prefix drained without an active interruption observation.")
 
     native.require(measured.keys() == events.keys(),
                    "The inferred pipe did not present visible, nonneutral movement in every marked window.")
+    device_evidence = None
     if terminal == "cancel":
-        native.require(0 < delivered <= queued < length and not flushed,
+        native.require(0 < presented <= delivered <= queued < length and not flushed,
                        "A cancellation observation must leave admitted audio unqueued and unflushed.")
+    if device is not None:
+        native.require(device_first is not None and (terminal == "close" or presented < delivered),
+                       "Device testing must observe real playback and cancel while PCM remains queued.")
+        stop_started = time.monotonic()
+        reset_position, device_pending = device.stop()
+        native.require(type(reset_position) is int and presented <= reset_position <= delivered and (
+                           terminal == "close" or (reset_position < delivered and device_pending is True)),
+                       "Device cancellation must interrupt a queue with PCM still pending at reset.")
+        device_evidence = {"endpoint": device.identity, "startedMs": device_started, "firstPositionMs": device_first,
+                           "emptyQueueObservations": queue_empty_events, "queuedFramesAtLastPosition": delivered - presented,
+                           "positionBeforeReset": str(reset_position), "queuedFramesBeforeReset": delivered - reset_position,
+                           "queuedHeaderBeforeReset": device_pending,
+                           "stopMs": round((time.monotonic() - stop_started) * 1000), "staleGenerationRejected": True}
     requested_at = time.monotonic()
     request(terminal)
-    return {"progress": {"queued": str(queued), "handedToPlayback": str(delivered), "presented": str(delivered)},
-            "events": measured, "firstAudioMs": first_audio, "firstFaceMs": first_face,
-            "terminalReplyMs": round((time.monotonic() - requested_at) * 1000)}
+    result = {"progress": {"queued": str(queued), "handedToPlayback": str(delivered), "presented": str(presented)},
+              "events": measured, "firstAudioMs": first_audio, "firstFaceMs": first_face,
+              "terminalReplyMs": round((time.monotonic() - requested_at) * 1000)}
+    if device_evidence is not None:
+        result["devicePlayback"] = device_evidence
+    return result
+
+
+def verify_device_playback(measured, device_index, rate, length, terminal):
+    native.require(("devicePlayback" in measured) == (device_index is not None),
+                   "Device evidence does not match the requested clock selection.")
+    if device_index is None:
+        return
+    evidence = measured["devicePlayback"]
+    endpoint = evidence["endpoint"]
+    native.require(endpoint.get("api") == "winmm-waveout" and type(endpoint.get("endpointIndex")) is int
+                   and endpoint["endpointIndex"] == device_index and type(endpoint.get("rate")) is int
+                   and endpoint["rate"] == rate and isinstance(endpoint.get("endpointName"), str)
+                   and bool(endpoint["endpointName"].strip()),
+                   "The observed device does not match the selected WinMM endpoint and rate.")
+    progress = measured["progress"]
+    queued, delivered, presented = (native.tick(progress[key]) for key in ("queued", "handedToPlayback", "presented"))
+    cursor = native.tick(evidence["positionBeforeReset"])
+    native.require(0 < presented <= cursor <= delivered <= queued <= length
+                   and all(type(evidence[key]) is int and evidence[key] >= 0 for key in (
+                       "startedMs", "firstPositionMs", "stopMs", "emptyQueueObservations",
+                       "queuedFramesAtLastPosition", "queuedFramesBeforeReset"))
+                   and evidence["startedMs"] <= evidence["firstPositionMs"]
+                   and evidence["queuedFramesAtLastPosition"] == delivered - presented
+                   and evidence["queuedFramesBeforeReset"] == delivered - cursor
+                   and type(evidence["queuedHeaderBeforeReset"]) is bool
+                   and evidence["staleGenerationRejected"] is True,
+                   "The device receipt does not bind progressive sample positions, queue bounds and cue ownership.")
+    if terminal == "close":
+        native.require(presented == length, "Device playback must drain the complete authorized interval.")
+    else:
+        native.require(cursor < delivered and queued < length and evidence["queuedHeaderBeforeReset"],
+                       "Device interruption must retire an active driver queue before the complete line.")
 
 
 class BoundedOutput:
@@ -286,25 +375,30 @@ def pipe_client():
         native.require(re.fullmatch(r"bubo-face-[a-f0-9]{32}", selection["endpoint"]) is not None,
                        "The observer requires a fresh local endpoint.")
         deadline = selection["deadline"]
-        with local_pipe(selection["endpoint"], deadline) as (stream, reader, connection):
+        device = nullcontext()
+        if selection.get("deviceIndex") is not None:
+            from performance_waveout import WaveOut
+            device = WaveOut(selection["opened"]["speech"]["clock"]["rate"], selection["deviceIndex"])
+        with device as output, local_pipe(selection["endpoint"], deadline) as (stream, reader, connection):
             measured = exercise(lambda op, **fields: exchange(stream, reader, deadline, op, connection=connection, **fields),
                                 selection["open"], selection["opened"], selection["rig"], selection["binding"],
-                                selection["events"], selection["terminal"], deadline)
+                                selection["events"], selection["terminal"], deadline, device=output)
         print(json.dumps(measured))
         return 0
     except native.QUALIFICATION_ERRORS as error:
-        print(json.dumps({"error": str(error)}))
+        print(json.dumps({"error": "\n".join([str(error), *getattr(error, "__notes__", [])])}))
         return 1
 
 
-def execute(binary, root, dispatch, opened, rig, binding, events, terminal, seconds, before, guard):
+def execute(binary, root, dispatch, opened, rig, binding, events, terminal, seconds, before, guard, *, device_index=None):
     request, reference, _, context = dispatch
     deadline = time.monotonic() + seconds
     args = [str(binary), native.WORKFLOW, "stream", "--api-version", "2", "--root", str(root),
             "--request", reference["path"], "--host-context", context["path"]]
     control = json.dumps({"deadline": deadline, "endpoint": request["stream"]["endpoint"],
                           "open": request["stream"]["open"], "opened": opened, "rig": {"rigFingerprint": rig["rigFingerprint"]},
-                          "binding": binding, "events": events, "terminal": terminal}).encode("utf-8")
+                          "binding": binding, "events": events, "terminal": terminal,
+                          "deviceIndex": device_index}).encode("utf-8")
     native.require(len(control) <= MAX_CONTROL, "The live observer selection exceeds its byte bound.")
     # The observer has no descendants and can be stopped on an absolute
     # deadline even during a synchronous Windows pipe read. Keep the production
@@ -337,6 +431,8 @@ def admit(options):
         raise native.NotRun("Supply a disposable fixture and explicit protected inputs: " + ", ".join(
             ["--" + name.replace("_", "-") for name in missing] +
             ([] if options.disposable_fixture else ["--disposable-fixture"])))
+    if options.device_index is not None and sys.platform != "win32":
+        raise native.NotRun("The selected waveOut device observer requires Windows.")
     machine = platform.machine().lower()
     if machine not in {"amd64", "x86_64"} or sys.platform not in {"win32", "linux"}:
         raise native.NotRun("The selected host has no supported x64 Audio2Face live target.")
@@ -536,9 +632,12 @@ def qualify(options):
                             str(error.filename)) from error
     before = guardian_inventory(root, dispatch[2])
     envelope, measured, apphost_pid = execute(binary, root, dispatch, opened, rig, binding, events,
-                                              options.terminal, seconds, before, guard)
+                                              options.terminal, seconds, before, guard, device_index=options.device_index)
     terminal = "closed" if options.terminal == "close" else "canceled"
     try:
+        clock = opened["speech"]["clock"] if options.device_index is not None else None
+        verify_device_playback(measured, options.device_index, clock["rate"] if clock else None,
+                               native.clock_length(clock) if clock else None, options.terminal)
         return verify_live_result(root, dispatch, opened, envelope, measured,
                                   terminal=terminal, build=build, installation=installation, expectation_ref=expectation_ref,
                                   guard=guard, before=before, apphost_pid=apphost_pid)
@@ -642,7 +741,11 @@ def arguments(argv=None):
     parser.add_argument("--context")
     parser.add_argument("--expectations")
     parser.add_argument("--terminal", choices=("close", "cancel"), default="close")
-    return parser.parse_args(argv)
+    parser.add_argument("--device-index", type=int, help="Opt in to a numbered Windows waveOut output device.")
+    options = parser.parse_args(argv)
+    if options.device_index is not None and not 0 <= options.device_index < 2**31:
+        parser.error("--device-index must be a nonnegative Windows output-device index")
+    return options
 
 
 def main(argv=None):
@@ -655,6 +758,8 @@ def main(argv=None):
     code = 0
     try:
         report["native"] = qualify(options)
+        if "devicePlayback" in report["native"]:
+            report["devicePlayback"] = "observed"
         if report["native"]["status"] == "inconclusive":
             code = 77
     except native.NotRun as error:
@@ -662,6 +767,8 @@ def main(argv=None):
         code = 77
     except LiveRunFailure as error:
         report["native"] = {"status": "failed", "reason": str(error), "cleanup": error.cleanup}
+        if options.device_index is not None:
+            report["devicePlayback"] = "unconfirmed"
         code = 1
     except native.QUALIFICATION_ERRORS as error:
         report["native"] = {"status": "failed", "reason": str(error)}
@@ -897,7 +1004,8 @@ class Fixtures(unittest.TestCase):
             admitted = (root / "bubo", root, dispatch, opened, {}, {}, {}, 1, "f" * 64, {}, {}, None)
             retirement_path = folder / "result.json"
 
-            def returned(*args):
+            def returned(*args, device_index=None):
+                self.assertIsNone(device_index)
                 self.assertEqual(args[-2], set(), "the guardian receipt is newly allocated by this apphost")
                 folder.mkdir()
                 (folder / "job.json").write_text(json.dumps(job), encoding="utf-8")
@@ -1037,6 +1145,96 @@ class Fixtures(unittest.TestCase):
                 return result
             with self.subTest(state=state, value=value), self.assertRaisesRegex(ValueError, "neutral pose|unknown pose state"):
                 run(sticky, "close")
+
+    def test_device_clock_controls_exact_presentation_and_active_stop(self):
+        clock = {"rate": 24_000, "length": "8"}
+        ticket = {"session": "fixture", "generation": 2}
+        opened = {"speech": {"clock": clock}, "ticket": ticket}
+        rig = {"rigFingerprint": "rig"}
+        events = {"motion": (2, 2, {"channel": "jaw", "minimumValue": .3, "maximumValue": .8})}
+
+        class Device:
+            identity = {"api": "winmm-waveout", "endpointIndex": 0, "endpointName": "Synthetic endpoint", "rate": 24_000}
+            available = True
+
+            def __init__(self, positions):
+                self.positions = iter(positions)
+                self.delivered = 0
+                self.played = 0
+                self.started = self.stopped = False
+
+            def submit(self, samples):
+                self.delivered += len(samples)
+
+            def start(self):
+                self.started = True
+
+            def position(self):
+                if not self.started or self.stopped:
+                    raise AssertionError("Device cursor outside active playback")
+                self.played = next(self.positions, 0)
+                return self.played
+
+            def stop(self):
+                self.stopped = True
+                position = next(self.positions, self.played)
+                return position, position < self.delivered
+
+        def run(positions, terminal):
+            device = Device(positions)
+            observed = []
+
+            def reply(operation, **fields):
+                if operation == "open":
+                    return {"status": "accepted", "data": {"maximumWireFrames": 2, "info": {
+                        "ticket": ticket, "clock": clock, "rigFingerprint": "rig", "channels": ["jaw"], "audioChannels": 1}}}
+                if fields["ticket"] != ticket:
+                    self.assertFalse(device.started)
+                    return {"status": "stale", "data": {"ticket": fields["ticket"]}}
+                data = {"ticket": ticket}
+                if operation == "push-audio":
+                    data.update(nextSequence=fields["sequence"] + 1, acceptedFrames=fields["frames"],
+                                nextStart=str(int(fields["position"]) + fields["frames"]))
+                if operation == "read-audio":
+                    data.update(frames=fields["frames"], samples=[.01] * fields["frames"])
+                if operation == "present":
+                    observed.append(int(fields["position"]))
+                    final = fields["position"] == "8"
+                    data.update(pose="Ended" if final else "Applied", values=[0 if final else .5])
+                if operation == "flush":
+                    data["end"] = "8"
+                if operation in ("cancel", "close"):
+                    self.assertTrue(device.stopped)
+                return {"status": "accepted", "data": data}
+
+            report = exercise(reply, {}, opened, rig, {"jaw": 0}, events, terminal, time.monotonic() + 2, device=device)
+            return report, observed
+
+        report, ticks = run([0, 2, 5, 8], "close")
+        self.assertEqual(ticks, [2, 5, 8])
+        self.assertEqual(report["progress"], {"queued": "8", "handedToPlayback": "8", "presented": "8"})
+        self.assertEqual(report["devicePlayback"]["queuedFramesAtLastPosition"], 0)
+        verify_device_playback(report, 0, 24_000, 8, "close")
+        report, ticks = run([2, 3], "cancel")
+        self.assertEqual(ticks, [2])
+        self.assertEqual(report["progress"], {"queued": "7", "handedToPlayback": "7", "presented": "2"})
+        self.assertEqual(report["devicePlayback"]["queuedFramesAtLastPosition"], 5)
+        self.assertEqual(report["devicePlayback"]["queuedFramesBeforeReset"], 4)
+        self.assertTrue(report["devicePlayback"]["queuedHeaderBeforeReset"])
+        self.assertTrue(report["devicePlayback"]["staleGenerationRejected"])
+        verify_device_playback(report, 0, 24_000, 8, "cancel")
+        with self.assertRaisesRegex(ValueError, "selected WinMM endpoint"):
+            verify_device_playback(report, 1, 24_000, 8, "cancel")
+        with self.assertRaisesRegex(ValueError, "clock selection"):
+            verify_device_playback({"progress": report["progress"]}, 0, 24_000, 8, "cancel")
+        with self.assertRaisesRegex(ValueError, "active driver queue"):
+            verify_device_playback(dict(report, devicePlayback=dict(report["devicePlayback"], queuedHeaderBeforeReset=False)),
+                                   0, 24_000, 8, "cancel")
+        with self.assertRaisesRegex(ValueError, "PCM still pending at reset"):
+            run([2, 7], "cancel")
+        for positions in ([9], [1, 0]):
+            with self.subTest(positions=positions), self.assertRaisesRegex(ValueError, "device cursor regressed or exceeded"):
+                run(positions, "close")
 
 
 if __name__ == "__main__":
