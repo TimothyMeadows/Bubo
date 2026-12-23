@@ -43,21 +43,21 @@ public static partial class Mixer
         }
         ValidateOwners(recipe.Mode, indexed.Keys);
         var residuals = BindResiduals(recipe, channels, indexed);
+        var needsArticulation = recipe.SchemaVersion == RecipeV1 && recipe.Mode is "generated" or "hybrid";
 
         var frames = Timeline.Samples(recipe.Clock, recipe.FrameRate).ToArray();
         if ((long)frames.Length * channels.Count > MaximumKeys)
             throw new InvalidOperationException("The frame and channel product exceeds the output key budget.");
-        var closures = BuildClosureCurves(residuals.Values, recipe.Clock, frames, cancellation);
-        var output = new List<CurveChannel>(channels.Count);
+        // A mask reads the ordinary delivered articulation curve. Only the
+        // expression receives extra samples where its mask changes slope.
+        var closureIds = residuals.Values.Select(rule => rule.Closure.Id).ToHashSet(StringComparer.Ordinal);
+        var closures = new Dictionary<string, DeliveredClosure>(StringComparer.Ordinal);
+        var output = new CurveChannel[channels.Count];
         var outputKeys = 0;
-        foreach (var channel in rig.Channels)
+        foreach (var index in Enumerable.Range(0, channels.Count).OrderBy(i => residuals.ContainsKey(rig.Channels[i].Id)))
         {
             cancellation.ThrowIfCancellationRequested();
-            if (closures.TryGetValue(channel.Id, out var closure))
-            {
-                AddOutput(channel, closure.Keys);
-                continue;
-            }
+            var channel = rig.Channels[index];
             var ticks = new SortedSet<long>(frames);
             var guards = new HashSet<long>();
             var residual = residuals.GetValueOrDefault(channel.Id);
@@ -65,8 +65,10 @@ public static partial class Mixer
                 .Where(indexed.ContainsKey).Select(kind => indexed[kind])
                 .Where(source => source.Channels.ContainsKey(channel.Id))
                 .Select(source => (Source: source, Track: source.Channels[channel.Id],
-                    EventTicks: IncludeSourceKeys(ticks, guards, recipe.Clock, source, source.Channels[channel.Id]))).ToArray();
+                    EventTicks: IncludeSourceKeys(ticks, guards, recipe.Clock, source, source.Channels[channel.Id], cancellation))).ToArray();
             var remaining = MaximumKeys - outputKeys;
+            foreach (var (source, track, _) in active)
+                IncludeClampCrossings(ticks, channel, recipe.Clock, source, track, remaining, cancellation);
             var evaluateResidual = residual?.Prepare(channel, recipe.Clock, closures[residual.Closure.Id], ticks, guards, remaining, cancellation);
             if (outputKeys + ticks.Count > MaximumKeys)
                 throw new InvalidOperationException("The protected source events exceed the output key budget.");
@@ -82,26 +84,30 @@ public static partial class Mixer
                 var key = new CurveKey(new Tick(tick), value);
                 AppendKey(keys, guards, key);
             }
-            AddOutput(channel, [.. keys]);
+            outputKeys = checked(outputKeys + keys.Count);
+            if (outputKeys > MaximumKeys)
+                throw new InvalidOperationException("The protected source events and ownership transitions exceed the output key budget.");
+            output[index] = new CurveChannel(channel.Id, channel.Target, channel.Neutral, [.. keys]);
+            if (closureIds.Contains(channel.Id))
+                closures.Add(channel.Id, new DeliveredClosure(output[index].Keys, guards));
 
             double OwnerValue(long tick)
             {
                 // Explicit zero belongs to the current owner. A missing sample leaves the next owner eligible.
                 foreach (var (source, track, events) in active)
                     if (SampleAt(tick, recipe.Clock, source, track, events) is double sample)
+                    {
+                        if (needsArticulation && channel.Region == "articulation" && source.Track.Kind == "speech"
+                            && tick < recipe.Clock.Length.Value)
+                            needsArticulation = false;
                         return MapWeight(channel, track, sample);
+                    }
                 return Math.Clamp(channel.Neutral + 0d * channel.Gain, channel.Minimum, channel.Maximum);
             }
         }
-        return new Curves("bubo-performance-curves/v1", rig.RigFingerprint, recipe.Clock, [.. output]);
-
-        void AddOutput(RigChannel channel, CurveKey[] keys)
-        {
-            outputKeys = checked(outputKeys + keys.Length);
-            if (outputKeys > MaximumKeys)
-                throw new InvalidOperationException("The protected source events and ownership transitions exceed the output key budget.");
-            output.Add(new CurveChannel(channel.Id, channel.Target, channel.Neutral, keys));
-        }
+        if (needsArticulation)
+            throw new InvalidOperationException("Replacement speech must own at least one mapped articulation sample in the playable interval.");
+        return new Curves("bubo-performance-curves/v1", rig.RigFingerprint, recipe.Clock, output);
     }
 
     public static void ValidateRecipe(Recipe recipe)
@@ -207,8 +213,60 @@ public static partial class Mixer
     static double MapWeight(RigChannel target, TrackChannel track, double sourceValue) =>
         Math.Clamp(target.Neutral + (sourceValue - track.Neutral) * target.Gain, target.Minimum, target.Maximum);
 
+    static double UnmapWeight(RigChannel target, TrackChannel track, double level) =>
+        track.Neutral + (level - target.Neutral) / target.Gain;
+
+    static void IncludeClampCrossings(SortedSet<long> ticks, RigChannel channel, Clock clock, SourceData source,
+        TrackChannel track, int remaining, CancellationToken cancellation)
+    {
+        if (channel.Gain == 0) return;
+        IncludeThresholdCrossings(ticks, clock, source, track, UnmapWeight(channel, track, channel.Minimum), remaining, cancellation);
+        IncludeThresholdCrossings(ticks, clock, source, track, UnmapWeight(channel, track, channel.Maximum), remaining, cancellation);
+    }
+
+    static void IncludeThresholdCrossings(SortedSet<long> ticks, Clock clock, SourceData source, TrackChannel track,
+        double threshold, int remaining, CancellationToken cancellation)
+    {
+        if (!double.IsFinite(threshold) || threshold is <= -1 or >= 1) return;
+        var anchors = source.TimeMap;
+        var segment = 0;
+        for (var index = 1; index < track.Keys.Length; ++index)
+        {
+            if ((index & 255) == 1) cancellation.ThrowIfCancellationRequested();
+            var before = track.Keys[index - 1];
+            var after = track.Keys[index];
+            if (before.Value is not double start || after.Value is not double end
+                || start == threshold || end == threshold || (start < threshold) == (end < threshold))
+                continue;
+            var input = before.Tick.Value + (after.Tick.Value - before.Tick.Value) * ((threshold - start) / (end - start));
+            double crossing;
+            if (anchors is null) crossing = clock.Rate == source.Track.Clock.Rate ? input
+                : input * clock.Rate / source.Track.Clock.Rate;
+            else
+            {
+                if (input < anchors[0].SourceTick.Value || input > anchors[^1].SourceTick.Value) continue;
+                while (input > anchors[segment + 1].SourceTick.Value) segment++;
+                var a = anchors[segment];
+                var b = anchors[segment + 1];
+                crossing = a.DestinationTick.Value + (input - a.SourceTick.Value) * (b.DestinationTick.Value - a.DestinationTick.Value)
+                    / (b.SourceTick.Value - a.SourceTick.Value);
+            }
+            var first = checked((long)Math.Floor(crossing));
+            var last = checked((long)Math.Ceiling(crossing));
+            if (first >= 0 && first <= clock.Length.Value) ticks.Add(first);
+            if (last >= 0 && last <= clock.Length.Value) ticks.Add(last);
+            CheckCalibrationBudget(ticks, remaining);
+        }
+    }
+
+    static void CheckCalibrationBudget(SortedSet<long> ticks, int remaining)
+    {
+        if (ticks.Count > remaining)
+            throw new InvalidOperationException("The calibrated curve exceeds the output key budget.");
+    }
+
     static Dictionary<long, long> IncludeSourceKeys(SortedSet<long> ticks, HashSet<long> guards, Clock destination,
-        SourceData source, TrackChannel channel)
+        SourceData source, TrackChannel channel, CancellationToken cancellation)
     {
         var segment = 0;
         var events = new Dictionary<long, long>();
@@ -216,27 +274,38 @@ public static partial class Mixer
             foreach (var anchor in anchors) ticks.Add(anchor.DestinationTick.Value);
         for (var index = 0; index < channel.Keys.Length; ++index)
         {
+            if ((index & 255) == 0) cancellation.ThrowIfCancellationRequested();
             var key = channel.Keys[index];
             var input = key.Tick.Value;
             if (input < 0) continue;
             long result;
+            bool rounded;
             if (source.TimeMap is { } points)
             {
                 if (input < points[0].SourceTick.Value || input > points[^1].SourceTick.Value) continue;
                 while (input > points[segment + 1].SourceTick.Value) segment++;
                 var a = points[segment];
                 var b = points[segment + 1];
-                result = checked(a.DestinationTick.Value + Timeline.Round((BigInteger)(input - a.SourceTick.Value)
-                    * (b.DestinationTick.Value - a.DestinationTick.Value), b.SourceTick.Value - a.SourceTick.Value));
+                var numerator = (BigInteger)(input - a.SourceTick.Value) * (b.DestinationTick.Value - a.DestinationTick.Value);
+                var denominator = b.SourceTick.Value - a.SourceTick.Value;
+                var offset = Timeline.Round(numerator, denominator);
+                result = checked(a.DestinationTick.Value + offset);
+                rounded = numerator != (BigInteger)offset * denominator;
             }
-            else result = Timeline.Convert(input, source.Track.Clock.Rate, destination.Rate);
+            else
+            {
+                result = Timeline.Convert(input, source.Track.Clock.Rate, destination.Rate);
+                rounded = (Int128)result * source.Track.Clock.Rate != (Int128)input * destination.Rate;
+            }
             if (result > destination.Length.Value) continue;
             if (!events.TryAdd(result, input)) throw new InvalidOperationException("Distinct source events collapse onto the same master tick.");
             ticks.Add(result);
             if (key.Value is not null)
             {
-                if (result > 0 && (index == 0 || channel.Keys[index - 1].Value is null)) guards.Add(result - 1);
-                if (result < destination.Length.Value && (index + 1 == channel.Keys.Length || channel.Keys[index + 1].Value is null))
+                // A rounded source key owns its exact value only at the selected
+                // master tick. Keep the continuous map on either side of it.
+                if (result > 0 && (rounded || index == 0 || channel.Keys[index - 1].Value is null)) guards.Add(result - 1);
+                if (result < destination.Length.Value && (rounded || index + 1 == channel.Keys.Length || channel.Keys[index + 1].Value is null))
                     guards.Add(result + 1);
             }
         }

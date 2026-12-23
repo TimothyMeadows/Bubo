@@ -80,9 +80,53 @@ internal static class ExpressionResidualTests
         var mismatched = authored with { Channels = [Channel("smile-left", .2, (0, .7), (240, .7), (310, .7), (2400, .7))] };
         var calibrated = Mixer.Compose(Configure(rule with { ClosureThreshold = .5 }), gainedSeal,
             [new(biasedSpeech, null), new(mismatched, null)]);
-        check(AtValue(calibrated, "lip-seal", 200, 0) && AtValue(calibrated, "lip-seal", 300, .5)
+        check(AtValue(calibrated, "lip-seal", 200, 0) && Interpolated(calibrated, "lip-seal", 300) == .5
+            && AtValue(calibrated, "smile-left", 300, .4)
             && AtValue(calibrated, "smile-left", 240, .49) && AtValue(calibrated, "smile-left", 310, .4),
             "nonunit closure calibration emits clamp knots and masks mismatched-grid expression against the delivered seal");
+
+        var seal = gainedSeal.Channels[2];
+        var twinRig = rig with { Channels = [rig.Channels[0], seal,
+            seal with { Id = "other-seal", Target = seal.Target with { Name = "OtherSeal" } }] };
+        var pulse = Channel("lip-seal", 0, (0, 0), (400, 1), (800, 0), (2400, 0));
+        var twins = speech with { Channels = [pulse, pulse with { Id = "other-seal" }] };
+        LoadedSource[] twinSources = [new(twins, null), new(authored, null)];
+        var firstMask = Mixer.Compose(generated, twinRig, twinSources);
+        var secondMask = Mixer.Compose(Configure(rule with { ClosureChannel = "other-seal" }), twinRig, twinSources);
+        var noMask = Mixer.Compose(generated with { SchemaVersion = Mixer.RecipeV1, ExpressionResidual = null }, twinRig, twinSources);
+        check(new[] { firstMask, secondMask, noMask }.All(curves =>
+            Keys(curves, "lip-seal").SequenceEqual(Keys(noMask, "lip-seal"))
+            && Keys(curves, "other-seal").SequenceEqual(Keys(noMask, "lip-seal")))
+            && AtValue(noMask, "lip-seal", 200, 1) && AtValue(noMask, "lip-seal", 600, 1)
+            && AtValue(firstMask, "smile-left", 150, .2) && AtValue(secondMask, "smile-left", 650, .2),
+            "swapping or removing an expression mask preserves both calibrated articulation curves key for key");
+
+        var inverted = rig with { Channels = [rig.Channels[3] with { Gain = -1, Maximum = .5 }] };
+        var signed = capture with { Clock = new(30_000, At(3000)),
+            Channels = [Channel("jaw", 0, (0, -1), (400, 1), (3000, 1))] };
+        var captured = new Recipe(Mixer.RecipeV1, "captured", reference, clock, new(60, 1), [new(reference)]);
+        TimeAnchor[] signedMap = [new(At(0), At(0)), new(At(180), At(90)), new(At(390), At(450)), new(At(2400), At(3000))];
+        var signedResult = Mixer.Compose(captured, inverted, [new(signed, signedMap)]);
+        check(Enumerable.Range(0, 401).All(tick =>
+        {
+            var input = tick <= 180 ? tick / 2d : 90 + (tick - 180) * 360d / 210;
+            var expected = Math.Clamp(1 - input / 200, -.5, .5);
+            return Math.Abs(Interpolated(signedResult, "jaw", tick) - expected) < 1e-12;
+        }), "negative gain preserves both signed fractional limits across retime segments on different clocks");
+        var preroll = signed with { Channels = [Channel("jaw", 0, (-100, -1), (400, 1), (3000, 1))] };
+        var clipped = Mixer.Compose(captured, inverted, [new(preroll, null)]);
+        var muted = Mixer.Compose(captured, inverted with { Channels = [inverted.Channels[0] with { Gain = 0 }] }, [new(preroll, null)]);
+        check(AtValue(clipped, "jaw", 20, .5) && AtValue(clipped, "jaw", 220, -.5)
+            && Keys(muted, "jaw").All(key => key.Value == 0),
+            "signed preroll preserves in-range clamps after clock conversion and zero gain stays at rest");
+        var rounded = signed with { Channels = [Channel("jaw", 0, (0, -1), (127, 0), (252, 1), (3000, 1))] };
+        var projected = Mixer.Compose(captured, inverted, [new(rounded, null)]);
+        check(Enumerable.Range(0, 401).All(tick =>
+        {
+            var input = tick == 102 ? 127 : tick * 1.25;
+            var expected = Math.Clamp(input < 127 ? 1 - input / 127 : (127 - input) / 125, -.5, .5);
+            return Math.Abs(Interpolated(projected, "jaw", tick) - expected) < 1e-12;
+        }), "a rounded event between clamps keeps its exact value without shifting either neighboring slope");
         var neutralSeal = rig with { Channels = [rig.Channels[0], rig.Channels[1], rig.Channels[2] with { Neutral = .5 }, rig.Channels[3]] };
         var neutralMask = Mixer.Compose(generated, neutralSeal, [new(biasedSpeech, null), new(authored, null)]);
         check(AtValue(neutralMask, "smile-left", 200, .55) && AtValue(neutralMask, "smile-left", 300, .4)
@@ -246,12 +290,27 @@ internal static class ExpressionResidualTests
         var bounded = generated with { Clock = longClock, FrameRate = new(1, 1), ExpressionResidual = new(Mixer.ResidualSchema, rules) };
         var stoppedAtCrossingBudget = false;
         try { Mixer.Compose(bounded, boundedRig, [new(manyClosures, null), new(manyExpressions, null)]); }
-        catch (InvalidOperationException error) when (error.Message.Contains("calibrated expression residual exceeds the output key budget"))
+        catch (InvalidOperationException error) when (error.Message.Contains("calibrated curve exceeds the output key budget"))
         { stoppedAtCrossingBudget = true; }
         check(stoppedAtCrossingBudget,
             "oversized combined closure crossings exhaust the global key budget before materializing an expanded result");
 
         var versionOne = generated with { SchemaVersion = Mixer.RecipeV1, ExpressionResidual = null };
+        var hybridOne = versionOne with { Mode = "hybrid" };
+        var unrelated = speech with { Channels = [speech.Channels[0]] };
+        reject(() => Mixer.Compose(versionOne, rig, [new(unrelated, null), new(authored, null)]),
+            "v1 generated speech cannot be entirely discarded while the authored expression animates");
+        reject(() => Mixer.Compose(hybridOne, rig, [new(unrelated, null), new(capture, map)]),
+            "v1 hybrid capture articulation cannot substitute for an unrelated replacement speech track");
+        var missing = speech with { Channels = [Channel("jaw", 0, (-100, .3), (0, null), (2400, .3))] };
+        reject(() => Mixer.Compose(hybridOne, rig, [new(missing, null), new(capture, map)]),
+            "preroll and terminal speech samples alone cannot own a missing playable articulation interval");
+        var silent = speech with { Channels = [Channel("jaw", 0, (0, 0), (2400, 0))] };
+        var quietGenerated = Mixer.Compose(versionOne, rig, [new(silent, null), new(authored, null)]);
+        var quietHybrid = Mixer.Compose(hybridOne, rig, [new(silent, null), new(capture, map)]);
+        check(Keys(quietGenerated, "jaw").All(key => key.Value == 0) && Keys(quietHybrid, "jaw").All(key => key.Value == 0)
+            && AtValue(quietHybrid, "smile-right", 1200, 1),
+            "explicit silence owns v1 generated and hybrid articulation while eligible captured expression survives");
         var v1 = JsonNode.Parse(PerformanceJson.Encode(versionOne))!.AsObject();
         var v2 = JsonNode.Parse(PerformanceJson.Encode(generated))!.AsObject();
         check(!v1.ContainsKey("expressionResidual") && Decode(v1).SchemaVersion == Mixer.RecipeV1

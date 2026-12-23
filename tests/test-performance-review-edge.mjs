@@ -26,7 +26,7 @@ for (const name of approvedThree) {
 for (const name of ['performance-review-edge-page.mjs', 'performance-review-preview-fixture.mjs', 'performance-engine-fixture.mjs'])
   routes.set('/' + name, await fs.readFile(path.join(import.meta.dirname, name)));
 const engines = path.resolve(import.meta.dirname, '../resources/model-to-performance/engines');
-for (const name of ['threejs-performance-review.mjs', 'threejs-performance.mjs', 'performance-clock.mjs',
+for (const name of ['threejs-performance-review.mjs', 'performance-review-source.mjs', 'threejs-performance.mjs', 'performance-clock.mjs',
   'performance-package.mjs', 'web-audio-performance.mjs'])
   routes.set('/performance/' + name, await fs.readFile(path.join(engines, name)));
 routes.set('/', Buffer.from(`<!doctype html><html lang="en"><meta charset="utf-8">

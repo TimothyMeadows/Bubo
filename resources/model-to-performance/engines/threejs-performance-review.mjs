@@ -1,5 +1,6 @@
 import {playableAudio, playbackBounds, range, tick} from './performance-clock.mjs';
 import {readPerformancePackage} from './performance-package.mjs';
+import {prepareLocalReviewSource} from './performance-review-source.mjs';
 import {bindPerformanceReview, prepareSealedThreePerformance, threeGltfNodeResolver} from './threejs-performance.mjs';
 import {createWebAudioPerformanceTransport} from './web-audio-performance.mjs';
 
@@ -200,7 +201,7 @@ function createFrameStep(frameRate, rate, length) {
  * package's own actor, using the caller's installed Three.js GLTFLoader.
  */
 export async function openThreePerformanceReview({
-  THREE, GLTFLoader, runtime, cameras, render, audioContext, localAudio, diagnostics, signal, now, releaseActor
+  THREE, GLTFLoader, runtime, cameras, render, audioContext, localAudio, localSource, diagnostics, signal, now, releaseActor
 }) {
   const {engine, buildSha256: engineBuildSha256, packageSha256, inventory, read} = runtime ?? {};
   require(engine === 'THREEJS' && isDigest(engineBuildSha256) && isDigest(packageSha256)
@@ -214,7 +215,7 @@ export async function openThreePerformanceReview({
   signal?.throwIfAborted();
   let selectedAudio = pinLocalDialogue(localAudio);
   let sealed, rate, length, frameStep, notes = pinReviewNotes(diagnostics, packageSha256);
-  let dialogue, imported, actor, mixer, action, bodyClip, player, closing;
+  let dialogue, source, imported, actor, mixer, action, bodyClip, player, closing;
 
   async function retireActor(acquired) {
     if (!acquired) return;
@@ -226,9 +227,11 @@ export async function openThreePerformanceReview({
     selectedAudio = null;
     const playback = player?.dispose();
     try {
-      releaseDialogue(dialogue);
+      try { source?.dispose(); }
+      finally { releaseDialogue(dialogue); }
     } finally {
       dialogue = null;
+      source = null;
       mixer?.stopAllAction();
       mixer?.uncacheRoot(actor);
       notes = [];
@@ -258,6 +261,12 @@ export async function openThreePerformanceReview({
       range(note.tick, 0, length, 'Diagnostic tick');
       range(note.endTick, note.tick, length, 'Diagnostic end');
     }
+    const admittedSource = await prepareLocalReviewSource(localSource, packageSha256, length, signal);
+    if (signal?.aborted) {
+      admittedSource?.dispose();
+      signal.throwIfAborted();
+    }
+    source = admittedSource;
 
     const manager = new THREE.LoadingManager();
     manager.setURLModifier(url => {
@@ -343,7 +352,8 @@ export async function openThreePerformanceReview({
       action.enabled = true;
       mixer.setTime(Math.min(frame.tick / rate, bodyClip.duration));
     }
-    render({actor, camera: selectedCameras[view], frame});
+    const sourceView = source?.present(frame.tick, pass !== 'audio-only', frame.state === 'playing');
+    render({actor, camera: selectedCameras[view], frame, ...(sourceView ? {sourceView} : {})});
     return frame;
   }
 

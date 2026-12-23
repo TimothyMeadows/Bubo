@@ -155,6 +155,60 @@ await b.reset();
 assert.equal(b.inspect().state, 'bound');
 await b.dispose();
 
+for (const mutation of ['reparent', 'array', 'name', 'geometry']) {
+  let now = 0;
+  const {controller, face} = await actorFixture(null, {now: () => now});
+  await controller.prepare();
+  await controller.play();
+  now = 250;
+  controller.present();
+  const [kept, moved] = face.children;
+  const original = moved.morphTargetInfluences;
+  original[0] = 0.37;
+  if (mutation === 'reparent') new THREE.Group().add(moved);
+  if (mutation === 'array') moved.morphTargetInfluences = [0.37, 0.45];
+  if (mutation === 'name') moved.morphTargetDictionary['wink.L'] = 1;
+  if (mutation === 'geometry') moved.geometry = new THREE.BufferGeometry();
+  now = 500;
+  assert.throws(() => controller.present(), /bound facial target changed/);
+  assert.equal(controller.inspect().state, 'ended');
+  near(kept.morphTargetInfluences[0], 0.5); // no partial write before the invalid second primitive
+  await controller.dispose();
+  near(kept.morphTargetInfluences[0], 0.1);
+  near(original[0], 0.37);
+  near(moved.morphTargetInfluences[0], 0.37);
+}
+
+{
+  let now = 0;
+  const actor = new THREE.Group(), head = new THREE.Group(), bone = new THREE.Bone();
+  actor.add(head);
+  head.add(bone);
+  bone.name = 'Jaw';
+  const neutral = [0, 0, 0, 1];
+  const clip = new THREE.AnimationClip('PerformanceFace', 1, [
+    new THREE.QuaternionKeyframeTrack('Jaw.quaternion', [0, 1], [...neutral, 0, 1, 0, 0])
+  ]);
+  const performance = makeThreePerformance({...manifest, channels: [
+    {kind: 'boneRotation', node: 0, neutralQuaternion: neutral}
+  ]}, null, () => bone);
+  const controller = bindPerformance({THREE, actor, clip, performance, rigFingerprint: sha,
+    resolveNode: () => bone, now: () => now});
+  await controller.prepare();
+  await controller.play();
+  now = 500;
+  controller.present();
+  await controller.interrupt();
+  new THREE.Group().add(head);
+  bone.quaternion.setFromAxisAngle(new THREE.Vector3(1, 0, 0), 0.7);
+  const replacement = bone.quaternion.clone();
+  now += 50;
+  controller.present();
+  assert.ok(bone.quaternion.equals(replacement));
+  await controller.dispose();
+  assert.ok(bone.quaternion.equals(replacement));
+}
+
 const delayed = port();
 let entered;
 const starting = new Promise(resolve => { entered = resolve; });
@@ -370,6 +424,89 @@ assert.equal(starts(), startsBeforeSeek + 2);
 assert.deepEqual(endedBridge.read(), {state: 'paused', tick: 6000});
 await replay.controller.dispose();
 endedBridge.dispose();
+for (const [method, args] of [['seek', [6000]], ['setRate', [2]]]) {
+  for (const moveBeforeCall of [true, false]) {
+    const transport = createWebAudioPerformanceTransport({context, leadSeconds: 0,
+      resolveBuffer: async () => ({length: 36000, sampleRate: 24000})});
+    const {controller, face} = await actorFixture(transport);
+    context.currentTime = heardAt = 15;
+    await controller.prepare();
+    await controller.play();
+    context.currentTime = heardAt = 15.5;
+    controller.present();
+    assert.equal(controller.inspect().tick, 12000);
+    const count = starts();
+    const other = new THREE.Group();
+    if (moveBeforeCall) other.add(face);
+    const pending = controller[method](...args);
+    if (!moveBeforeCall) other.add(face);
+    await assert.rejects(pending, /bound facial target changed/);
+    assert.equal(controller.inspect().state, 'ended');
+    assert.equal(starts(), count);
+    await controller.dispose();
+    assert.deepEqual(audioCalls.at(-1), ['disconnect']);
+    for (const mesh of face.children) near(mesh.morphTargetInfluences[0], 0.9);
+    transport.dispose();
+  }
+}
+
+for (const [method, args] of [['pause', []], ['seek', [6000]], ['setRate', [2]]]) {
+  let reads = 0;
+  const changing = {...context, currentTime: 18, getOutputTimestamp() {
+    return {contextTime: ++reads === 3 ? NaN : 18.5};
+  }};
+  changing.destination = {context: changing};
+  const transport = createWebAudioPerformanceTransport({context: changing, leadSeconds: 0,
+    resolveBuffer: async () => ({length: 36000, sampleRate: 24000})});
+  const fixture = await actorFixture(transport);
+  const {controller} = fixture;
+  await controller.prepare();
+  await controller.play();
+  controller.present();
+  expectActor(fixture, 0.9);
+  const count = starts();
+  await controller[method](...args);
+  assert.equal(reads, 3); // presentation, successful clock preflight, failed transport sample
+  assert.equal(controller.inspect().state, 'ended');
+  assert.equal(controller.inspect().tick, 12000);
+  assert.equal(starts(), count);
+  assert.deepEqual(audioCalls.at(-1), ['disconnect']);
+  expectActor(fixture, 0.1);
+  await controller.dispose();
+  transport.dispose();
+}
+
+for (const [method, args] of [['pause', []], ['seek', [6000]], ['setRate', [2]]]) {
+  const transport = createWebAudioPerformanceTransport({context, leadSeconds: 0,
+    resolveBuffer: async () => ({length: 36000, sampleRate: 24000})});
+  const fixture = await actorFixture(transport);
+  const {controller} = fixture;
+  context.state = 'running';
+  context.currentTime = heardAt = 20;
+  await controller.prepare();
+  await controller.play();
+  context.currentTime = heardAt = 20.5;
+  controller.present();
+  expectActor(fixture, 0.9);
+  const count = starts();
+  if (method === 'setRate') heardAt = NaN;
+  else context.state = 'suspended';
+  assert.deepEqual(transport.read(), {state: 'lost', tick: 12000});
+  await controller[method](...args);
+  controller.present();
+  assert.equal(controller.inspect().state, 'ended');
+  assert.equal(controller.inspect().tick, 12000);
+  expectActor(fixture, 0.1);
+  context.state = 'running';
+  context.currentTime = heardAt = 21;
+  assert.throws(() => controller.resume(), /unavailable/);
+  await controller.seek(12000);
+  assert.equal(starts(), count);
+  await controller.resume();
+  assert.deepEqual(audioCalls.at(-1), ['start', 1, 21, 0.505, 0.5]);
+  await controller.dispose();
+  transport.dispose();
+}
 console.log('PASS: real GLTFLoader GLB, split primitive masks, two actors, playback and stale bindings. Web Audio output-timing port exercised with a deterministic context fixture.');
 
 if (process.argv[3] || process.argv[4]) {
