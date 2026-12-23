@@ -160,7 +160,7 @@ def weight_binding(document, binding):
     return len(names)
 
 
-def verify_weight_ownership(document, items, values, sample_count):
+def verify_weight_ownership(document, items, values, sample_count, *, strict=False):
     node = indexed(document["nodes"], items[0]["node"], "morph node")
     mesh = indexed(document["meshes"], node["mesh"], "morph mesh")
     primitives = set(range(len(mesh["primitives"])))
@@ -175,8 +175,15 @@ def verify_weight_ownership(document, items, values, sample_count):
         require(len(entries) == len(primitives) and {entry["primitive"] for entry in entries} == primitives and
                 len({entry["id"] for entry in entries}) == 1, "Missing or duplicate split primitive binding")
     for target in set(range(width)) - set(by_target):
-        require(all(abs(value[0] - neutral[target]) <= 0.001 for value in values[target::width]),
-                "GLB facial clip animates an unowned shape weight")
+        rest = neutral[target]
+        lane = values[target::width]
+        if strict:
+            require(type(rest) in (int, float) and math.isfinite(rest) and abs(rest) <= 100, "Invalid GLB rest weight")
+            encoded_rest = float32(rest)
+            static = all(value[0] == encoded_rest for value in lane)
+        else:
+            static = all(abs(value[0] - rest) <= 0.001 for value in lane)
+        require(static, "GLB facial clip animates an unowned shape weight")
     return width, by_target
 
 
@@ -213,13 +220,18 @@ def scalar_at(times, values, time):
     return values[right - 1] * (1 - fraction) + values[right] * fraction
 
 
-def delivered_samples(times, keys, rate):
-    """Bind each authored event to a separate representable key, then evaluate every delivered timestamp."""
+def authored_key_indices(times, keys, rate):
     expected = encoded_times(keys, rate)
     indices = [nearest(times, time) for time in expected]
     require(all(a < b for a, b in zip(indices, indices[1:])) and
             all(matching_time(times[index], time, rate) for index, time in zip(indices, expected)),
             "GLB lost a declared key time or collapsed distinct keys")
+    return expected, indices
+
+
+def delivered_samples(times, keys, rate):
+    """Bind each authored event to a separate representable key, then evaluate every delivered timestamp."""
+    expected, indices = authored_key_indices(times, keys, rate)
     expected_values = [key["value"] for key in keys]
     events = dict(zip(indices, expected_values, strict=True))
     for index, time in enumerate(times):
@@ -247,6 +259,36 @@ def compare_keyframes(times, values, keys, rate, error_limit):
     max_error = max(abs(value - expected) for value, expected in zip(values, delivered_samples(times, keys, rate), strict=True))
     require(max_error <= error_limit, "GLB lost or changed a declared facial weight")
     return max_error
+
+
+def verify_weight_excursion(values, keys, neutral):
+    """Distinguish a representable authored excursion from a delivered hold."""
+    authored = {float32(key["value"]) for key in keys}
+    low, high = min(values), max(values)
+    changing = low != high
+    require(len(authored) <= 1 or changing, "An authored facial weight excursion collapsed to a hold in the delivered animation")
+    neutral = float32(neutral)
+    active = low != neutral or high != neutral
+    require(authored <= {neutral} or active, "An authored nonneutral shape target was flattened in the delivered animation")
+    return active, changing
+
+
+def verify_authored_weight_spans(times, values, keys, rate):
+    """Bind authored shape poses and holds to their own delivered sampler spans."""
+    _, indices = authored_key_indices(times, keys, rate)
+    authored = [float32(key["value"]) for key in keys]
+    require(all(values[index] == value for index, value in zip(indices, authored, strict=True)),
+            "A delivered facial weight differs at its authored key time")
+    require(all(value == authored[0] for value in values[:indices[0]])
+            and all(value == authored[-1] for value in values[indices[-1] + 1:]),
+            "Delivered facial animation adds movement outside its authored keys")
+    for start, end, before, after in zip(indices[:-1], indices[1:], authored[:-1], authored[1:], strict=True):
+        sign = after - before
+        steps = zip(values[start:end], values[start + 1:end + 1], strict=True)
+        if sign == 0.:
+            require(all(left == right for left, right in steps), "Delivered facial animation adds movement to an authored hold")
+        else:
+            require(all((right - left) * sign >= 0. for left, right in steps), "Delivered facial animation reverses in an authored span")
 
 
 def nearest(sorted_times, time):
@@ -334,11 +376,14 @@ def verify(document, binary, curves, bindings):
                 matching_time(times[-1], length / rate, rate),
                 "Facial GLB clip duration or interpolation differs from the approved clock")
         if identity[1] == "weights":
-            width, by_target = verify_weight_ownership(document, items, values, len(times))
+            width, by_target = verify_weight_ownership(document, items, values, len(times), strict=True)
             for target, entries in by_target.items():
                 scalar = [value[0] for value in values[target::width]]
+                curve = commands[entries[0]["id"]]
                 max_weight_error = max(max_weight_error,
-                    compare_keyframes(times, scalar, commands[entries[0]["id"]]["keys"], rate, 0.001))
+                    compare_keyframes(times, scalar, curve["keys"], rate, 0.001))
+                verify_weight_excursion(scalar, curve["keys"], curve["neutral"])
+                verify_authored_weight_spans(times, scalar, curve["keys"], rate)
         else:
             require(len(items) == 1, "A jaw rotation has multiple owners")
             item = items[0]

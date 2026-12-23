@@ -8,6 +8,8 @@ public sealed record BlenderPerformanceJob(string SchemaVersion, string Operatio
 {
     public FileIdentity? RigPreparation { get; init; }
     public FileIdentity? Candidate { get; init; }
+    public FileIdentity? MorphGeometry { get; init; }
+    public FileIdentity? GeometrySource { get; init; }
 }
 
 public interface IPerformanceAuthoring

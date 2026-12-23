@@ -1,14 +1,17 @@
 """Bounded probe parser and Blender-evaluated portable contact fixtures."""
 
 import argparse
+from base64 import b64encode
 import copy
 import hashlib
 import json
 import math
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 
@@ -18,8 +21,8 @@ BLENDER_SCRIPTS = RESOURCES / "blender"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(BLENDER_SCRIPTS))
 
-from contact_qa import parse
-from performance_glb import read_glb
+from contact_qa import nearest_world_point, parse, proximity_triangles, source_rows, validate_lip_points
+from performance_glb import accessor, body_signature, read_glb, write_glb
 
 
 CLOCK = {"rate": 24000, "length": "48000"}
@@ -72,6 +75,74 @@ class ContactPlan(unittest.TestCase):
         probes, windows = parse(self.spec, CANDIDATE, CLOCK)
         self.assertEqual(set(probes), {"seal", "teeth", "open-at-rest"})
         self.assertEqual(list(windows), [0, 23800, 23950, 24100, 24200])
+
+    def test_lip_contact_rejects_the_same_barycentric_point_on_both_sides(self):
+        seal = self.spec["probes"][0]
+        seal["second"] = {**seal["first"],
+                          "weights": [value * (1 + 2 ** -27) for value in seal["first"]["weights"]]}
+        with self.assertRaisesRegex(ValueError, "two distinct calibrated lip points"):
+            parse(self.spec, CANDIDATE, CLOCK)
+
+        seal["first"]["weights"] = [.5, .5, 0]
+        seal["second"]["weights"] = [.5 + 2 ** -30, .5 - 2 ** -30, 0]
+        with self.assertRaisesRegex(ValueError, "two distinct calibrated lip points"):
+            parse(self.spec, CANDIDATE, CLOCK)
+
+    def test_lip_contact_refuses_the_same_motion_on_two_split_mesh_rows(self):
+        seal = self.spec["probes"][0]
+        seal["first"]["weights"] = [1, 0, 0]
+        seal["second"] = {**seal["first"], "triangle": 1, "vertices": [3, 4, 5]}
+        positions = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 0), (1, 1, 0), (0, 2, 0)]
+        vertices = [SimpleNamespace(co=value, groups=[]) for value in positions]
+        shape = SimpleNamespace(data=[SimpleNamespace(co=value) for value in positions])
+        mesh = SimpleNamespace(vertices=vertices, shape_keys=SimpleNamespace(key_blocks=[shape]))
+        meshes = {(seal["first"]["mesh"]["node"], seal["first"]["mesh"]["name"]): SimpleNamespace(data=mesh)}
+        with self.assertRaisesRegex(ValueError, "separate motion across split mesh rows"):
+            validate_lip_points({"seal": seal}, meshes)
+        shape.data[3].co = (0, 0, .01)
+        validate_lip_points({"seal": seal}, meshes)
+        gltf = {"nodes": [{"mesh": 0}], "meshes": [{"primitives": [
+            {"attributes": {"POSITION": 0}}, {"attributes": {"POSITION": 0}}]}], "accessors": [{"count": 3}]}
+        correspondence = b64encode(struct.pack("<6I", 0, 1, 2, 0, 3, 4)).decode()
+        with self.assertRaisesRegex(ValueError, "distinct editable points across export seams"):
+            validate_lip_points({"seal": seal}, meshes, source_rows(gltf, correspondence, 6))
+
+    def test_timing_motion_points_merge_imported_seams_and_distinguish_skin_and_morph(self):
+        seal = self.spec["probes"][0]
+        upper, lower = copy.deepcopy(seal["first"]), copy.deepcopy(seal["second"])
+        upper["weights"] = lower["weights"] = [1, 0, 0]
+        lower["vertices"] = [60, 61, 62]
+        positions = [(0, 0, 0), (1, 0, 0), (0, 1, 0)] * 20 + [(0, 0, 1), (1, 0, 1), (0, 1, 1)]
+        skin = [SimpleNamespace(group=0, weight=1.0)]
+        verts = [SimpleNamespace(co=pos, groups=skin) for pos in positions]
+        mesh = SimpleNamespace(vertices=verts, shape_keys=None)
+        ref = (upper["mesh"]["node"], upper["mesh"]["name"])
+        meshes = {ref: SimpleNamespace(data=mesh)}
+        probes = {str(i): {"kind": "lip-contact", "first": {**upper, "vertices": [i*3, i*3+1, i*3+2]},
+                           "second": {**lower, "mesh": upper["mesh"]}} for i in range(20)}
+        points = validate_lip_points(probes, meshes)
+        self.assertEqual(len({p["first"] for p in points.values()}), 1)
+        self.assertNotEqual(points["0"]["first"], points["0"]["second"])
+        verts[3].groups = [SimpleNamespace(group=1, weight=1.0)]
+        points = validate_lip_points(probes, meshes)
+        self.assertNotEqual(points["1"]["first"], points["0"]["first"])
+        target = SimpleNamespace(data=[SimpleNamespace(co=pos) for pos in positions])
+        mesh.shape_keys = SimpleNamespace(key_blocks=[target])
+        points = validate_lip_points(probes, meshes, lambda node, row, count: row)
+        self.assertEqual(points["2"]["first"], points["0"]["first"])
+        target.data[6].co = (0, 0, .001)
+        points = validate_lip_points(probes, meshes)
+        self.assertNotEqual(points["2"]["first"], points["0"]["first"])
+
+    def test_surface_endpoint_ignores_tessellation_and_orders_equidistant_points_spatially(self):
+        vertices = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+        for triangles in [[(0, 1, 2), (0, 2, 3)], [(3, 2, 1), (3, 1, 0)]]:
+            faces = list(proximity_triangles((vertices, triangles)))
+            self.assertEqual(nearest_world_point((.25, .375, .5), faces), (.25, .375, 0))
+            other = [(x, y, 1) for x, y, z in vertices]
+            top = list(proximity_triangles((other, triangles)))
+            self.assertEqual(nearest_world_point((.25, .375, .5), top + faces), (.25, .375, 0))
+            self.assertEqual(nearest_world_point((.25, .375, .5), top), (.25, .375, 1))
 
     def test_lip_tooth_band_admits_both_edges_and_exact_approach_and_release_samples(self):
         specification = lip_tooth_spec(CANDIDATE, {"UpperLip": 0, "LowerLip": 1, "UpperTooth": 2}, search=True)
@@ -127,6 +198,109 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def contact_variant(template, folder, body=False, separate_nodes=False, tooth_nodes=False, centroid_seams=False, far_teeth=False):
+    """Author an owned synthetic variant of the measured portable lip triangles."""
+    folder.mkdir()
+    document, original = read_glb(template)
+    binary = bytearray(original)
+    binding = json.loads(template.with_name("bindings.json").read_bytes())
+    lower = next(i for i, node in enumerate(document["nodes"]) if node["name"] == "LowerLip")
+
+    def vectors(rows):
+        offset = len(binary)
+        for row in rows:
+            binary.extend(struct.pack("<3f", *row))
+        views = document["bufferViews"]
+        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(binary) - offset})
+        document["accessors"].append({"bufferView": len(views)-1, "componentType": 5126, "count": len(rows), "type": "VEC3",
+                                      "min": list(map(min, zip(*rows))), "max": list(map(max, zip(*rows)))})
+        return len(document["accessors"])-1
+
+    if body:
+        parent = len(document["nodes"])
+        document["nodes"].append({"name": "BodyParent", "translation": [0, -.0625, 0], "children": [lower]})
+        document["scenes"][0]["nodes"].remove(lower)
+        document["scenes"][0]["nodes"].append(parent)
+        times = document["animations"][0]["samplers"][0]["input"]
+        count = document["accessors"][times]["count"]
+        document["animations"].insert(0, {"name": "Body", "channels": [{"sampler": 0, "target": {"node": parent, "path": "translation"}}],
+            "samplers": [{"input": times, "output": vectors([(0, 0, 0)] * count), "interpolation": "LINEAR"}]})
+        binding["scene"]["nodes"].append("BodyParent")
+        binding["bodyClip"] = "Body"
+        binding["bodyClipSha256"] = body_signature(document, binary, "Body")
+    elif centroid_seams:
+        mesh = document["meshes"][document["nodes"][lower]["mesh"]]
+        primitive = mesh["primitives"][0]
+        mesh["primitives"] = []
+        for index in range(20):
+            dx = math.ldexp(1.0, -9-index)
+            face = copy.deepcopy(primitive)
+            face["attributes"]["POSITION"] = vectors([(7*dx, 0, .015625), (-5*dx, 0, -.015625), (-2*dx, 0, 0)])
+            mesh["primitives"].append(face)
+        binding["channels"] = [dict(channel, primitive=index) for channel in binding["channels"] for index in range(20)]
+    elif far_teeth:
+        center, unit = 16385, 2**-9
+        lower_mesh = document["meshes"][document["nodes"][lower]["mesh"]]
+        lower_mesh["primitives"][0]["attributes"]["POSITION"] = vectors([
+            (center, center, 0), (center + 4*unit, center, 0), (center, center, 4*unit)])
+        tooth = next(node for node in document["nodes"] if node["name"] == "UpperTooth")
+        original_mesh = document["meshes"][tooth["mesh"]]
+        original_rows = accessor(document, binary, original_mesh["primitives"][0]["attributes"]["POSITION"], "VEC3")
+        for side in [1, -1]:
+            mesh = copy.deepcopy(original_mesh)
+            rows = []
+            for x, y, z in original_rows:
+                tangent = 8 if x > 0 else -8
+                depth = 3 if y > .04 else 0
+                rows.append((center + (side*(1 + depth) + 2*tangent)*unit,
+                             center + (side*2*depth - tangent)*unit, z))
+            mesh["primitives"][0]["attributes"]["POSITION"] = vectors(rows)
+            if side == 1:
+                document["meshes"][tooth["mesh"]] = mesh
+            else:
+                document["scenes"][0]["nodes"].append(len(document["nodes"]))
+                document["nodes"].append(dict(tooth, name="OtherTooth", mesh=len(document["meshes"])))
+                document["meshes"].append(mesh)
+                binding["scene"]["nodes"].append("OtherTooth")
+    elif tooth_nodes:
+        tooth = next(node for node in document["nodes"] if node["name"] == "UpperTooth")
+        for index in range(1, 22):
+            node = dict(tooth, name="ToothCopy" + str(index))
+            if index >= 20:
+                node["translation"] = [(.05 if index == 20 else -.05), 0, 0]
+            document["scenes"][0]["nodes"].append(len(document["nodes"]))
+            document["nodes"].append(node)
+            binding["scene"]["nodes"].append(node["name"])
+    elif separate_nodes:
+        upper = next(node for node in document["nodes"] if node["name"] == "UpperLip")
+        for index in range(1, 21):
+            name = "LipCorner" + str(index)
+            node = dict(upper, name=name)
+            if index == 20:
+                node["translation"] = [.005, 0, 0]
+            document["scenes"][0]["nodes"].append(len(document["nodes"]))
+            document["nodes"].append(node)
+            binding["scene"]["nodes"].append(name)
+    else:
+        mesh = document["meshes"][document["nodes"][lower]["mesh"]]
+        template_primitive = mesh["primitives"][0]
+        basis = accessor(document, binary, template_primitive["attributes"]["POSITION"], "VEC3")
+        mesh["primitives"] = []
+        for index in range(21):
+            face = copy.deepcopy(template_primitive)
+            face["attributes"]["POSITION"] = vectors([(x + (.005 if index == 20 else 0), y, z) for x, y, z in basis])
+            # Intrude is unbound and stays at zero throughout the selected closure clip.
+            face["targets"][1]["POSITION"] = vectors([(index * .001, .015, 0)] * len(basis))
+            mesh["primitives"].append(face)
+        binding["channels"] = [dict(channel, primitive=i) for channel in binding["channels"] if channel["name"] == "Seal"
+                               for i in range(21)]
+    document["buffers"][0]["byteLength"] = len(binary)
+    result = folder / "performance.glb"
+    write_glb(result, document, binary)
+    result.with_name("bindings.json").write_text(json.dumps(binding), encoding="utf-8")
+    return result
+
+
 def native(blender, evidence_parent):
     root = Path(tempfile.mkdtemp(prefix="contact-", dir=evidence_parent)).resolve()
 
@@ -179,8 +353,18 @@ def native(blender, evidence_parent):
                                                    authored=binding, probes=specification))
         report_file = root / (name + "-contact") / "contact-qa.json"
         report = json.loads(report_file.read_bytes())
-        assert report["glb"] == exported and report["probes"] == specification and report["clock"] == CLOCK
+        assert report["glb"] == exported and report["probes"] == specification and report["clock"] == spec["clock"]
         assert report["freshImport"] and report["bodyLayer"] == "independent-face"
+        calibrated = {p["id"]: p["kind"] for p in json.loads((root / specification["path"]).read_bytes())["probes"]
+                      if p["kind"] in ("lip-contact", "lip-tooth-contact")}
+        assert report["metrics"]["sampledPointSpace"] == "world/v3"
+        motion = report["metrics"]["motionPoints"]
+        assert motion.keys() == calibrated.keys()
+        for probe_id, kind in calibrated.items():
+            expected = {"first", "second"} if kind == "lip-contact" else {"first"}
+            assert motion[probe_id].keys() == expected
+            ids = set(motion[probe_id].values())
+            assert len(ids) == len(expected) and all(len(value) == 64 and len(bytes.fromhex(value)) == 32 for value in ids)
         assert ref(root / author["path"]) == author and ref(portable) == exported
         results[name] = {"report": ref(report_file), "glb": exported, "probes": specification, "metrics": report["metrics"],
                          "blenderVersion": report["blenderVersion"]}
@@ -190,6 +374,93 @@ def native(blender, evidence_parent):
         run(script, name + "-bake", "--job", job("bake", name + "-bake", original, curves=curve))
         portable = root / (name + "-bake") / "performance.glb"
         inspect_contact(name, portable, original, curve, probe_spec)
+
+    def seam_plan(candidate, nodes):
+        spec = probe_spec(candidate, nodes)
+        seal = spec["probes"][0]
+        probes = []
+        for index in range(21):
+            name = "seal-" + str(index)
+            probes.append(dict(seal, id=name, second=dict(seal["second"], triangle=index,
+                               vertices=[index*3+j for j in range(3)])))
+        spec["probes"] = probes
+        spec["windows"] = [{"id": "closure", "startTick": "0", "endTick": "48000", "stepTicks": "24000",
+                            "probes": [probe["id"] for probe in probes]}]
+        return spec
+
+    closure_glb = root / "closure-bake/performance.glb"
+    closure_curve = ref(root / "closure-curves.json")
+    split = contact_variant(closure_glb, root / "dormant-seams")
+    active = json.loads((root / closure_curve["path"]).read_bytes())
+    active["channels"] = [channel for channel in active["channels"] if channel["id"] == "lip.seal"]
+    inspect_contact("dormant-seams", split, original, ref(new_json("bound-seal-only.json", active)), seam_plan)
+    metrics = results["dormant-seams"]["metrics"]
+    static = [metrics["motionPoints"]["seal-" + str(i)]["second"] for i in range(21)]
+    sampled = [metrics["sampledPoints"]["seal-" + str(i)]["second"] for i in range(21)]
+    assert len(set(static)) == 21 and len(set(sampled[:20])) == 1 and sampled[-1] != sampled[0]
+    gaps = {i: [r["value"] for r in metrics["observations"] if r["probe"] == "seal-" + str(i)] for i in range(21)}
+    assert len(gaps[0]) == 3 and all(gaps[i] == gaps[0] for i in range(20))
+    assert gaps[0][0] > .02 and gaps[0][1] < .001 and gaps[0][2] > .02 and gaps[20][1] > .004
+    def node_plan(candidate, nodes):
+        spec = seam_plan(candidate, nodes)
+        seal = probe_spec(candidate, nodes)["probes"][0]
+        for index, probe in enumerate(spec["probes"]):
+            name = "UpperLip" if index == 0 else "LipCorner" + str(index)
+            probe["first"] = dict(seal["first"], mesh={"node": nodes[name], "name": name})
+            probe["second"] = seal["second"]
+        return spec
+
+    separate = contact_variant(closure_glb, root / "node-seams", separate_nodes=True)
+    inspect_contact("node-seams", separate, original, closure_curve, node_plan)
+    across = results["node-seams"]["metrics"]
+    traces = [across["sampledPoints"]["seal-" + str(i)]["first"] for i in range(21)]
+    assert len(set(traces[:20])) == 1 and traces[-1] != traces[0]
+    gaps = [[r["value"] for r in across["observations"] if r["probe"] == "seal-" + str(i)] for i in range(21)]
+    assert all(values == gaps[0] for values in gaps[:20]) and gaps[0][0] > .02 and gaps[0][1] < .001 and gaps[20][1] > .004
+
+    # Re-time the stock exported weights on a valid long master timeline. The final moving keys
+    # are three ticks apart, requiring the stock importer to stretch the diagnostic frame clock.
+    document, raw = read_glb(closure_glb)
+    binary = bytearray(raw)
+    ticks = [0, 23700, 23800, 24200, 9600000, 9600003]
+    curve = curves(1, 0)
+    curve["clock"] = {**CLOCK, "length": str(ticks[-1])}
+    for channel in curve["channels"]:
+        for key, sample in zip(channel["keys"], ticks, strict=True):
+            key["tick"] = str(sample)
+    curve["channels"][0]["keys"][-1]["value"] = 1
+    sampler = document["animations"][0]["samplers"][0]
+    times = document["accessors"][sampler["input"]]
+    offset = document["bufferViews"][times["bufferView"]]["byteOffset"] + times.get("byteOffset", 0)
+    struct.pack_into("<6f", binary, offset, *(tick / CLOCK["rate"] for tick in ticks))
+    times["max"] = [struct.unpack_from("<f", binary, offset + 20)[0]]
+    output = document["accessors"][sampler["output"]]
+    offset = document["bufferViews"][output["bufferView"]]["byteOffset"] + output.get("byteOffset", 0)
+    assert output["type"] == "SCALAR" and output["count"] == 12
+    struct.pack_into("<f", binary, offset + 4 * 10, 1)
+    folder = root / "adaptive-clock"
+    folder.mkdir()
+    portable = folder / "performance.glb"
+    write_glb(portable, document, binary)
+    binding = json.loads(closure_glb.with_name("bindings.json").read_bytes())
+    binding.update(clock=curve["clock"], durationSeconds=ticks[-1] / CLOCK["rate"])
+    portable.with_name("bindings.json").write_text(json.dumps(binding), encoding="utf-8")
+
+    def adaptive_plan(candidate, nodes):
+        spec = probe_spec(candidate, nodes)
+        return dict(spec, clock=curve["clock"], probes=spec["probes"][:1], windows=[{
+            "id": "late-closure", "startTick": str(ticks[-2]), "endTick": str(ticks[-1]), "stepTicks": "3", "probes": ["seal"]}])
+
+    inspect_contact("adaptive-clock", portable, original, ref(new_json("adaptive-curves.json", curve)), adaptive_plan)
+    metrics = results["adaptive-clock"]["metrics"]
+    from performance import diagnostic_samplers, diagnostic_rate
+    samplers = diagnostic_samplers(document, binary, document["animations"][0])
+    assert diagnostic_rate(samplers, 24, 32767, 1_048_574) == 256 and metrics["frames"] == 2
+    assert [r["passed"] for r in metrics["observations"]] == [False, True]
+    rest = contact_variant(closure_glb, root / "body-rest", body=True)
+    inspect_contact("body-rest", rest, original, closure_curve, probe_spec)
+    peak = [row for row in results["body-rest"]["metrics"]["observations"] if row["probe"] == "seal"]
+    assert peak and all(not row["passed"] and abs(row["value"] - .0625) < .001 for row in peak), peak
 
     success, lost, inside = (results[name]["metrics"] for name in ("closure", "lost-contact", "penetration"))
     assert success["passed"] and success["frames"] == 5 and success["failureCount"] == 0, success
@@ -209,6 +480,58 @@ def native(blender, evidence_parent):
     run(script, "labiodental-bake", "--job", job("bake", "labiodental-bake", lip_tooth_original, curves=lip_tooth_curve))
     lip_tooth_portable = root / "labiodental-bake" / "performance.glb"
     inspect_contact("labiodental-contact", lip_tooth_portable, lip_tooth_original, lip_tooth_curve, lip_tooth_spec)
+    def centroid_plan(candidate, nodes):
+        spec = lip_tooth_spec(candidate, nodes)
+        source = spec["probes"][0]
+        probes = [dict(source, id="centroid-" + str(i), first=dict(source["first"], triangle=i,
+                       vertices=[3*i+j for j in range(3)], weights=[1/3]*3)) for i in range(20)]
+        return dict(spec, probes=probes, windows=[{"id": "together", "startTick": "0", "endTick": "24000",
+                          "stepTicks": "24000", "probes": [p["id"] for p in probes]}])
+
+    centroids = contact_variant(lip_tooth_portable, root / "centroid-seams", centroid_seams=True)
+    inspect_contact("centroid-seams", centroids, lip_tooth_original, lip_tooth_curve, centroid_plan)
+    metrics = results["centroid-seams"]["metrics"]
+    traces = metrics["sampledPoints"]
+    assert len(traces) == 20 and len({(v["first"], v["second"]) for v in traces.values()}) == 1
+    assert [r["passed"] for r in metrics["observations"]] == [False]*20 + [True]*20
+
+    def far_plan(candidate, nodes):
+        spec = lip_tooth_spec(candidate, nodes)
+        source = spec["probes"][0]
+        probes = [dict(source, id=name.lower() + suffix, first=dict(source["first"], weights=[1, 0, 0]),
+                       teeth={"name": name, "node": nodes[name]}, maximumGap=band)
+                  for name in ("UpperTooth", "OtherTooth") for suffix, band in [("-wide", .001), ("-narrow", .0005)]]
+        return dict(spec, probes=probes, windows=[{"id": "gap", "startTick": "0", "endTick": "0",
+                          "stepTicks": "1", "probes": [p["id"] for p in probes]}])
+
+    distant = contact_variant(lip_tooth_portable, root / "far-teeth", far_teeth=True)
+    inspect_contact("far-teeth", distant, lip_tooth_original, lip_tooth_curve, far_plan)
+    metrics = results["far-teeth"]["metrics"]
+    measured = metrics["observations"]
+    assert len(measured) == 4 and all(abs(r["value"] - 2**-9 / math.sqrt(5)) < 1e-12 for r in measured), measured
+    assert all(r["passed"] == r["probe"].endswith("-wide") for r in measured)
+    endpoints = metrics["sampledPoints"]
+    assert len({v["first"] for v in endpoints.values()}) == 1 and len({v["second"] for v in endpoints.values()}) == 2
+
+    def tooth_plan(candidate, nodes):
+        spec = lip_tooth_spec(candidate, nodes)
+        base = spec["probes"][0]
+        probes = []
+        for index in range(22):
+            name = "UpperTooth" if index == 0 else "ToothCopy" + str(index)
+            probes.append(dict(base, id="touch-" + str(index), teeth={"node": nodes[name], "name": name}))
+        return dict(spec, probes=probes, windows=[{"id": "touch", "startTick": "0", "endTick": "24000",
+                         "stepTicks": "24000", "probes": [p["id"] for p in probes]}])
+
+    copies = contact_variant(lip_tooth_portable, root / "tooth-nodes", tooth_nodes=True)
+    inspect_contact("tooth-nodes", copies, lip_tooth_original, lip_tooth_curve, tooth_plan)
+    measured = results["tooth-nodes"]["metrics"]
+    contacts = [measured["sampledPoints"]["touch-" + str(i)] for i in range(22)]
+    assert len({row["first"] for row in contacts}) == 1 and len({row["second"] for row in contacts[:20]}) == 1
+    assert len({row["second"] for row in contacts}) == 3
+    gaps = [[row["value"] for row in measured["observations"] if row["probe"] == "touch-" + str(i)] for i in range(22)]
+    assert all(pair == gaps[0] for pair in gaps[:20]) and gaps[0][0] > .02 and abs(gaps[0][-1]) < .0001
+    assert all(abs(a - b) < .00001 for a, b in zip(gaps[20], gaps[21])) and gaps[20][-1] > .02
     inspect_contact("labiodental-timing", lip_tooth_portable, lip_tooth_original, lip_tooth_curve,
                     lambda candidate, nodes: lip_tooth_spec(candidate, nodes, search=True, compare_seal=True))
     inspect_contact("labiodental-air-gap", root / "closure-bake" / "performance.glb", original,

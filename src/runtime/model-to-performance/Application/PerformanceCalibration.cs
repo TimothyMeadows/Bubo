@@ -34,13 +34,17 @@ public sealed partial class PerformanceService
         var blend = ReadArtifact(report, "blend", attempt + "/bake/performance.blend");
         var diagnosticGlb = ReadArtifact(report, "glb", attempt + "/bake/performance.glb");
         var bindings = ReadArtifact(report, "bindings", attempt + "/bake/bindings.json");
+        var geometry = ReadMorphGeometry(report, attempt, compiled.Curves);
         _ = ReadBindings(bindings, compiled.Curves, null);
-        await RunBlender(rig.Value.Blender, attempt, "verify", diagnosticGlb, cancellation, curves, bindings);
-        var verification = ReadVerification(attempt + "/verify/verification.json", diagnosticGlb, bindings, curves).Identity;
+        await RunBlender(rig.Value.Blender, attempt, "verify", diagnosticGlb, cancellation, curves, bindings, morphGeometry: geometry,
+            geometrySource: geometry is null ? null : source);
+        var verification = ReadVerification(attempt + "/verify/verification.json", diagnosticGlb, bindings, curves, geometry, source).Identity;
         _ = ReadFile(curves.Path, curves);
         _ = ReadFile(blend.Path, blend);
         _ = ReadFile(diagnosticGlb.Path, diagnosticGlb);
         _ = ReadFile(bindings.Path, bindings);
+        if (geometry is not null)
+            _ = ReadFile(geometry.Path, geometry);
         CheckFresh(inputs, cancellation);
         if (ReadPreparedRig(manifestRef, manifest, inputs.Rig).Identity != rig.Identity)
             throw new InvalidOperationException("The prepared rig changed during calibration.");

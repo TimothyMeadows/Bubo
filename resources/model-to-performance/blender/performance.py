@@ -33,6 +33,8 @@ morph = audited_helper("model-to-animation/blender/morph.py", "_bubo_performance
 glb = audited_helper("model-to-performance/blender/performance_glb.py", "_bubo_performance_glb")
 contact_qa = audited_helper("model-to-performance/blender/contact_qa.py", "_bubo_performance_contact_qa")
 rig_preparation = audited_helper("model-to-performance/blender/rig_preparation.py", "_bubo_performance_rig_preparation")
+morph_geometry = audited_helper("model-to-performance/blender/morph_geometry.py", "_bubo_performance_morph_geometry")
+scene_geometry = audited_helper("model-to-performance/blender/morph_scene_geometry.py", "_bubo_performance_morph_scene_geometry")
 require = glb.require
 CLIP = glb.CLIP
 
@@ -266,7 +268,7 @@ def preflight_actor(path):
     with path.open("rb") as source:
         header = source.read(12)
         require(re.fullmatch(rb"BLENDER-v[0-9]{3}", header) and 280 <= int(header[9:]) <= 405,
-                "Performance needs an uncompressed little-endian 64-bit Blender 2.80–4.5 working copy")
+                "Performance needs an uncompressed little-endian 64-bit Blender 2.80â€“4.5 working copy")
         found_dna = False
         for _ in range(2_000_000):
             raw = source.read(block.size)
@@ -318,7 +320,7 @@ def admitted_scene():
     return {"name": bpy.context.scene.name, "nodes": sorted(names)}
 
 
-def run_export(path, clips):
+def run_export(path, clips, *, correspondence=False):
     import bpy
     require(not path.exists(), "Export cannot replace an existing output")
     for action in list(bpy.data.actions):
@@ -333,7 +335,7 @@ def run_export(path, clips):
         result = bpy.ops.export_scene.gltf(filepath=str(path), export_format="GLB", export_yup=True,
                                            use_active_scene=True, export_animations=True, export_animation_mode="ACTIONS",
                                            export_anim_single_armature=False, export_force_sampling=False,
-                                           export_frame_range=False, export_morph=True)
+                                           export_frame_range=False, export_morph=True, export_attributes=correspondence)
     finally:
         scene.render.fps_base = fps_base
     require("FINISHED" in result and path.is_file(), "Blender failed to export the actual animation")
@@ -745,9 +747,9 @@ def main():
     if mode == "bake":
         fields(job, (*base, "curves"), ("bodyClip",))
     elif mode == "verify":
-        fields(job, (*base, "curves", "authored"))
+        fields(job, (*base, "curves", "authored"), ("morphGeometry", "geometrySource"))
     elif mode == "contact-qa":
-        fields(job, (*base, "curves", "authored", "probes"))
+        fields(job, (*base, "curves", "authored", "probes"), ("morphGeometry",))
     elif mode == "prepare-rig-copy":
         fields(job, (*base, "rigPreparation"))
     elif mode == "verify-rig-copy":
@@ -781,25 +783,78 @@ def main():
         require(packet.get("schemaVersion") == "bubo-performance-blender-bindings/v1",
                 "Performance binding packet has the wrong schema")
         plan = None
+        geometry = None
+        source_geometry = None
+        scene_source = None
+        if mode == "verify" and any(channel["target"]["kind"] == "shapeKeyWeight" for channel in curves["channels"]):
+            require("morphGeometry" in job and "geometrySource" in job,
+                    "Fresh shape verification requires the exact editable source and private morph geometry evidence")
+            geometry = document(file_ref(root, job["morphGeometry"]))
+            geometry_source = job["geometrySource"]
+            require(geometry.get("source") == geometry_source and geometry.get("rigFingerprint") == curves["rigFingerprint"],
+                    "Morph geometry proof is for a different editable source or rig")
+            require(isinstance(geometry.get("correspondence"), str) and geometry["correspondence"],
+                    "Fresh morph verification requires the retained split-vertex correspondence")
+            load_actor(file_ref(root, geometry_source), geometry_source["sha256"], output)
+            require(inspect_scene()["rigFingerprint"] == curves["rigFingerprint"],
+                    "Fresh morph verification source differs from the calibrated rig")
+            objects = current_objects()
+            tracked_meshes = []
+            source_geometry = morph_geometry.capture_source(objects, curves, tracked_meshes)
+            scene_source = scene_geometry.capture(objects, tracked_meshes, morph_geometry)
+            input_refs.extend((job["morphGeometry"], geometry_source))
+        elif mode == "verify":
+            require("morphGeometry" not in job and "geometrySource" not in job, "Unexpected private morph geometry input")
+        contact_geometry = None
         if mode == "contact-qa":
             spec = document(file_ref(root, job["probes"]))
             plan = contact_qa.parse(spec, job["input"], curves["clock"])
             input_refs.append(job["probes"])
+            if "morphGeometry" in job:
+                contact_geometry = document(file_ref(root, job["morphGeometry"]))
+                require(contact_geometry.get("rigFingerprint") == curves["rigFingerprint"],
+                        "Contact geometry proof is for a different calibrated rig")
+                input_refs.append(job["morphGeometry"])
         with TemporaryDirectory(prefix="reimport-actor-", dir=output) as temp:
             snapshot = Path(temp) / "actor.glb"
             copy_admitted(source, snapshot, job["input"]["sha256"], glb.MAX_GLB)
             gltf, binary = glb.read_glb(snapshot)
             check_packed_morph_budget(gltf, glb.animation(gltf, CLIP))
             metrics = glb.verify(gltf, binary, curves, packet)
+            if geometry is not None:
+                morph_geometry.require_evidence(gltf, binary, packet, geometry)
+                require(geometry.get("nodeRows") == contact_qa.node_row_counts(gltf, morph_geometry.MAX_ROWS),
+                        "The fresh import row layout differs from the baked geometry")
+                _, source_ids = scene_geometry.check_scene(gltf, binary, scene_source, morph_geometry, geometry["correspondence"])
+                activity = morph_geometry.delivered_activity(gltf, binary, packet, curves, glb, scene_geometry)
+                fresh_surfaces, source_error, fresh_motion = morph_geometry.check_surface(gltf, binary, packet, source_geometry,
+                                                                                          activity=activity, correspondence=source_ids)
+                require(fresh_surfaces == geometry["surfaces"] and fresh_motion == geometry["animatedTargets"],
+                        "Fresh source comparison differs from the baked surface or delivered animation activity")
             importer = import_actor(snapshot, gltf, binary)
             if plan is None:
                 metrics["reimport"] = check_reimport(curves, gltf, binary, packet, importer)
+                if geometry is not None:
+                    metrics["morphGeometry"] = {**scene_geometry.check_imported(gltf, binary, packet, curves, importer, geometry,
+                                                                              morph_geometry, glb),
+                                                "maxSourcePositionErrorMeters": source_error}
+                    observed = scene_geometry.check_native_motion(gltf, activity, CLIP, morph_geometry, importer,
+                                                                  geometry["sampledMotion"])
+                    metrics["morphGeometry"].update(scene_geometry.compare_native_motion(geometry.get("sampledMotion"), observed))
             else:
-                metrics = contact_qa.evaluate(gltf, importer, plan, curves["clock"])
+                source_rows = None
+                if contact_geometry is not None:
+                    morph_geometry.require_evidence(gltf, binary, packet, contact_geometry)
+                    source_rows = contact_qa.source_rows(gltf, contact_geometry["correspondence"], morph_geometry.MAX_ROWS,
+                                                         contact_geometry["nodeRows"])
+                metrics = contact_qa.evaluate(gltf, importer, plan, curves["clock"], source_rows, scene_geometry.face_playback)
         report = {"freshImport": True, "glb": job["input"], "bindings": job["authored"], "curves": job["curves"],
                   "metrics": metrics, "blenderVersion": bpy.app.version_string}
         if plan is None:
             report["schemaVersion"] = "bubo-performance-blender-verification/v1"
+            if geometry is not None:
+                report["morphGeometry"] = job["morphGeometry"]
+                report["geometrySource"] = job["geometrySource"]
             result = output / "verification.json"
         else:
             report.update(schemaVersion="bubo-performance-contact-qa/v1", probes=job["probes"], clip=CLIP,
@@ -836,18 +891,40 @@ def main():
                 clips.append(job["bodyClip"])
                 del base, payload
                 load_actor(source, job["input"]["sha256"], output)
+            tracked_meshes = []
+            objects = current_objects()
+            source_geometry = morph_geometry.capture_source(objects, curves, tracked_meshes)
+            scene_source = scene_geometry.capture(objects, tracked_meshes, morph_geometry) if tracked_meshes else None
             mappings = write_face_actions(curves, fps, body_targets, shapes)
             editable = output / "performance.blend"
             require("FINISHED" in bpy.ops.wm.save_as_mainfile(filepath=str(editable), copy=True),
                     "Failed to write editable performance")
-            exported = output / "native-export.glb"
-            run_export(exported, clips)
-            gltf, binary = glb.read_glb(exported)
+            morph_geometry.tag(tracked_meshes)
+            with TemporaryDirectory(prefix="export-actor-", dir=output) as temp:
+                exported = Path(temp) / "native-export.glb"
+                run_export(exported, clips, correspondence=bool(tracked_meshes))
+                gltf, binary = glb.read_glb(exported)
             check_packed_morph_budget(gltf, glb.animation(gltf, CLIP))
             packet = {"schemaVersion": "bubo-performance-blender-bindings/v1", "rigFingerprint": identity["rigFingerprint"],
                       "clip": CLIP, "clock": curves["clock"], "durationSeconds": int(curves["clock"]["length"]) / curves["clock"]["rate"],
                       "frameRate": frame_rate, "scene": scene_inventory, "channels": bind_glb(gltf, mappings), **prior}
             metrics = glb.verify(gltf, binary, curves, packet)
+            geometry_ref = {}
+            if tracked_meshes:
+                correspondence, source_ids = scene_geometry.check_scene(gltf, binary, scene_source, morph_geometry)
+                activity = morph_geometry.delivered_activity(gltf, binary, packet, curves, glb, scene_geometry)
+                surfaces, error, animated = morph_geometry.check_surface(gltf, binary, packet, source_geometry,
+                                                                         activity=activity, correspondence=source_ids)
+                sampled = scene_geometry.check_native_motion(gltf, activity, CLIP, morph_geometry)
+                evidence = {"schemaVersion": morph_geometry.SCHEMA, "rigFingerprint": identity["rigFingerprint"],
+                            "source": job["input"], "surfaces": surfaces, "animatedTargets": animated,
+                            "correspondence": correspondence, "maxPositionErrorMeters": error, "sampledMotion": sampled,
+                            "nodeRows": contact_qa.node_row_counts(gltf, morph_geometry.MAX_ROWS)}
+                binary = morph_geometry.strip_diagnostic_attributes(gltf, binary)
+                morph_geometry.require_evidence(gltf, binary, packet, evidence)
+                geometry_path = output / "morph-geometry.json"
+                new_json(geometry_path, evidence)
+                geometry_ref["morphGeometry"] = relative_ref(root, geometry_path)
             portable = output / "performance.glb"
             glb.write_glb(portable, gltf, binary)
             bindings = output / "bindings.json"
@@ -855,7 +932,7 @@ def main():
             report = {"schemaVersion": "bubo-performance-blender-bake/v1", "input": job["input"],
                       "rigFingerprint": identity["rigFingerprint"], "metrics": metrics,
                       "blend": relative_ref(root, editable), "glb": relative_ref(root, portable),
-                      "bindings": relative_ref(root, bindings), "blenderVersion": bpy.app.version_string}
+                      "bindings": relative_ref(root, bindings), "blenderVersion": bpy.app.version_string, **geometry_ref}
             result = output / "report.json"
     for reference in input_refs:
         file_ref(root, reference)
