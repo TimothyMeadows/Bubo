@@ -517,13 +517,27 @@ def qualify(options):
     except FileNotFoundError as error:
         raise native.NotRun("A local apphost, selected authorization, provider artifact or fixture is missing: " +
                             str(error.filename)) from error
-    request, reference, context, context_ref = dispatch
-    speech, open_ref = opened["speech"], request["stream"]["open"]
-    before = guardian_inventory(root, context)
+    before = guardian_inventory(root, dispatch[2])
     envelope, measured, apphost_pid = execute(binary, root, dispatch, opened, rig, binding, events,
                                               options.terminal, seconds, before, guard)
-    data = native.check_envelope(envelope, "stream", dispatch)
     terminal = "closed" if options.terminal == "close" else "canceled"
+    try:
+        return verify_live_result(root, dispatch, opened, envelope, measured,
+                                  terminal=terminal, build=build, installation=installation, expectation_ref=expectation_ref,
+                                  guard=guard, before=before, apphost_pid=apphost_pid)
+    except native.QUALIFICATION_ERRORS as failure:
+        try:
+            cleanup = await_guardian_retirement(root, dispatch, apphost_pid, before, guard, time.monotonic() + RETIRE_SECONDS)
+        except native.QUALIFICATION_ERRORS as retirement:
+            cleanup = {"status": "unconfirmed", "reason": str(retirement)}
+        raise LiveRunFailure(failure, cleanup) from failure
+
+
+def verify_live_result(root, dispatch, opened, envelope, measured, *, terminal, build, installation,
+                       expectation_ref, guard, before, apphost_pid):
+    request, reference, context, context_ref = dispatch
+    speech, open_ref = opened["speech"], request["stream"]["open"]
+    data = native.check_envelope(envelope, "stream", dispatch)
     native.require(data.get("stage") == "inferred-session-ended" and data.get("profile") == PROFILE
                    and data.get("terminal") == terminal and data.get("ticket") == opened["ticket"]
                    and data.get("progress") == measured["progress"] and data.get("qualified") is False,
@@ -844,6 +858,36 @@ class Fixtures(unittest.TestCase):
             self.assertEqual(main([]), 1)
         self.assertEqual(json.loads(stdout.getvalue())["native"],
                          {"status": "failed", "reason": "Original protected pipe failure.", "cleanup": cleanup})
+
+    def test_post_exit_verification_failure_retains_exact_guardian_disposition(self):
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as directory:
+            root, (_, _, context, context_ref), folder, job = self.cleanup_fixture(directory)
+            folder.rmdir()
+            open_ref = {"path": "inputs/open.json", "sha256": "d" * 64}
+            request_ref = {"path": "inputs/request.json", "sha256": "e" * 64}
+            dispatch = ({"requestId": "fixture", "stream": {"open": open_ref}}, request_ref, context, context_ref)
+            opened = {"speech": {}}
+            admitted = (root / "bubo", root, dispatch, opened, {}, {}, {}, 1, "f" * 64, {}, {}, None)
+            retirement_path = folder / "result.json"
+
+            def returned(*args):
+                self.assertEqual(args[-2], set(), "the guardian receipt is newly allocated by this apphost")
+                folder.mkdir()
+                (folder / "job.json").write_text(json.dumps(job), encoding="utf-8")
+                retirement_path.write_text(json.dumps({"schemaVersion": job["schemaVersion"], "id": job["id"],
+                                                       "status": "succeeded", "nativeRetired": True}), encoding="utf-8")
+                # The processes exited cleanly but the apphost's envelope is not this request.
+                return {"schemaVersion": "bubo-execution-result/v1", "operation": "unrelated"}, {}, job["clientPid"]
+
+            with mock.patch.object(sys.modules[__name__], "admit", return_value=admitted), \
+                 mock.patch.object(sys.modules[__name__], "execute", side_effect=returned), redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main([]), 1)
+            _, retirement = native.document(root, retirement_path.relative_to(root).as_posix())
+            self.assertEqual(json.loads(stdout.getvalue())["native"], {
+                "status": "failed", "reason": "API 2 result does not bind the exact workflow, request and context.",
+                "cleanup": {"status": "retired", "guardian": retirement},
+            })
 
     def test_cancellation_requires_the_exact_retired_guardian_job(self):
         with tempfile.TemporaryDirectory() as directory:
