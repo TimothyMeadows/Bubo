@@ -45,7 +45,9 @@ if (modules) {
   const scene = new Scene(engine);
   scene.useRightHandedSystem = true;
   try {
-    const loadActor = () => ImportMeshAsync(new Uint8Array(fixtureGlb()), scene, {
+    const loadActor = () => ImportMeshAsync(new Uint8Array(fixtureGlb({
+      editDocument(data) { data.meshes[0].extras.targetNames[1] = 'JawShape'; }
+    })), scene, {
       pluginExtension: '.glb', pluginOptions: {gltf: {animationStartMode: GLTFLoaderAnimationStartMode.NONE}}
     });
     const sealed = {schemaVersion: 'hephaera-performance-package/v1', rigFingerprint: hash, clip: 'PerformanceFace', clock};
@@ -82,6 +84,48 @@ if (modules) {
     for (const mesh of meshes(first)) close(getTarget(mesh, 0).influence, 0.1);
     await facial.dispose();
     console.log('PASS: Babylon glTF importer, split morph targets and distinct actors in NullEngine (no renderer or device).');
+
+    const channels = bindings.channels.flatMap(row => [
+      {...row, id: 'left-wink'}, {...row, id: 'jaw-open', name: 'JawShape', targetIndex: 1, neutral: 0.3}
+    ]);
+    const options = {actor, sealed: {...sealed, channels: structuredClone(channels)}, bindings: {...bindings, channels},
+      rigFingerprint: hash, faceGroup, resolveNode, Quaternion, now: time};
+    const noResolve = () => assert.fail('Invalid profile reached the actor.');
+    for (const reducedChannels of [[], ['jaw-open', 'jaw-open'], ['unknown'], ['JawShape'], [null]]) {
+      assert.throws(() => bindBabylonPerformance({...options, reducedChannels, resolveNode: noResolve}), /Reduced channels/);
+    }
+    assert.throws(() => bindBabylonPerformance({...options, sealed, reducedChannels: ['jaw-open'],
+      resolveNode: noResolve}), /exact sealed/);
+    const expect = (wink, jaw) => {
+      for (const mesh of meshes(first)) {
+        close(getTarget(mesh, 0).influence, wink);
+        close(getTarget(mesh, 1).influence, jaw);
+      }
+    };
+    expect(0.1, 0.44);
+    for (const [reducedChannels, wink] of [[undefined, 0.9], [['jaw-open'], 0.1]]) {
+      now = 0;
+      const controller = bindBabylonPerformance({...options, reducedChannels});
+      if (reducedChannels) reducedChannels.length = 0;
+      await controller.prepare();
+      await controller.play();
+      now = 500;
+      controller.present();
+      expect(0.9, 0.8);
+      controller.present('reduced');
+      expect(wink, 0.8);
+      now = 600;
+      controller.present('culled');
+      expect(0.1, 0.3);
+      assert.equal(controller.inspect().tick, 14400);
+      now = 750;
+      controller.present();
+      expect(0.5, 0.55);
+      await controller.dispose();
+      expect(0.1, 0.3);
+    }
+    assert.deepEqual(options.bindings.channels, options.sealed.channels);
+    console.log('PASS: Babylon reduced detail selects both split jaw targets and preserves the absolute clock through culling.');
   } finally {
     scene.dispose();
     engine.dispose();
