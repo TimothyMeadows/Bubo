@@ -49,6 +49,39 @@ Use a self-contained, uncompressed, little-endian 64-bit `.blend` working copy i
 
 The master clock rate and exact tick length are explicit. Keys and audio intervals use decimal strings. Imported speech stays on its approved audio clock. In generated and hybrid modes speech owns articulation. Hybrid replaces capture articulation while eligible captured expression can be retimed with explicit anchors. Directed mode needs only authored keys. Captured mode takes an authorized normalized capture track. The `speech-animation`, `capture-retarget`, and `rig-authoring` grants bind the exact applicable input, task, purpose and expiry. The portable package carries only asset IDs, clock, target bindings and portable files. The work files and grant records remain outside it.
 
+### Author speech with timed visemes
+
+Select authored timed visemes when you already have exact sample cues and a reviewed semantic control table for the rig. Use the sample rate and playable length of the final decoded dialogue interval. Keep the cue sheet and the table with the private review evidence for the exact recording.
+
+```json
+{
+  "schemaVersion": "bubo-performance-timed-visemes/v1",
+  "clock": { "rate": 24000, "length": "96000" },
+  "neutral": { "jaw-open": 0, "lip-seal": 0.05 },
+  "visemes": { "rest": {}, "closed": { "lip-seal": 0.96 }, "open": { "jaw-open": 0.42 } },
+  "cues": [
+    { "sample": "12800", "viseme": "rest" },
+    { "sample": "13200", "viseme": "closed" },
+    { "sample": "13700", "viseme": "closed" },
+    { "sample": "14400", "viseme": "open" },
+    { "sample": "19200", "viseme": "rest" }
+  ]
+}
+```
+
+Pass the reviewed JSON on standard input to the audited authoring tool. Run the example from the Bubo root with a fresh output filename.
+
+```bash
+(set -o noclobber; python3 -I -B resources/model-to-performance/authoring/timed_visemes.py \
+  < timed-visemes.json > authored-speech.track.json)
+```
+
+Each cue specifies a complete pose at its exact sample. Controls omitted by that pose take the supplied neutral. Add matching consecutive poses to hold an expression and explicit neutral samples to delimit attack and release. The track has linear interpolation and neutral endpoints at sample zero and the playable end unless a cue explicitly sets either endpoint. All positions are relative to the playable interval. Use deliberately selected onset samples, including anticipatory closures where appropriate.
+
+Register the output as an imported `speech` track with `speech-animation` authorization. In Hephaera, bind its SHA-256 and the approved recording and playable interval in the imported-speech ancestry record, with independent evidence for the table, cues and listening checks. The compiler reads only the cue sheet. It performs no inference or audio alignment and grants no input, review or distribution authority. Use the usual package contact and timing checks on the exported result.
+
+The CPU composition fixture uses a synthetic scope for its own test data. To qualify your recording, use the [host walkthrough for authored timed visemes](https://github.com/TimothyMeadows/Hephaera/blob/main/docs/MODEL_TO_PERFORMANCE.md#author-speech-with-timed-visemes) with the existing current dialogue-use grant, track-use grant and independent imported-speech review for the exact selected files.
+
 ### Calibrated expression over replacement speech
 
 When your host supports Bubo's `performance.schemaVersions.recipeExpressionResidual` capability, select `bubo-performance-recipe/v2` for a generated or hybrid clip and add `expressionResidual` to the recipe. Existing v1 recipes and portable packages keep their original wire contracts.

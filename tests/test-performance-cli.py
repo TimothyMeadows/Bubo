@@ -227,6 +227,7 @@ def main():
                rigReview=track, expected="Blender performance profile permits at most 600 seconds")
         assert not (project / "stage").exists(), "An oversized CPU-only recipe must not start a Blender attempt."
         print("PASS: protected performance CLI, immutable directed composition, and revision identity.")
+        timed_viseme_fixture(project, clock, version + "-visemes", admit, save, ref, invoke, validator)
         residual_fixture(project, version + "-residual", "c" * 64, admit, save, invoke, validator=validator)
         expanded_morph_preflight(project, version + "-expanded", cli, admit, save, invoke)
 
@@ -234,6 +235,39 @@ def main():
             native_fixture(options.blender.resolve(), project, context, references, admit, save, ref, invoke)
         else:
             print("NOT RUN: protected Blender 4.5 production path requires --blender with an exact local executable.")
+
+
+def timed_viseme_fixture(project, clock, output, admit, save, ref, invoke, validator):
+    rig = admit(save("inputs/viseme-rig.json", {
+        "schemaVersion": "bubo-face-rig/v1", "rigFingerprint": "c" * 64,
+        "channels": [{"id": "lip-seal", "region": "articulation", "neutral": 0, "minimum": 0, "maximum": 1,
+                      "target": {"kind": "shapeKeyWeight", "object": "Face", "name": "LipSeal"}}]}))
+    source = {"schemaVersion": "bubo-performance-timed-visemes/v1", "clock": clock,
+              "neutral": {"lip-seal": 0}, "visemes": {"rest": {}, "closed": {"lip-seal": 1}},
+              "cues": [{"sample": "6000", "viseme": "rest"}, {"sample": "6001", "viseme": "closed"},
+                       {"sample": "6002", "viseme": "rest"}]}
+    if validator is not None:
+        validator.validate(source)
+    tool = ROOT / "resources/model-to-performance/authoring/timed_visemes.py"
+    result = subprocess.run([sys.executable, "-I", "-B", str(tool)], input=json.dumps(source).encode(),
+                            capture_output=True, timeout=15, check=True)
+    path = "inputs/viseme-speech.json"
+    (project / path).write_bytes(result.stdout)
+    speech = admit(ref(path))
+    # Test-only scope for synthetic controls. Real recorded speech is checked in the receiving host.
+    grant = admit(save("inputs/viseme-grant.json", {
+        "schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture",
+        "purpose": "model-to-performance", "scope": "speech-animation", "source": speech,
+        "authorized": True, "expiresAt": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()}), "rights")
+    recipe = admit(save("inputs/viseme-recipe.json", {
+        "schemaVersion": "bubo-performance-recipe/v1", "mode": "generated", "rig": rig, "clock": clock,
+        "frameRate": {"numerator": 60, "denominator": 1}, "sources": [{"track": speech, "authorization": grant}]}))
+    manifest = admit(invoke("init", recipe=recipe, output=output)["manifest"])
+    composed = invoke("compose", manifest=manifest)
+    track = json.loads((project / composed["curves"]["path"]).read_bytes())["channels"][0]
+    assert track["id"] == "lip-seal" and {"tick": "6001", "value": 1} in track["keys"], track
+    assert track["keys"][-1] == {"tick": clock["length"], "value": 0}, track
+    print("PASS: synthetic timed-viseme fixture enters protected composition and retains a subframe closure.")
 
 
 def gnm_producer_admission(project, context, policy, clock, admit, save, invoke):
