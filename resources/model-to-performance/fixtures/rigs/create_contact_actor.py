@@ -16,7 +16,7 @@ def mesh(name, vertices, faces):
     return actor
 
 
-def create(destination, tooth_case):
+def create(destination, tooth_case, labiodental=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.scene.render.fps = 30
     bpy.context.scene.render.fps_base = 1.001
@@ -24,7 +24,10 @@ def create(destination, tooth_case):
     mesh("UpperLip", [(x, y, .025) for x, y, _ in lip], [(0, 1, 2)])
     lower = mesh("LowerLip", lip, [(0, 1, 2)])
     lower.shape_key_add(name="Basis")
-    for name, offset in [("Seal", .025), ("Intrude", .015)]:
+    shapes = [("Seal", .025), ("Intrude", .015)]
+    if labiodental:
+        shapes.append(("Labiodental", .030))
+    for name, offset in shapes:
         shape = lower.shape_key_add(name=name)
         for point in shape.data:
             point.co.z += offset
@@ -55,5 +58,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--tooth-case", choices=("closed", "flat", "crossing", "coplanar"), default="closed")
+    parser.add_argument("--labiodental", action="store_true")
     arguments = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    create(arguments.output, arguments.tooth_case)
+    create(arguments.output, arguments.tooth_case, arguments.labiodental)

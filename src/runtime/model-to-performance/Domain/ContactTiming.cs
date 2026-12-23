@@ -3,9 +3,16 @@ namespace Bubo.Performance.Domain;
 public sealed record VisualContactEvent(string Id, string Window, string Probe, string Transition,
     Tick EarliestTick, Tick LatestTick);
 
-public sealed record LipContactWindow(string Id, string Probe, string PhysicalPair, Tick Start, Tick End, Tick Step, double MaximumGap);
+public sealed record LipContactWindow(string Id, string Probe, string PhysicalPair, Tick Start, Tick End, Tick Step, double MaximumGap)
+{
+    public string Kind { get; init; } = ContactTiming.LipContactKind;
+    public double MinimumGap { get; init; }
+}
 
-public sealed record LipContactSample(string Window, string Probe, Tick Tick, double Gap, double MaximumGap, bool Contact);
+public sealed record LipContactSample(string Window, string Probe, Tick Tick, double Gap, double MaximumGap, bool Contact)
+{
+    public double MinimumGap { get; init; }
+}
 
 public sealed record MeasuredContactTransition(Tick BeforeTick, Tick AfterTick);
 
@@ -22,6 +29,8 @@ public sealed record ContactTimingReport(int AnnotatedEvents, int MatchedEvents,
 
 public static class ContactTiming
 {
+    public const string LipContactKind = "lip-contact";
+    public const string LipToothContactKind = "lip-tooth-contact";
     public const int MaximumEvents = 48;
     public const int MaximumMeasurements = 1024;
     public const int MaximumTicksPerWindow = 240;
@@ -29,6 +38,14 @@ public static class ContactTiming
     public const int P95MinimumEvents = 20;
     public const int MedianLimitMs = 40;
     public const int P95LimitMs = 80;
+
+    public static bool IsValidContactBand(string kind, double minimum, double maximum) =>
+        double.IsFinite(maximum) && maximum is >= 0 and <= 10 && (kind switch
+        {
+            LipContactKind => minimum == 0,
+            LipToothContactKind => double.IsFinite(minimum) && minimum is >= -.01 and <= 0,
+            _ => false
+        });
 
     public static ContactTimingReport Score(Clock clock, IReadOnlyList<VisualContactEvent> events,
         IReadOnlyList<LipContactWindow> windows, IReadOnlyList<LipContactSample> measurements)
@@ -44,17 +61,21 @@ public static class ContactTiming
             if (window is null || string.IsNullOrEmpty(window.Id) || string.IsNullOrEmpty(window.Probe) || !Mixer.IsDigest(window.PhysicalPair)
                 || window.Start.Value < 0 || window.End.Value <= window.Start.Value || window.End.Value > clock.Length.Value
                 || window.Step.Value < 1 || window.Step.Value > clock.Length.Value
-                || !double.IsFinite(window.MaximumGap) || window.MaximumGap is < 0 or > 10
+                || !IsValidContactBand(window.Kind, window.MinimumGap, window.MaximumGap)
                 || !indexedWindows.TryAdd((window.Id, window.Probe), window))
-                throw new InvalidOperationException("Invalid or duplicate lip-contact timing window.");
+                throw new InvalidOperationException("Invalid or duplicate contact timing window.");
         }
         var sampleGroups = new Dictionary<(string Window, string Probe), List<LipContactSample>>();
         foreach (var sample in measurements)
         {
             if (sample is null || !indexedWindows.TryGetValue((sample.Window, sample.Probe), out var window)
-                || sample.MaximumGap != window.MaximumGap || !double.IsFinite(sample.Gap) || sample.Gap < 0
-                || sample.Contact != (sample.Gap <= window.MaximumGap))
-                throw new InvalidOperationException("A timing sample differs from its calibrated lip-contact threshold or observation scope.");
+                || sample.MinimumGap != window.MinimumGap || sample.MaximumGap != window.MaximumGap || !double.IsFinite(sample.Gap)
+                || sample.Contact != (sample.Gap >= window.MinimumGap && sample.Gap <= window.MaximumGap))
+                throw new InvalidOperationException("A timing sample differs from its calibrated contact band or observation scope.");
+            if (sample.Gap < window.MinimumGap)
+                throw new InvalidOperationException(window.Kind == LipToothContactKind
+                    ? "The selected lip-tooth timing window contains penetration below its calibrated minimum clearance."
+                    : "A timing sample differs from its calibrated lip-contact threshold or observation scope.");
             if (!sampleGroups.TryGetValue((sample.Window, sample.Probe), out var group))
                 sampleGroups.Add((sample.Window, sample.Probe), group = []);
             group.Add(sample);

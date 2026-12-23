@@ -33,9 +33,9 @@ public sealed partial class PerformanceService
         var (glb, bindings) = ContactArtifacts(baked.Value);
         var clock = JsonNode.Parse(PerformanceJson.Encode(curves.Clock));
         var probes = Registered<JsonObject>(selection.Probes, "input", 1_048_576);
-        CheckContactProbes(probes, glb, clock);
+        var lipToothSchedule = CheckContactProbes(probes, glb, clock, curves.Clock.Length);
         var report = Registered<JsonObject>(selection.Report, "input", 2_097_152);
-        var (observations, _, _) = CheckContactReport(report, selection.Probes, glb, bindings, baked.Value.Curves, clock);
+        var (observations, _, _) = CheckContactReport(report, selection.Probes, glb, bindings, baked.Value.Curves, clock, lipToothSchedule);
         var windows = TimingWindows(probes, annotations.Events);
         var frames = report["metrics"]?["frames"]?.GetValue<int>() ?? 0;
         var samples = TimingSamples(observations, windows, curves.Clock, frames);
@@ -86,15 +86,50 @@ public sealed partial class PerformanceService
         return selected.Select(key =>
         {
             if (key.Window is null || key.Probe is null || !windows.TryGetValue(key.Window, out var window)
-                || !probes.TryGetValue(key.Probe, out var probe) || Text(probe, "kind") != "lip-contact"
+                || !probes.TryGetValue(key.Probe, out var probe)
                 || window["probes"] is not JsonArray windowProbes || windowProbes.Count is < 1 or > 32
-                || !windowProbes.Any(item => item?.GetValue<string>() == key.Probe)
-                || probe["maximumGap"] is not JsonValue gap || !gap.TryGetValue<double>(out var maximumGap))
-                throw new InvalidOperationException("A timing event requires an admitted lip-contact probe inside its selected search window.");
-            return new LipContactWindow(key.Window, key.Probe, PhysicalContactPair(probe), ContactTick(window, "startTick"),
-                ContactTick(window, "endTick"), ContactTick(window, "stepTicks"), maximumGap);
+                || !windowProbes.Any(item => item?.GetValue<string>() == key.Probe))
+                throw new InvalidOperationException("A timing event requires an admitted contact probe inside its selected search window.");
+            var kind = Text(probe, "kind");
+            var (minimum, maximum, physicalPair) = kind switch
+            {
+                ContactTiming.LipContactKind => (0, ContactValue(probe, "maximumGap"), PhysicalContactPair(probe)),
+                ContactTiming.LipToothContactKind => ReadLipToothProbe(probe),
+                _ => throw new InvalidOperationException("Contact timing uses lip-contact or lip-tooth-contact probes.")
+            };
+            return new LipContactWindow(key.Window, key.Probe, physicalPair, ContactTick(window, "startTick"),
+                ContactTick(window, "endTick"), ContactTick(window, "stepTicks"), maximum)
+                { Kind = kind, MinimumGap = minimum };
         }).ToArray();
     }
+
+    static (double Minimum, double Maximum, string PhysicalPair) ReadLipToothProbe(JsonObject probe)
+    {
+        var minimum = ContactValue(probe, "minimumClearance");
+        var maximum = ContactValue(probe, "maximumGap");
+        if (probe.Count != 6 || !probe.ContainsKey("id") || !probe.ContainsKey("kind")
+            || probe["first"] is not JsonObject first || first.Count != 4
+            || first["triangle"]?.GetValue<int>() is not (>= 0 and < 200_000)
+            || !TryContactMesh(first["mesh"], out var lip) || !TryContactMesh(probe["teeth"], out var teeth) || lip == teeth
+            || !ContactTiming.IsValidContactBand(ContactTiming.LipToothContactKind, minimum, maximum))
+            throw new InvalidOperationException("Lip-tooth contact requires a calibrated point, a distinct tooth surface and a bounded signed contact band.");
+        // The sealed GLB already fixes the surface name and geometry for each exact node.
+        var physicalPair = PerformanceJson.Hash(PerformanceJson.Encode(new { point = PhysicalContactPoint(first), teeth }));
+        return (minimum, maximum, physicalPair);
+    }
+
+    static bool TryContactMesh(JsonNode? node, out int index)
+    {
+        index = -1;
+        return node is JsonObject { Count: 2 } mesh && mesh["node"] is JsonValue value
+            && value.TryGetValue(out index) && index is >= 0 and < 4096
+            && mesh["name"] is JsonValue label && label.TryGetValue<string>(out var name)
+            && name is { Length: >= 1 and <= 256 } && !name.Any(c => c < ' ');
+    }
+
+    static double ContactValue(JsonObject record, string field) =>
+        record[field] is JsonValue value && value.TryGetValue<double>(out var number) && double.IsFinite(number)
+            ? number : throw new InvalidOperationException("Contact evidence requires a finite number for " + field + ".");
 
     static string PhysicalContactPair(JsonObject probe)
     {
@@ -154,9 +189,9 @@ public sealed partial class PerformanceService
         return Math.ScaleB((double)significand, shift + subnormalExponent);
     }
 
-    static LipContactSample[] TimingSamples(JsonArray observations, IReadOnlyList<LipContactWindow> windows, Clock clock, int frames)
+    internal static LipContactSample[] TimingSamples(JsonArray observations, IReadOnlyList<LipContactWindow> windows, Clock clock, int frames)
     {
-        var selected = windows.Select(window => (window.Id, window.Probe)).ToHashSet();
+        var selected = windows.ToDictionary(window => (window.Id, window.Probe));
         var samples = new List<LipContactSample>();
         var ticks = new HashSet<Tick>();
         var observed = new HashSet<(string Window, string Probe, Tick Tick)>();
@@ -170,13 +205,11 @@ public sealed partial class PerformanceService
             if (tick.Value > clock.Length.Value || !observed.Add((window, probe, tick)))
                 throw new InvalidOperationException("The retained contact observations contain duplicate or out-of-range ticks.");
             ticks.Add(tick);
-            if (!selected.Contains((window, probe))) continue;
-            if (Text(item, "kind") != "lip-contact" || item["minimum"]?.GetValue<double>() != 0
-                || item["value"] is not JsonValue distance || !distance.TryGetValue<double>(out var gap)
-                || item["maximum"] is not JsonValue limit || !limit.TryGetValue<double>(out var maximum)
-                || item["passed"] is not JsonValue state || !state.TryGetValue<bool>(out var contact))
-                throw new InvalidOperationException("The retained contact report does not carry a verified lip-contact sample.");
-            samples.Add(new(window, probe, tick, gap, maximum, contact));
+            if (!selected.TryGetValue((window, probe), out var calibration)) continue;
+            if (Text(item, "kind") != calibration.Kind || item["passed"] is not JsonValue state || !state.TryGetValue<bool>(out var contact))
+                throw new InvalidOperationException("The retained report does not carry a verified contact sample of the selected kind.");
+            samples.Add(new LipContactSample(window, probe, tick, ContactValue(item, "value"), ContactValue(item, "maximum"), contact)
+                { MinimumGap = ContactValue(item, "minimum") });
         }
         if (frames != ticks.Count || frames is < 1 or > ContactTiming.MaximumTicksPerWindow)
             throw new InvalidOperationException("The retained contact report has an inconsistent sampled frame inventory.");

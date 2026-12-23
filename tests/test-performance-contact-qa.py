@@ -4,6 +4,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -45,6 +46,24 @@ def probe_spec(candidate, nodes):
             ]}
 
 
+def lip_tooth_spec(candidate, nodes, *, search=False, compare_seal=False):
+    specification = probe_spec(candidate, nodes)
+    seal, clearance, _ = specification["probes"]
+    touch = dict(clearance, id="labiodental", kind="lip-tooth-contact", maximumGap=.001)
+    selected = ["labiodental", "seal"] if compare_seal else ["labiodental"]
+    specification["probes"] = [touch, seal] if compare_seal else [touch]
+    if search:
+        specification["windows"] = [
+            {"id": "approach", "startTick": "23700", "endTick": "23800", "stepTicks": "40", "probes": selected},
+            {"id": "release", "startTick": "24200", "endTick": "24300", "stepTicks": "30", "probes": selected},
+        ]
+    else:
+        specification["windows"] = [
+            {"id": "contact", "startTick": "23800", "endTick": "24200", "stepTicks": "150", "probes": selected},
+        ]
+    return specification
+
+
 class ContactPlan(unittest.TestCase):
     def setUp(self):
         self.spec = probe_spec(CANDIDATE, {"UpperLip": 0, "LowerLip": 1, "UpperTooth": 2})
@@ -53,6 +72,37 @@ class ContactPlan(unittest.TestCase):
         probes, windows = parse(self.spec, CANDIDATE, CLOCK)
         self.assertEqual(set(probes), {"seal", "teeth", "open-at-rest"})
         self.assertEqual(list(windows), [0, 23800, 23950, 24100, 24200])
+
+    def test_lip_tooth_band_admits_both_edges_and_exact_approach_and_release_samples(self):
+        specification = lip_tooth_spec(CANDIDATE, {"UpperLip": 0, "LowerLip": 1, "UpperTooth": 2}, search=True)
+        probe = specification["probes"][0]
+        for low, high in [(-.01, 10), (0, 0)]:
+            with self.subTest(low=low, high=high):
+                probe.update(minimumClearance=low, maximumGap=high)
+                probes, windows = parse(specification, CANDIDATE, CLOCK)
+                self.assertEqual(probes, {"labiodental": probe})
+                self.assertEqual(list(windows), [23700, 23740, 23780, 23800, 24200, 24230, 24260, 24290, 24300])
+                self.assertEqual(windows[23800], [("approach", "labiodental")])
+                self.assertEqual(windows[24200], [("release", "labiodental")])
+
+    def test_lip_tooth_band_rejects_wrong_field_types_ranges_and_tooth_node(self):
+        specification = lip_tooth_spec(CANDIDATE, {"UpperLip": 0, "LowerLip": 1, "UpperTooth": 2})
+        for key, value, reason in [
+            ("minimumClearance", .0001, "minimum"), ("minimumClearance", -.01001, "minimum"),
+            ("minimumClearance", True, "minimum"), ("minimumClearance", float("nan"), "minimum"),
+            ("maximumGap", -.0001, "maximum"), ("maximumGap", 10.001, "maximum"),
+            ("maximumGap", False, "maximum"), ("maximumGap", float("inf"), "maximum"),
+            ("teeth", {"node": 1, "name": "another-name"}, "separate"),
+            ("second", specification["probes"][0]["first"], "fields"),
+        ]:
+            with self.subTest(field=key, value=value):
+                changed = copy.deepcopy(specification)
+                changed["probes"][0][key] = value
+                with self.assertRaisesRegex(ValueError, reason):
+                    parse(changed, CANDIDATE, CLOCK)
+        del specification["probes"][0]["maximumGap"]
+        with self.assertRaisesRegex(ValueError, "fields"):
+            parse(specification, CANDIDATE, CLOCK)
 
     def test_stale_portable_bytes_and_noncalibrated_geometry_stop(self):
         with self.assertRaisesRegex(ValueError, "exact GLB"):
@@ -107,32 +157,39 @@ def native(blender, evidence_parent):
     rig = json.loads((root / "inspect/inspection.json").read_bytes())["rigFingerprint"]
     results = {}
 
-    def curves(seal, intrude, fingerprint=rig):
+    def curves(seal, intrude, fingerprint=rig, *, labiodental=None):
         channels = []
-        for id_, name, peak in [("lip.seal", "Seal", seal), ("lip.intrude", "Intrude", intrude)]:
+        selected = [("lip.seal", "Seal", seal), ("lip.intrude", "Intrude", intrude)]
+        if labiodental is not None:
+            selected.append(("lip.labiodental", "Labiodental", labiodental))
+        for id_, name, peak in selected:
             channels.append({"id": id_, "target": {"kind": "shapeKeyWeight", "object": "LowerLip", "name": name}, "neutral": 0,
                              "keys": [{"tick": str(at), "value": value} for at, value in
                                       [(0, 0), (23700, 0), (23800, peak), (24200, peak), (24300, 0), (48000, 0)]]})
         return {"schemaVersion": "bubo-performance-curves/v1", "rigFingerprint": fingerprint, "clock": CLOCK, "channels": channels}
 
-    for name, seal, intrude in [("closure", 1, 0), ("lost-contact", .2, 0), ("penetration", 1, 1)]:
-        curve = ref(new_json(name + "-curves.json", curves(seal, intrude)))
-        run(script, name + "-bake", "--job", job("bake", name + "-bake", original, curves=curve))
-        portable = root / (name + "-bake") / "performance.glb"
+    def inspect_contact(name, portable, author, curve, specification_factory):
         binding = ref(portable.with_name("bindings.json"))
         exported = ref(portable)
         gltf, _ = read_glb(portable)
         nodes = {item["name"]: index for index, item in enumerate(gltf["nodes"])}
-        spec = probe_spec(exported, nodes)
+        spec = specification_factory(exported, nodes)
         specification = ref(new_json(name + "-probes.json", spec))
         run(script, name + "-contact", "--job", job("contact-qa", name + "-contact", exported, curves=curve,
                                                    authored=binding, probes=specification))
         report_file = root / (name + "-contact") / "contact-qa.json"
         report = json.loads(report_file.read_bytes())
         assert report["glb"] == exported and report["probes"] == specification and report["clock"] == CLOCK
-        assert report["freshImport"] and report["bodyLayer"] == "independent-face" and ref(candidate) == original and ref(portable) == exported
+        assert report["freshImport"] and report["bodyLayer"] == "independent-face"
+        assert ref(root / author["path"]) == author and ref(portable) == exported
         results[name] = {"report": ref(report_file), "glb": exported, "probes": specification, "metrics": report["metrics"],
                          "blenderVersion": report["blenderVersion"]}
+
+    for name, seal, intrude in [("closure", 1, 0), ("lost-contact", .2, 0), ("penetration", 1, 1)]:
+        curve = ref(new_json(name + "-curves.json", curves(seal, intrude)))
+        run(script, name + "-bake", "--job", job("bake", name + "-bake", original, curves=curve))
+        portable = root / (name + "-bake") / "performance.glb"
+        inspect_contact(name, portable, original, curve, probe_spec)
 
     success, lost, inside = (results[name]["metrics"] for name in ("closure", "lost-contact", "penetration"))
     assert success["passed"] and success["frames"] == 5 and success["failureCount"] == 0, success
@@ -141,6 +198,54 @@ def native(blender, evidence_parent):
     assert not lost["passed"] and lost["worst"]["probe"] == "seal" and lost["worst"]["value"] > .015, lost
     penetration = next(row for row in inside["observations"] if row["probe"] == "teeth" and not row["passed"])
     assert not inside["passed"] and penetration["value"] < -.005, inside
+    lip_tooth_candidate = root / "labiodental.blend"
+    run(RESOURCES / "fixtures/rigs/create_contact_actor.py", "create-labiodental", "--output", lip_tooth_candidate,
+        "--labiodental")
+    lip_tooth_original = ref(lip_tooth_candidate)
+    run(script, "labiodental-inspect", "--job", job("inspect", "labiodental-inspect", lip_tooth_original))
+    lip_tooth_rig = json.loads((root / "labiodental-inspect" / "inspection.json").read_bytes())["rigFingerprint"]
+    assert lip_tooth_rig != rig
+    lip_tooth_curve = ref(new_json("labiodental-curves.json", curves(0, 0, lip_tooth_rig, labiodental=1)))
+    run(script, "labiodental-bake", "--job", job("bake", "labiodental-bake", lip_tooth_original, curves=lip_tooth_curve))
+    lip_tooth_portable = root / "labiodental-bake" / "performance.glb"
+    inspect_contact("labiodental-contact", lip_tooth_portable, lip_tooth_original, lip_tooth_curve, lip_tooth_spec)
+    inspect_contact("labiodental-timing", lip_tooth_portable, lip_tooth_original, lip_tooth_curve,
+                    lambda candidate, nodes: lip_tooth_spec(candidate, nodes, search=True, compare_seal=True))
+    inspect_contact("labiodental-air-gap", root / "closure-bake" / "performance.glb", original,
+                    ref(root / "closure-curves.json"),
+                    lambda candidate, nodes: lip_tooth_spec(candidate, nodes, compare_seal=True))
+    inspect_contact("labiodental-penetration", root / "penetration-bake" / "performance.glb", original,
+                    ref(root / "penetration-curves.json"), lip_tooth_spec)
+
+    def band_measurements(name):
+        rows = [row for row in results[name]["metrics"]["observations"] if row["probe"] == "labiodental"]
+        assert rows and all(row["kind"] == "lip-tooth-contact" and row["minimum"] == -.0001 and row["maximum"] == .001
+                            for row in rows), rows
+        return rows
+
+    target = results["labiodental-contact"]["metrics"]
+    assert target["passed"] and all(row["passed"] and row["error"] == 0 and abs(row["value"]) < .00001
+                                    for row in band_measurements("labiodental-contact")), target
+    air = results["labiodental-air-gap"]["metrics"]
+    assert not air["passed"] and all(row["passed"] for row in air["observations"] if row["probe"] == "seal"), air
+    for row in band_measurements("labiodental-air-gap"):
+        assert not row["passed"] and .0049 < row["value"] < .0051 and math.isclose(row["error"], row["value"] - .001), row
+    for row in band_measurements("labiodental-penetration"):
+        assert not row["passed"] and row["value"] < -.005 and math.isclose(row["error"], -.0001 - row["value"]), row
+
+    timed = band_measurements("labiodental-timing")
+    assert [(row["window"], row["tick"], row["passed"]) for row in timed] == [
+        ("approach", "23700", False), ("approach", "23740", False), ("approach", "23780", False),
+        ("approach", "23800", True), ("release", "24200", True), ("release", "24230", False),
+        ("release", "24260", False), ("release", "24290", False), ("release", "24300", False),
+    ], timed
+    assert math.isclose(timed[1]["value"], .018, abs_tol=.0001), timed[1]
+    assert math.isclose(timed[5]["value"], .009, abs_tol=.0001), timed[5]
+    timed_seal = [row for row in results["labiodental-timing"]["metrics"]["observations"]
+                  if row["probe"] == "seal" and row["tick"] in ("23800", "24200")]
+    assert len(timed_seal) == 2 and all(not row["passed"] and .0049 < row["value"] < .0051
+                                       for row in timed_seal), timed_seal
+
     rejected = {}
     for case, message in [("flat", "Tooth surface must enclose a nonzero volume"),
                           ("crossing", "Tooth surface contains intersecting faces"),
@@ -156,7 +261,7 @@ def native(blender, evidence_parent):
         glb = root / bake / "performance.glb"
         document, _ = read_glb(glb)
         nodes = {node["name"]: index for index, node in enumerate(document["nodes"])}
-        probes = ref(new_json(case + "-probes.json", probe_spec(ref(glb), nodes)))
+        probes = ref(new_json(case + "-probes.json", lip_tooth_spec(ref(glb), nodes)))
         label = case + "-contact"
         run(script, label, "--job", job("contact-qa", label, ref(glb), curves=curve,
                                        authored=ref(glb.with_name("bindings.json")), probes=probes), success=False)
@@ -165,8 +270,10 @@ def native(blender, evidence_parent):
         assert not (root / label / "contact-qa.json").exists()
         rejected[case] = {"reason": message, "log": ref(log)}
     new_json("summary.json", {"fixture": "original synthetic contact actor", "blenderSha256": digest(blender),
-                              "source": original, "cases": results, "rejectedSurfaces": rejected})
-    print(f"PASS: Blender contact, lost closure and tooth penetration, plus flat, crossing and coplanar surface rejection. Evidence {root / 'summary.json'}")
+                              "source": original, "labiodentalSource": lip_tooth_original,
+                              "cases": results, "rejectedSurfaces": rejected})
+    print(f"PASS: Blender lip seal, signed lip-to-tooth contact, air gap, penetration and search timing."
+          f" Flat, crossing and coplanar surfaces rejected. Evidence {root / 'summary.json'}")
 
 
 if __name__ == "__main__":

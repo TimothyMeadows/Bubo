@@ -15,6 +15,7 @@
     { "$ref": "#/$defs/rigPreparationPlan" },
     { "$ref": "#/$defs/captureSelection" },
     { "$ref": "#/$defs/capturePreparationConsent" },
+    { "$ref": "#/$defs/contactProbes" },
     { "$ref": "#/$defs/contactTimingAnnotations" },
     { "$ref": "#/$defs/audio2FaceLiveOpen" },
     { "$ref": "#/$defs/audio2FaceLiveAdmission" },
@@ -674,6 +675,95 @@
           }
         }
       ]
+    },
+    "contactProbes": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "glb", "clip", "clock", "units", "probes", "windows"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-contact-probes/v1" },
+        "glb": { "$ref": "#/$defs/identity" },
+        "clip": { "const": "PerformanceFace" },
+        "clock": { "$ref": "#/$defs/clock" },
+        "units": { "const": "meters" },
+        "probes": {
+          "type": "array", "minItems": 1, "maxItems": 32,
+          "items": { "oneOf": [
+            { "$ref": "#/$defs/lipContactProbe" },
+            { "$ref": "#/$defs/lipToothContactProbe" },
+            { "$ref": "#/$defs/toothClearanceProbe" },
+            { "$ref": "#/$defs/deformationProbe" }
+          ] }
+        },
+        "windows": {
+          "type": "array", "minItems": 1, "maxItems": 48,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "startTick", "endTick", "stepTicks", "probes"],
+            "properties": {
+              "id": { "$ref": "#/$defs/contactId" },
+              "startTick": { "$ref": "#/$defs/position" },
+              "endTick": { "$ref": "#/$defs/position" },
+              "stepTicks": { "allOf": [{ "$ref": "#/$defs/position" }, { "not": { "const": "0" } }] },
+              "probes": { "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": { "$ref": "#/$defs/contactId" } }
+            }
+          }
+        }
+      },
+      "description": "The evaluator also checks exact mesh and vertex bindings, physical surface winding and integrity, barycentric normalization, probe IDs, bounds and the complete sample budget."
+    },
+    "contactId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}(?![\\s\\S])" },
+    "contactMesh": {
+      "type": "object", "additionalProperties": false, "required": ["node", "name"],
+      "properties": {
+        "node": { "type": "integer", "minimum": 0, "maximum": 4095 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001f]+$" }
+      }
+    },
+    "contactPoint": {
+      "type": "object", "additionalProperties": false, "required": ["mesh", "triangle", "vertices", "weights"],
+      "properties": {
+        "mesh": { "$ref": "#/$defs/contactMesh" },
+        "triangle": { "type": "integer", "minimum": 0, "maximum": 199999 },
+        "vertices": { "type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 0, "maximum": 99999 } },
+        "weights": { "type": "array", "minItems": 3, "maxItems": 3,
+          "items": { "type": "number", "minimum": 0, "maximum": 1 } }
+      }
+    },
+    "contactNonnegativeDistance": { "type": "number", "minimum": 0, "maximum": 10 },
+    "lipContactProbe": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "first", "second", "maximumGap"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contactId" }, "kind": { "const": "lip-contact" },
+        "first": { "$ref": "#/$defs/contactPoint" }, "second": { "$ref": "#/$defs/contactPoint" },
+        "maximumGap": { "$ref": "#/$defs/contactNonnegativeDistance" }
+      }
+    },
+    "lipToothContactProbe": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "first", "teeth", "minimumClearance", "maximumGap"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contactId" }, "kind": { "const": "lip-tooth-contact" },
+        "first": { "$ref": "#/$defs/contactPoint" }, "teeth": { "$ref": "#/$defs/contactMesh" },
+        "minimumClearance": { "type": "number", "minimum": -0.01, "maximum": 0 },
+        "maximumGap": { "$ref": "#/$defs/contactNonnegativeDistance" }
+      }
+    },
+    "toothClearanceProbe": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "first", "teeth", "minimumClearance"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contactId" }, "kind": { "const": "tooth-clearance" },
+        "first": { "$ref": "#/$defs/contactPoint" }, "teeth": { "$ref": "#/$defs/contactMesh" },
+        "minimumClearance": { "type": "number", "minimum": -0.01, "maximum": 10 }
+      }
+    },
+    "deformationProbe": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "first", "second", "minimumDistance", "maximumDistance"],
+      "properties": {
+        "id": { "$ref": "#/$defs/contactId" }, "kind": { "const": "deformation" },
+        "first": { "$ref": "#/$defs/contactPoint" }, "second": { "$ref": "#/$defs/contactPoint" },
+        "minimumDistance": { "$ref": "#/$defs/contactNonnegativeDistance" },
+        "maximumDistance": { "$ref": "#/$defs/contactNonnegativeDistance" }
+      }
     },
     "contactTimingRequest": {
       "type": "object",

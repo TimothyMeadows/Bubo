@@ -65,6 +65,7 @@ public sealed partial class PerformanceService(Workspace workspace, HostExecutio
             ["audio2EmotionTerms"] = "bubo-audio2emotion-terms/v1"
         },
         ["operations"] = new JsonArray(PerformanceRequests.Operations.Select(static op => (JsonNode?)JsonValue.Create(op)).ToArray()),
+        ["contactProbeKinds"] = new JsonArray(ContactTiming.LipContactKind, "deformation", "tooth-clearance", ContactTiming.LipToothContactKind),
         ["directoryMove"] = new JsonObject
         {
             ["operation"] = "move-directory", ["mode"] = "atomic-no-replace", ["scope"] = "performance-publication",
