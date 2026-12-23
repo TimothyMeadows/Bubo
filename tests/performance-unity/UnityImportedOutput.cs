@@ -1,4 +1,3 @@
-#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -6,7 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+#if UNITY_EDITOR
 using UnityEditor;
+#endif
 using UnityEngine;
 
 namespace Bubo.Performance.UnityQualification
@@ -29,13 +30,23 @@ namespace Bubo.Performance.UnityQualification
             public int node, ordinal, vertices, submeshes;
         }
 
+#if UNITY_EDITOR
         internal static Snapshot Observe(GameObject prefab, AnimationClip body)
+        {
+            var result = ObserveGeometry(prefab);
+            result.forgeIdlePresent = body;
+            result.forgeIdleSha256 = BodyHash(body, result);
+            return result;
+        }
+#endif
+
+        private static Snapshot ObserveGeometry(GameObject prefab)
         {
             var root = prefab.transform;
             var nodes = root.GetComponentsInChildren<Transform>(true);
             Check(nodes.Length > 0 && nodes.Length <= 256, "Imported hierarchy exceeds the qualification bound.");
             var ids = nodes.Select((node, index) => (node, index)).ToDictionary(row => row.node, row => row.index);
-            var result = new Snapshot { forgeIdlePresent = body, hierarchySha256 = Hash(writer =>
+            var result = new Snapshot { hierarchySha256 = Hash(writer =>
             {
                 writer.Write(nodes.Length);
                 foreach (var node in nodes)
@@ -69,7 +80,7 @@ namespace Bubo.Performance.UnityQualification
                         knownMeshes.Add(mesh, geometry);
                     }
                     var observation = new RendererObservation {
-                        path = AnimationUtility.CalculateTransformPath(node, root), kind = renderer.GetType().FullName,
+                        path = TransformPath(node, root), kind = renderer.GetType().FullName,
                         node = ids[node], ordinal = ordinal, vertices = mesh.vertexCount, submeshes = mesh.subMeshCount,
                         geometrySha256 = geometry
                     };
@@ -79,8 +90,30 @@ namespace Bubo.Performance.UnityQualification
             }
             Check(renderers.Count > 0, "Imported hierarchy has no actual renderers.");
             result.renderers = renderers.ToArray();
-            result.forgeIdleSha256 = BodyHash(body, result);
             return result;
+        }
+
+        internal static void VerifyPackedGeometry(GameObject prefab, Snapshot reviewed)
+        {
+            Check(reviewed != null && reviewed.schemaVersion == Schema && reviewed.renderers != null,
+                  "The packed fixture lacks its reviewed Editor geometry fingerprint.");
+            var actual = ObserveGeometry(prefab);
+            Check(actual.hierarchySha256 == reviewed.hierarchySha256 && actual.renderers.Length == reviewed.renderers.Length
+                  && actual.renderers.Zip(reviewed.renderers, (left, right) => right != null
+                      && left.geometrySha256 == right.geometrySha256 && left.bindingSha256 == right.bindingSha256).All(equal => equal),
+                  "The packed actor hierarchy, renderer bindings or mesh data differ from the reviewed import.");
+        }
+
+        internal static string TransformPath(Transform node, Transform root)
+        {
+            var names = new Stack<string>();
+            while (node && node != root)
+            {
+                names.Push(node.name);
+                node = node.parent;
+            }
+            Check(node == root, "An imported transform has no path within the verified actor.");
+            return string.Join("/", names);
         }
 
         internal static string Digest(Snapshot snapshot)
@@ -240,6 +273,7 @@ namespace Bubo.Performance.UnityQualification
             }
         }
 
+#if UNITY_EDITOR
         private static string BodyHash(AnimationClip clip, Snapshot result)
         {
             return Hash(writer =>
@@ -333,6 +367,8 @@ namespace Bubo.Performance.UnityQualification
             writer.Write(identity);
         }
 
+#endif
+
         private static string Hash(Action<BinaryWriter> write)
         {
             using (var hash = SHA256.Create())
@@ -378,4 +414,3 @@ namespace Bubo.Performance.UnityQualification
         }
     }
 }
-#endif
