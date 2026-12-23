@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import time
 import unittest
 from unittest import mock
@@ -36,6 +37,9 @@ LIVE_PURPOSE = "model-to-performance-audio2face-live"
 COMMAND = "bubo-buffered-live-command/v1"
 REPLY = "bubo-buffered-live-response/v1"
 MAX_REPLY = 98_304
+MAX_RESULT = 4 * 1024 * 1024
+MAX_CONTROL = 1_048_576
+RETIRE_SECONDS = 35
 
 
 def remaining(deadline):
@@ -45,12 +49,12 @@ def remaining(deadline):
 
 
 @contextmanager
-def local_pipe(endpoint, process, deadline):
+def local_pipe(endpoint, deadline):
     if os.name == "nt":
         address = r"\\.\pipe" + "\\" + endpoint
     else:
         address = str(Path(os.environ.get("TMPDIR") or "/tmp") / ("CoreFxPipe_" + endpoint))
-    while process.poll() is None:
+    while True:
         remaining(deadline)
         try:
             if os.name == "nt":
@@ -70,21 +74,31 @@ def local_pipe(endpoint, process, deadline):
             continue
         try:
             with stream, io.BufferedReader(stream) as reader:
-                yield stream, reader
+                yield stream, reader, connection
             return
         finally:
             if connection is not None:
                 connection.close()
-    raise ValueError("The protected Bubo apphost exited before opening the inferred live pipe.")
 
 
-def exchange(stream, reader, deadline, operation, **fields):
-    remaining(deadline)
+def exchange(stream, reader, deadline, operation, *, connection=None, **fields):
+    def bound_io():
+        seconds = remaining(deadline)
+        if connection is not None:
+            connection.settimeout(seconds)
+
+    bound_io()
     command = (json.dumps({"schemaVersion": COMMAND, "operation": operation, **fields},
                           separators=(",", ":")) + "\n").encode("utf-8")
     native.require(stream.write(command) == len(command), "The local pipe did not accept the full command.")
-    raw = reader.readline(MAX_REPLY + 2)
-    native.require(0 < len(raw) <= MAX_REPLY + 1 and raw.endswith(b"\n"),
+    raw = bytearray()
+    while b"\n" not in raw and len(raw) <= MAX_REPLY:
+        bound_io()
+        block = reader.read1(MAX_REPLY + 1 - len(raw))
+        if not block:
+            break
+        raw.extend(block)
+    native.require(0 < len(raw) <= MAX_REPLY + 1 and raw.count(b"\n") == 1 and raw.endswith(b"\n"),
                    "The local pipe returned no complete bounded reply.")
     reply = native.json_object(raw)
     native.require(reply.get("schemaVersion") == REPLY and reply.get("operation") == operation,
@@ -108,6 +122,7 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
                    "The negotiated live rig, clock, channels or audio block does not match the selected configuration.")
     queued = delivered = sequence = 0
     flushed = False
+    queue_limit = length if terminal == "close" else length - 1
     first_audio = first_face = None
     measured = {}
     step = max(1, info["clock"]["rate"] // 120)
@@ -121,8 +136,8 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
 
     while delivered < length:
         remaining(deadline)
-        if queued < length:
-            frames = min(block, length - queued)
+        if queued < queue_limit:
+            frames = min(block, queue_limit - queued)
             reply = request("push-audio", sequence=sequence, position=str(queued), frames=frames)
             ack = reply["data"]
             accepted = reply["status"] == "accepted"
@@ -151,9 +166,15 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
         delivered += count
         pose = request("present", position=str(delivered))["data"]
         values = pose["values"]
-        native.require(len(values) == len(channels) and all(native.finite(value) and 0 <= value <= 1 for value in values),
-                       "The live session returned invalid normalized facial controls.")
-        if pose["pose"] == "Applied":
+        state = pose["pose"]
+        native.require(state in {"Waiting", "Applied", "Held", "Released", "Pause", "Ended"}
+                       and len(values) == len(channels) and all(native.finite(value) and abs(value) <= 1 for value in values),
+                       "The live session returned an unknown pose state or invalid signed facial controls.")
+        if state == "Ended" or delivered == length:
+            native.require(state == "Ended" and delivered == length
+                           and all(abs(value - binding[channel]) <= 1e-6 for channel, value in zip(channels, values, strict=True)),
+                           "Full-line playback must end at the exact sample with its calibrated neutral pose.")
+        if state == "Applied":
             if first_face is None:
                 first_face = mark()
             mapped = dict(zip(channels, values, strict=True))
@@ -170,7 +191,8 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
     native.require(measured.keys() == events.keys(),
                    "The inferred pipe did not present visible, nonneutral movement in every marked window.")
     if terminal == "cancel":
-        native.require(0 < delivered < length, "A cancellation observation must interrupt before the entire line was delivered.")
+        native.require(0 < delivered <= queued < length and not flushed,
+                       "A cancellation observation must leave admitted audio unqueued and unflushed.")
     requested_at = time.monotonic()
     request(terminal)
     return {"progress": {"queued": str(queued), "handedToPlayback": str(delivered), "presented": str(delivered)},
@@ -178,24 +200,113 @@ def exercise(send, open_ref, opened, rig, binding, events, terminal, deadline):
             "terminalReplyMs": round((time.monotonic() - requested_at) * 1000)}
 
 
+class BoundedOutput:
+    def __init__(self, stream):
+        self.bytes = bytearray()
+        self.done = Event()
+        self.failure = None
+        Thread(target=self.read, args=(stream,), daemon=True).start()
+
+    def read(self, stream):
+        try:
+            with stream:
+                while block := stream.read1(min(65_536, MAX_RESULT + 1 - len(self.bytes))):
+                    self.bytes.extend(block)
+                    native.require(len(self.bytes) <= MAX_RESULT, "Live qualification stdout exceeded its byte bound.")
+        except (OSError, ValueError) as error:
+            self.failure = error
+        finally:
+            self.done.set()
+
+    def check(self):
+        if self.done.is_set() and self.failure is not None:
+            raise self.failure
+
+
+def supervise(apphost, client, deadline):
+    host_output, client_output = BoundedOutput(apphost.stdout), BoundedOutput(client.stdout)
+    while True:
+        remaining(deadline)
+        host_output.check()
+        client_output.check()
+        if apphost.poll() not in (None, 0):
+            raise ValueError("The protected live apphost failed. Inspect its private attempt records.")
+        if client.poll() not in (None, 0) and client_output.done.is_set():
+            message = native.json_object(client_output.bytes).get("error")
+            raise ValueError(message if isinstance(message, str) else "The controlled local pipe client failed.")
+        if apphost.poll() == client.poll() == 0 and host_output.done.is_set() and client_output.done.is_set():
+            result = native.json_object(host_output.bytes), native.json_object(client_output.bytes)
+            remaining(deadline)
+            return result
+        time.sleep(min(0.01, remaining(deadline)))
+
+
+def retire_failed_client(client, apphost):
+    # Retire only the directly owned observer first. EOF lets the apphost and
+    # guardian retire their own worker without releasing the GPU lease early.
+    try:
+        if client.poll() is None:
+            client.kill()
+        client.wait(timeout=2)
+    finally:
+        if apphost is not None:
+            try:
+                apphost.wait(timeout=RETIRE_SECONDS)
+            except subprocess.TimeoutExpired as error:
+                # Closing the direct apphost ends its guardian heartbeat. It remains
+                # the guardian's responsibility to retire native descendants.
+                apphost.kill()
+                apphost.wait(timeout=2)
+                raise ValueError("Native retirement could not be confirmed within the cleanup bound. Inspect the owned attempt without retrying.") from error
+
+
+def pipe_client():
+    try:
+        raw = sys.stdin.buffer.read(MAX_CONTROL + 1)
+        native.require(0 < len(raw) <= MAX_CONTROL, "Invalid bounded live observer request.")
+        selection = native.json_object(raw)
+        native.require(re.fullmatch(r"bubo-face-[a-f0-9]{32}", selection["endpoint"]) is not None,
+                       "The observer requires a fresh local endpoint.")
+        deadline = selection["deadline"]
+        with local_pipe(selection["endpoint"], deadline) as (stream, reader, connection):
+            measured = exercise(lambda op, **fields: exchange(stream, reader, deadline, op, connection=connection, **fields),
+                                selection["open"], selection["opened"], selection["rig"], selection["binding"],
+                                selection["events"], selection["terminal"], deadline)
+        print(json.dumps(measured))
+        return 0
+    except native.QUALIFICATION_ERRORS as error:
+        print(json.dumps({"error": str(error)}))
+        return 1
+
+
 def execute(binary, root, dispatch, opened, rig, binding, events, terminal, seconds):
     request, reference, _, context = dispatch
     deadline = time.monotonic() + seconds
     args = [str(binary), native.WORKFLOW, "stream", "--api-version", "2", "--root", str(root),
             "--request", reference["path"], "--host-context", context["path"]]
-    # The protected apphost owns the GPU process. Closing its pipe on any
-    # client failure lets its normal disconnect path drain the owned worker.
-    # Do not kill the apphost on a Python subprocess timeout.
-    with subprocess.Popen(args, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+    control = json.dumps({"deadline": deadline, "endpoint": request["stream"]["endpoint"],
+                          "open": request["stream"]["open"], "opened": opened, "rig": {"rigFingerprint": rig["rigFingerprint"]},
+                          "binding": binding, "events": events, "terminal": terminal}).encode("utf-8")
+    native.require(len(control) <= MAX_CONTROL, "The live observer selection exceeds its byte bound.")
+    # The observer has no descendants and can be stopped on an absolute
+    # deadline even during a synchronous Windows pipe read. Keep the production
+    # apphost separate so a timeout never kills its lease-owning guardian.
+    with tempfile.TemporaryFile(dir=root) as input_file:
+        input_file.write(control)
+        input_file.seek(0)
+        client = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "--pipe-client"],
+                                  cwd=root, stdin=input_file, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        apphost = None
         try:
-            with local_pipe(request["stream"]["endpoint"], process, deadline) as (stream, reader):
-                measured = exercise(lambda op, **fields: exchange(stream, reader, deadline, op, **fields),
-                                    request["stream"]["open"], opened, rig, binding, events, terminal, deadline)
-        finally:
-            output, _ = process.communicate()
-        native.require(process.returncode == 0, "The protected live apphost failed. Inspect its private attempt records.")
-        native.require(len(output) <= 4 * 1024 * 1024, "The live apphost exceeded its machine-readable result bound.")
-        return native.json_object(output), measured
+            apphost = subprocess.Popen(args, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            envelope, measured = supervise(apphost, client, deadline)
+            return envelope, measured, apphost.pid
+        except BaseException as failure:
+            try:
+                retire_failed_client(client, apphost)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as retirement:
+                raise ValueError(str(failure) + " " + str(retirement)) from failure
+            raise
 
 
 def admit(options):
@@ -267,12 +378,61 @@ def admit(options):
     native.require(expected.get("schemaVersion") == EXPECTATIONS and expected.get("request") == reference,
                    "Supply independent named live event windows for this exact protected request.")
     events = native.named_events(expected["events"], native.clock_length(speech["clock"]), source=True)
-    native.require(all(event["channel"] in binding for _, _, event in events.values()),
-                   "Each live event must name an admitted articulation channel.")
+    native.require(all(event["channel"] in binding and -1 <= event["minimumValue"] <= event["maximumValue"] <= 1
+                       for _, _, event in events.values()),
+                   "Each live event must name an admitted articulation channel within the signed normalized range.")
     seconds = context["budgets"]["timeoutSeconds"]
     native.require(type(seconds) in (int, float) and 0 < seconds <= 900,
                    "Select a bounded protected live timeout of at most 900 seconds.")
     return binary, root, dispatch, opened, rig, binding, events, seconds, build, installation, expectation_ref, guard
+
+
+def guardian_inventory(root, context):
+    try:
+        directory = native.project_path(root, context["roots"]["state"] + "/gpu-guardian")
+        with os.scandir(directory) as entries:
+            ids = set()
+            for count, entry in enumerate(entries, 1):
+                native.require(count <= 256, "The disposable guardian inventory exceeds its bound.")
+                if re.fullmatch(r"[a-f0-9]{32}", entry.name):
+                    native.require(entry.is_dir(follow_symlinks=False), "Invalid guardian attempt allocation.")
+                    ids.add(entry.name)
+            return ids
+    except FileNotFoundError:
+        return set()
+
+
+def verify_guardian(root, dispatch, apphost_pid, before, worker, speech, installation, terminal, guard):
+    _, _, context, context_ref = dispatch
+    created = guardian_inventory(root, context) - before
+    native.require(len(created) == 1, "The exact live dispatch must own one new GPU guardian attempt.")
+    identity = next(iter(created))
+    directory = context["roots"]["state"] + "/gpu-guardian/" + identity
+    document, job_ref = native.document(root, directory + "/job.json", 1_048_576, guard=guard)
+    native.require(document["schemaVersion"] == "bubo-gpu-guardian/v1" and document["id"] == identity
+                   and Path(document["root"]) == root and document["contextPath"] == context_ref["path"]
+                   and document["contextSha256"] == context_ref["sha256"] and document["clientPid"] == apphost_pid,
+                   "The actual guardian job does not bind the exact apphost and protected context.")
+    process = document["process"]
+    arguments = process["arguments"]
+    pcm = worker + "/audio.pcm"
+    native.require(isinstance(arguments, list) and len(arguments) == 6
+                   and arguments[0] == "--stream" and arguments[4] == "--pcm-sha256"
+                   and Path(arguments[1]) == native.project_path(root, installation["model"]["path"])
+                   and Path(arguments[2]) == native.project_path(root, pcm)
+                   and Path(arguments[3]) == native.project_path(root, worker + "/packets")
+                   and Path(process["executable"]) == native.project_path(root, installation["worker"]["path"])
+                   and Path(process["log"]) == native.project_path(root, worker + "/worker.log")
+                   and {"path": pcm, "sha256": native.digest(arguments[5])} in process["inputs"]
+                   and process["parentVerifiedWave"] == speech["wav"],
+                   "The actual guardian job does not bind the selected worker, PCM or authorized source.")
+    result, result_ref = native.document(root, directory + "/result.json", 65_536, guard=guard)
+    native.require(result["schemaVersion"] == "bubo-gpu-guardian/v1" and result["id"] == identity
+                   and result["nativeRetired"] is True
+                   and result["status"] == ("succeeded" if terminal == "closed" else "failed"),
+                   "The exact live guardian did not confirm the required native terminal and retirement.")
+    native.document(root, job_ref, 1_048_576, guard=guard)
+    return result_ref
 
 
 def qualify(options):
@@ -283,7 +443,8 @@ def qualify(options):
                             str(error.filename)) from error
     request, reference, context, context_ref = dispatch
     speech, open_ref = opened["speech"], request["stream"]["open"]
-    envelope, measured = execute(binary, root, dispatch, opened, rig, binding, events, options.terminal, seconds)
+    before = guardian_inventory(root, context)
+    envelope, measured, apphost_pid = execute(binary, root, dispatch, opened, rig, binding, events, options.terminal, seconds)
     data = native.check_envelope(envelope, "stream", dispatch)
     terminal = "closed" if options.terminal == "close" else "canceled"
     native.require(data.get("stage") == "inferred-session-ended" and data.get("profile") == PROFILE
@@ -312,6 +473,7 @@ def qualify(options):
                    "The live outcome did not identify the exact owned Audio2Face worker attempt.")
     claim = native.provider_claim(root, "speech", worker, (dict(request, speech=speech), reference, context, context_ref),
                                   build, speech, native.file_ref(outcome["claim"]), guard=guard)
+    retirement = verify_guardian(root, dispatch, apphost_pid, before, worker, speech, installation, terminal, guard)
     if terminal == "closed":
         complete = native.project_path(root, worker + "/packets/complete.bin")
         with native.held_file(complete, 20, minimum=20,
@@ -323,12 +485,23 @@ def qualify(options):
                             speech["clock"]["rate"] - 1) // speech["clock"]["rate"]
         native.require(magic == b"BUBOAFC1" and 0 < batches <= frames and source_samples == expected_samples,
                        "The retired live worker did not publish complete callback coverage for the selected source.")
+    else:
+        packet_root = worker + "/packets/"
+        for filename, signature in (("open.bin", b"BUBOAFS1"), ("frames-00000000.bin", b"BUBOAFB1")):
+            path = native.project_path(root, packet_root + filename)
+            with native.held_file(path, 1_048_576, minimum=8,
+                                  guard_identity=lambda identity: guard(path, identity=identity)) as packet:
+                native.require(packet.read(8) == signature, "Cancellation lacks actual started provider callback evidence.")
+        packet_directory = native.project_path(root, worker + "/packets")
+        for filename in ("complete.bin", "complete.bin.pending"):
+            native.require(not os.path.lexists(packet_directory / filename),
+                           "The selected worker completed its callback stream before cancellation could be established.")
     for ref, limit in ((reference, 65_536), (context_ref, 1_048_576), (open_ref, 65_536),
                        (expectation_ref, 65_536), (opened["admission"], 65_536)):
         native.document(root, ref, limit, guard=guard)
     native.provider_authority(root, "speech", speech, context, installation, guard=guard)
     return {"status": "executed", "terminal": terminal, "outcome": outcome_ref, "claim": claim,
-            "runtimeBuildSha256": build, "expectations": expectation_ref, **measured}
+            "guardianRetirement": retirement, "runtimeBuildSha256": build, "expectations": expectation_ref, **measured}
 
 
 def arguments(argv=None):
@@ -403,12 +576,85 @@ class Fixtures(unittest.TestCase):
                         qualify(options)
                 run.assert_not_called()
 
+    def test_fragmented_reply_cannot_reset_the_absolute_deadline(self):
+        writer = io.BytesIO()
+        reader = mock.Mock()
+        reader.read1.side_effect = [b"{", b'"schemaVersion":', b"too late"]
+        connection = mock.Mock()
+        with mock.patch.object(time, "monotonic", side_effect=[0, .25, .75, 1.01]):
+            with self.assertRaisesRegex(ValueError, "finite observation window"):
+                exchange(writer, reader, 1, "open", connection=connection)
+        self.assertEqual(reader.read1.call_count, 2)
+        self.assertEqual([call.args[0] for call in connection.settimeout.call_args_list], [1, .75, .25])
+
+    def test_stdout_stops_at_the_byte_ceiling(self):
+        with mock.patch.object(sys.modules[__name__], "MAX_RESULT", 32):
+            output = BoundedOutput(io.BytesIO(b"x" * 4096))
+            self.assertTrue(output.done.wait(2))
+            with self.assertRaisesRegex(ValueError, "stdout exceeded"):
+                output.check()
+            self.assertEqual(len(output.bytes), 33)
+
+    def test_finished_observer_does_not_allow_an_unbounded_apphost_exit(self):
+        apphost = mock.Mock(stdout=io.BytesIO(b'{}'))
+        apphost.poll.return_value = None
+        client = mock.Mock(stdout=io.BytesIO(b'{}'))
+        client.poll.return_value = 0
+        with self.assertRaisesRegex(ValueError, "finite observation window"):
+            supervise(apphost, client, time.monotonic() + .03)
+
+    def test_failed_observer_cleanup_leaves_guardian_ownership_to_the_apphost(self):
+        client = mock.Mock()
+        client.poll.return_value = None
+        apphost = mock.Mock()
+        apphost.wait.side_effect = [subprocess.TimeoutExpired("apphost", RETIRE_SECONDS), 1]
+        with self.assertRaisesRegex(ValueError, "retirement could not be confirmed"):
+            retire_failed_client(client, apphost)
+        client.kill.assert_called_once_with()
+        apphost.kill.assert_called_once_with()
+        self.assertEqual([call.kwargs["timeout"] for call in apphost.wait.call_args_list], [RETIRE_SECONDS, 2])
+
+    def test_cancellation_requires_the_exact_retired_guardian_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            key = "a" * 32
+            location = root / "state" / "gpu-guardian" / key
+            self.assertEqual(guardian_inventory(root, {"roots": {"state": "state"}}), set())
+            location.mkdir(parents=True)
+            worker = "state/audio2face/attempts/" + "b" * 32
+            context_ref = {"path": "inputs/context.json", "sha256": "c" * 64}
+            dispatch = ({}, {}, {"roots": {"state": "state"}}, context_ref)
+            speech = {"wav": {"path": "inputs/source.wav", "sha256": "d" * 64}}
+            install = {"model": {"path": "tools/model.json"}, "worker": {"path": "tools/worker"}}
+            pcm = {"path": worker + "/audio.pcm", "sha256": "e" * 64}
+            (root / "tools").mkdir()
+            (root / worker / "packets").mkdir(parents=True)
+            for path in ("tools/model.json", "tools/worker", pcm["path"], worker + "/worker.log"):
+                (root / path).touch()
+            job = {"schemaVersion": "bubo-gpu-guardian/v1", "id": key, "root": str(root),
+                   "contextPath": context_ref["path"], "contextSha256": context_ref["sha256"], "clientPid": 42,
+                   "process": {"executable": str(root / "tools/worker"), "log": str(root / worker / "worker.log"),
+                               "arguments": ["--stream", str(root / "tools/model.json"), str(root / pcm["path"]),
+                                             str(root / worker / "packets"), "--pcm-sha256", pcm["sha256"]],
+                               "inputs": [pcm], "parentVerifiedWave": speech["wav"]}}
+            outcome = {"schemaVersion": "bubo-gpu-guardian/v1", "id": key, "status": "failed", "nativeRetired": True}
+            (location / "job.json").write_text(json.dumps(job), encoding="utf-8")
+            (location / "result.json").write_text(json.dumps(outcome), encoding="utf-8")
+            verify = lambda pid: verify_guardian(root, dispatch, pid, set(), worker, speech, install, "canceled", None)
+            self.assertTrue(verify(42)["path"].endswith("/result.json"))
+            with self.assertRaisesRegex(ValueError, "exact apphost"):
+                verify(43)
+            for changed in ({"status": "succeeded"}, {"nativeRetired": False}):
+                (location / "result.json").write_text(json.dumps(dict(outcome, **changed)), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "terminal and retirement"):
+                    verify(42)
+
     def test_controlled_pipe_needs_actual_measured_movement_and_exact_ranges(self):
         clock = {"rate": 24_000, "length": "4"}
         opened = {"speech": {"clock": clock}, "ticket": {"session": "fixture", "generation": 1}}
         rig = {"rigFingerprint": "rig"}
         open_ref = {"path": "open.json", "sha256": "unused"}
-        events = {"motion": (2, 2, {"channel": "jaw", "minimumValue": .2, "maximumValue": .8})}
+        events = {"motion": (2, 2, {"channel": "jaw", "minimumValue": -.8, "maximumValue": -.2})}
 
         def reply(operation, **fields):
             if operation == "open":
@@ -421,7 +667,8 @@ class Fixtures(unittest.TestCase):
             if operation == "read-audio":
                 data.update(frames=2, samples=[.01, .02])
             if operation == "present":
-                data.update(pose="Applied", values=[.5])
+                final = fields["position"] == "4"
+                data.update(pose="Ended" if final else "Applied", values=[0 if final else -.5])
             if operation == "flush":
                 data["end"] = "4"
             return {"status": "accepted", "data": data}
@@ -439,6 +686,15 @@ class Fixtures(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "did not present visible, nonneutral"):
             run(static, "close")
 
+        for state, value in (("Applied", -.5), ("Ended", -.5), ("unexpected", 0)):
+            def sticky(operation, **fields):
+                result = reply(operation, **fields)
+                if operation == "present" and fields["position"] == "4":
+                    result["data"].update(pose=state, values=[value])
+                return result
+            with self.subTest(state=state, value=value), self.assertRaisesRegex(ValueError, "neutral pose|unknown pose state"):
+                run(sticky, "close")
+
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(pipe_client() if sys.argv[1:] == ["--pipe-client"] else main())
