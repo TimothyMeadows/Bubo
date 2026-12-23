@@ -428,6 +428,16 @@ public sealed class HostExecutionContext
         throw Invalid("Read is outside the host-declared roots and exact references");
     }
 
+    /// <summary>Admit an input directory that neither contains nor belongs to a writable scope.</summary>
+    public string ResolveInputDirectory(string path)
+    {
+        var full = ResolveReadPath(path);
+        if (!inputRoots.Any(scope => IsWithin(full, Full(Root, scope)))
+            || writeRoots.Any(scope => IsWithin(full, Full(Root, scope)) || IsWithin(Full(Root, scope), full)))
+            throw Invalid("The directory must be in a host-declared input-only root disjoint from writable scopes");
+        return full;
+    }
+
     public void EnsureWriteAllowed(string path) => _ = ResolveWritePath(path);
 
     /// <summary>Admit a write and return the same checked canonical full path.</summary>

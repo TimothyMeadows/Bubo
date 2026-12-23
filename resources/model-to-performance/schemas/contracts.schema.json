@@ -4,6 +4,9 @@
   "title": "Bubo API 2 facial performance contracts",
   "oneOf": [
     { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/providerBundle" },
+    { "$ref": "#/$defs/providerBundleTerms" },
+    { "$ref": "#/$defs/providerBundleAuthorization" },
     { "$ref": "#/$defs/rig" },
     { "$ref": "#/$defs/track" },
     { "$ref": "#/$defs/timedVisemes" },
@@ -479,6 +482,94 @@
       "then": { "required": ["notices"] },
       "else": { "not": { "required": ["notices"] } }
     },
+    "bundleProvision": {
+      "type": "object", "additionalProperties": false,
+      "required": ["bundle"],
+      "properties": {
+        "bundle": { "$ref": "#/$defs/identity" },
+        "authorization": { "$ref": "#/$defs/identity" }
+      }
+    },
+    "providerBundleText": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[!-~](?:[ -~]*[!-~])?$" },
+    "providerBundlePath": {
+      "type": "string", "maxLength": 1024, "pattern": "^[A-Za-z0-9._+@-]{1,255}(?:/[A-Za-z0-9._+@-]{1,255}){0,31}$",
+      "description": "The runtime checks portable device names, traversal, normalized path collisions and reserved names."
+    },
+    "providerBundle": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "backend", "target", "version", "sourceRevision", "modelRevision", "modelId", "sourceRoot", "environment", "notices", "files"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-provider-bundle/v1" },
+        "backend": { "enum": ["audio2face-3d-regression", "audio2face-3d-diffusion", "gnm-head", "gnm-prediction"] },
+        "target": { "enum": ["win-x64", "linux-x64"] },
+        "version": { "type": "string", "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,78}[a-z0-9])?$" },
+        "sourceRevision": { "type": "string", "pattern": "^[a-f0-9]{40}$" },
+        "modelRevision": { "$ref": "#/$defs/providerBundleText" },
+        "modelId": { "$ref": "#/$defs/id" },
+        "sourceRoot": { "$ref": "#/$defs/providerBundlePath" },
+        "environment": {
+          "type": "object", "additionalProperties": false,
+          "required": ["abi", "toolchain", "dependencies", "buildSettings", "cacheLayout"],
+          "properties": {
+            "abi": { "$ref": "#/$defs/providerBundleText" },
+            "toolchain": { "$ref": "#/$defs/providerBundleText" },
+            "cacheLayout": { "$ref": "#/$defs/providerBundleText" },
+            "dependencies": {
+              "type": "array", "maxItems": 1024, "items": {
+                "type": "object", "additionalProperties": false, "required": ["id", "version"],
+                "properties": { "id": { "$ref": "#/$defs/id" }, "version": { "$ref": "#/$defs/providerBundleText" } }
+              }
+            },
+            "buildSettings": { "type": "array", "maxItems": 256, "items": { "$ref": "#/$defs/providerBundleText" } }
+          }
+        },
+        "notices": {
+          "type": "array", "minItems": 1, "maxItems": 32768, "uniqueItems": true,
+          "items": { "$ref": "#/$defs/providerBundlePath" }
+        },
+        "files": {
+          "type": "array", "minItems": 1, "maxItems": 32768, "items": {
+            "type": "object", "additionalProperties": false, "required": ["path", "sha256", "bytes"],
+            "properties": {
+              "path": { "$ref": "#/$defs/providerBundlePath" },
+              "sha256": { "$ref": "#/$defs/sha256" },
+              "bytes": { "type": "integer", "minimum": 0, "maximum": 8589934592 },
+              "executable": { "type": "boolean", "default": false }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "backend": { "enum": ["gnm-head", "gnm-prediction"] } } },
+      "then": { "properties": { "target": { "const": "win-x64" }, "sourceRevision": { "const": "c665e65c75c016c48e118fa160d2d3db5fcf3de4" } } },
+      "else": { "properties": { "sourceRevision": { "const": "1ca0f02535ed774f5dbcd724a31cd486368dc783" } } }
+    },
+    "providerBundleTerms": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "task", "bundle", "notices", "accepted", "expiresAt"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-provider-bundle-terms/v1" },
+        "task": { "$ref": "#/$defs/id" },
+        "bundle": { "$ref": "#/$defs/identity" },
+        "notices": { "type": "array", "minItems": 1, "maxItems": 32768, "uniqueItems": true, "items": { "$ref": "#/$defs/identity" } },
+        "accepted": { "const": true },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "providerBundleAuthorization": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "task", "purpose", "bundle", "terms", "destination", "authorized", "expiresAt", "evidence"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-provider-bundle-authorization/v1" },
+        "task": { "$ref": "#/$defs/id" },
+        "purpose": { "const": "materialize-local-bundle" },
+        "bundle": { "$ref": "#/$defs/identity" },
+        "terms": { "$ref": "#/$defs/identity" },
+        "destination": { "$ref": "#/$defs/providerBundlePath" },
+        "authorized": { "const": true },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "evidence": { "$ref": "#/$defs/identity" }
+      }
+    },
     "prepareCapture": {
       "type": "object",
       "additionalProperties": false,
@@ -578,7 +669,8 @@
         "rigPreparation": { "$ref": "#/$defs/identity" },
         "gnm": { "$ref": "#/$defs/gnm" },
         "prepareCapture": { "$ref": "#/$defs/prepareCapture" },
-        "registration": { "$ref": "#/$defs/registration" }
+        "registration": { "$ref": "#/$defs/registration" },
+        "bundleProvision": { "$ref": "#/$defs/bundleProvision" }
       },
       "allOf": [
         {
@@ -668,10 +760,11 @@
         },
         {
           "if": { "properties": { "operation": { "const": "provision" } } },
-          "then": { "required": ["registration"] },
+          "then": { "oneOf": [{ "required": ["registration"] }, { "required": ["bundleProvision"] }] },
           "else": {
-            "if": { "properties": { "operation": { "not": { "const": "setup" } } } },
-            "then": { "not": { "required": ["registration"] } }
+            "if": { "properties": { "operation": { "const": "setup" } } },
+            "then": { "not": { "required": ["registration", "bundleProvision"] } },
+            "else": { "not": { "anyOf": [{ "required": ["registration"] }, { "required": ["bundleProvision"] }] } }
           }
         }
       ]

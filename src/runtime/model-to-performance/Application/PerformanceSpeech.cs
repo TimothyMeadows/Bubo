@@ -6,7 +6,7 @@ namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService
 {
-    internal const string SdkRevision = "1ca0f02535ed774f5dbcd724a31cd486368dc783";
+    internal const string SdkRevision = ProviderBundle.Audio2FaceSourceRevision;
     internal TimeProvider SpeechTime { get; init; } = TimeProvider.System;
     internal const string ConditioningProfile = "audio2emotion-v2.2";
     internal const string ConditioningRelease = "ce1358310179ed7f6b6ea63fe4fa9de5694c1b87";

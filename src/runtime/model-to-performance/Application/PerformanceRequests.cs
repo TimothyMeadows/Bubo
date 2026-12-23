@@ -16,12 +16,15 @@ public sealed record PerformanceRequest(string SchemaVersion, string RequestId, 
     public PrepareCaptureRequest? PrepareCapture { get; init; }
     public ContactTimingRequest? ContactTiming { get; init; }
     public FileIdentity? RigPreparation { get; init; }
+    public PerformanceBundleProvisionRequest? BundleProvision { get; init; }
 }
 
 public sealed record ContactTimingRequest(FileIdentity Report, FileIdentity Probes, FileIdentity Annotations);
 
 public sealed record PerformanceRegistrationRequest(string Backend, FileIdentity Installation, FileIdentity Terms,
     FileIdentity[]? Notices = null);
+
+public sealed record PerformanceBundleProvisionRequest(FileIdentity Bundle, FileIdentity? Authorization = null);
 
 public sealed record BufferedStreamRequest(bool OptIn, FileIdentity Open, string Endpoint)
 {
@@ -61,6 +64,9 @@ internal static partial class PerformanceRequests
             && registration.TryGetProperty("notices", out _) && registration.TryGetProperty("backend", out var backend)
             && backend.ValueKind == JsonValueKind.String && backend.GetString() is "gnm-head" or "gnm-prediction")
             throw new InvalidOperationException("GNM registration uses installation-declared notices and must omit the request notices field.");
+        if (request.TryGetProperty("bundleProvision", out var provision) && provision.ValueKind == JsonValueKind.Object
+            && provision.TryGetProperty("authorization", out var bundleAuthorization) && bundleAuthorization.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("Omit bundle authorization for an unsigned plan or supply an exact authorization reference.");
     }
 
     internal static void ValidateRecipeShape(JsonElement recipe)
@@ -96,8 +102,9 @@ internal static partial class PerformanceRequests
             || (operation == "prepare-capture") != (request.PrepareCapture is not null)
             || (operation == "stream") != (request.Stream is not null)
             || (operation == "move-directory") != (request.DirectoryMove is not null)
-            || request.Registration is not null && operation is not ("setup" or "provision")
-            || request.Registration is null && operation == "provision"
+            || (request.Registration is not null || request.BundleProvision is not null) && operation is not ("setup" or "provision")
+            || request.Registration is not null && request.BundleProvision is not null
+            || request.Registration is null && request.BundleProvision is null && operation == "provision"
             || (operation == "contact-qa") != (request.ContactProbes is not null)
             || (operation == "contact-timing") != (request.ContactTiming is not null)
             || (operation == "calibrate") != (request.Calibration is not null))

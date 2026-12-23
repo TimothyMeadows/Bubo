@@ -6,7 +6,7 @@ namespace Bubo.Performance.Application;
 
 public sealed partial class PerformanceService
 {
-    public const string GnmSourceRevision = "c665e65c75c016c48e118fa160d2d3db5fcf3de4";
+    public const string GnmSourceRevision = ProviderBundle.GnmSourceRevision;
     const string GnmSharedState = ".hephaera/.cache/local-media/shared-state";
     const string GnmInputSchema = "bubo-gnm-source/v1";
     const string GnmRootPrefix = "model-to-performance/gnm/";
