@@ -69,6 +69,8 @@ Keep reports in private fixture storage. The protected timeout bounds pipe frami
 
 The default live observer advances a controlled cursor. On Windows, add `--device-index INDEX` to play the authorized recording on the selected WinMM output. The observer prefeeds a bounded queue of mono PCM16 at the admitted sample rate, presents poses at positions reported by the device stream, and resets that stream on exit. A cancellation must have PCM pending immediately before the reset as well as incomplete native inference. Use verification windows suitable for the device's reported sample-position granularity and a long enough take to exercise that cancellation. Elapsed observations measure the protected pipe and reported device cursor. Acoustic latency, game-device load, visual evaluation and asset acceptance remain separate. [Test the same device path with a prepared synthetic line](docs/BUFFERED_FACE_PLAYBACK.md#verify-locally).
 
+The [prepared live browser fixture](docs/BUFFERED_FACE_PLAYBACK.md#verify-a-browser-actor-driven-by-live-pcm) drives a rendered Three.js actor through the protected pipe using a muted Web Audio render graph. It checks a deliberately starved queue, same-session resume, complete drain and active interruption.
+
 The Babylon.js and Phaser browser fixture uses a two-second, 24 kHz unvoiced Blender export with split-primitive morphs, a local jaw rotation and a separate `ForgeIdle` body clip. The reference producer is Hephaera `c25b2bcfbb9ea5b1b170b560e90d00c3d6d27083` with its Bubo #64 pin `6f57154fc3638838e7c469ca442045879865f4d4` and Blender 4.5.18 LTS. In a disposable Hephaera source checkout at that revision, build the pinned runtime and generate both installed fixtures.
 
 ```bash

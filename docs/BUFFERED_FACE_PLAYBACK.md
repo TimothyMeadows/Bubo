@@ -87,3 +87,19 @@ python -B tests/test-performance-live-device.py \
 ```
 
 The fixture checks that the protected pipe delivers the original synthetic PCM, observes a matching authored jaw pose at device-reported positions, and binds both terminal receipts to their exact sessions. In the cancel case it pauses the device and confirms unread PCM and a driver-owned header immediately before reset. The optional evidence flag retains two disposable fixture projects under `.bubo/live-device-fixture/`. Ordinary tests use `--self-test` and leave the audio output idle. This fixture qualifies the prepared path through the selected device stream. Acoustic latency, native inference and gameplay acceptance need their own runs.
+
+## Verify a browser actor driven by live PCM
+
+The Windows browser fixture launches the verified Bubo apphost with two fresh protected sessions and renders the sealed synthetic Blender actor in Three.js. The local test page connects to the named pipe through its browser controller. The browser uses a 24 kHz AudioWorklet whose sample count advances when it writes prepared PCM to the audio graph. The fixture mutes the final output. It records the consumed PCM digest, actor pose, body and prop movement, and the second actor's separate jaw state. The normal session deliberately drains its worklet queue, checks the held audio position and pose, resumes at the next sample and closes after complete playback. The interruption session checks pending audio, resets the worklet, and rejects a callback from the retired generation.
+
+Use the silent two-second portable package from the [Godot fixture producer](../tests/performance-godot/README.md), the matching clean local Bubo build receipt, and existing local Three.js r180 and Playwright Core modules. Supply the browser executable and a fresh evidence directory. The output retains private synthetic fixture inputs, browser observations, the held and neutral renders from the same camera, and exact start and terminal receipts.
+
+```powershell
+python -B tests/test-performance-live-browser.py --self-test
+python -B tests/test-performance-live-browser.py --bubo $bubo --revision $revision `
+  --catalogue $catalogue --build-receipt-sha256 $receiptSha256 --node $node `
+  --browser $edge --playwright $playwrightEntry --three $threePackage `
+  --package $portable --package-sha256 $packageSha256 --evidence .bubo/live-browser-qualification
+```
+
+This run measures prepared PCM rendered by the browser audio graph and the matching Three.js scene. Pose lag describes the difference between the latest worklet sample reported to the page and the sample used to render the pose. The separate WinMM fixture measures the selected device stream. Native inference, acoustic latency and game-device acceptance require their own runs.
