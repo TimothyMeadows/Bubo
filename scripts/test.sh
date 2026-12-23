@@ -6,7 +6,17 @@ configuration="${1:-Release}"
 mkdir -p .bubo/test-temp
 export TMPDIR="$root/.bubo/test-temp"
 for project in src/Bubo.Host.Tests/Bubo.Host.Tests.csproj src/runtime/proof-to-model/Tests/RuntimeTests.csproj src/runtime/model-to-animation/Tests/RuntimeTests.csproj src/runtime/model-to-action/Tests/RuntimeTests.csproj src/runtime/model-to-performance/Tests/Performance.Tests.csproj src/media/Tests/Media.Tests.csproj src/runtime/floor-plan-to-model/Tests/FloorPlan.Tests.csproj src/runtime/schematic-to-model/Tests/Schematic.Tests.csproj; do
-  dotnet run --project "$project" -c "$configuration" --no-build
+  if [[ "$project" == src/runtime/model-to-performance/* && "$(uname -s)" == Linux ]]; then
+    (
+      # .NET names the Unix socket under TMPDIR, which may exceed the address limit in a deep checkout.
+      performance_temp="$(mktemp -d /tmp/bubo-performance.XXXXXXXX)"
+      trap 'rm -rf -- "$performance_temp"' EXIT
+      TEMP="$performance_temp" TMP="$performance_temp" TMPDIR="$performance_temp" \
+        dotnet run --project "$project" -c "$configuration" --no-build
+    )
+  else
+    dotnet run --project "$project" -c "$configuration" --no-build
+  fi
 done
 dotnet run --project src/runtime/vfx-assets/Tests/Vfx.Tests.csproj -c "$configuration" --no-build -- --cli "src/Bubo.Cli/bin/$configuration/net10.0/bubo.dll"
 dotnet run --project src/runtime/image-to-splat/Tests/Splat.Tests.csproj -c "$configuration" --no-build

@@ -254,6 +254,7 @@ def timed_viseme_fixture(project, clock, output, admit, save, ref, invoke, valid
     path = "inputs/viseme-speech.json"
     (project / path).write_bytes(result.stdout)
     speech = admit(ref(path))
+    # Test-only scope for synthetic controls. Real recorded speech is checked in the receiving host.
     grant = admit(save("inputs/viseme-grant.json", {
         "schemaVersion": "bubo-performance-input-authorization/v1", "task": "fixture",
         "purpose": "model-to-performance", "scope": "speech-animation", "source": speech,
@@ -266,7 +267,7 @@ def timed_viseme_fixture(project, clock, output, admit, save, ref, invoke, valid
     track = json.loads((project / composed["curves"]["path"]).read_bytes())["channels"][0]
     assert track["id"] == "lip-seal" and {"tick": "6001", "value": 1} in track["keys"], track
     assert track["keys"][-1] == {"tick": clock["length"], "value": 0}, track
-    print("PASS: authored timed visemes enter protected speech composition and retain a subframe closure.")
+    print("PASS: synthetic timed-viseme fixture enters protected composition and retains a subframe closure.")
 
 
 def gnm_producer_admission(project, context, policy, clock, admit, save, invoke):

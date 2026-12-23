@@ -80,6 +80,8 @@ Each cue specifies a complete pose at its exact sample. Controls omitted by that
 
 Register the output as an imported `speech` track with `speech-animation` authorization. In Hephaera, bind its SHA-256 and the approved recording and playable interval in the imported-speech ancestry record, with independent evidence for the table, cues and listening checks. The compiler reads only the cue sheet. It performs no inference or audio alignment and grants no input, review or distribution authority. Use the usual package contact and timing checks on the exported result.
 
+The CPU composition fixture uses a synthetic scope for its own test data. To qualify your recording, use the [host walkthrough for authored timed visemes](https://github.com/TimothyMeadows/Hephaera/blob/main/docs/MODEL_TO_PERFORMANCE.md#author-speech-with-timed-visemes) with the existing current dialogue-use grant, track-use grant and independent imported-speech review for the exact selected files.
+
 ### Calibrated expression over replacement speech
 
 When your host supports Bubo's `performance.schemaVersions.recipeExpressionResidual` capability, select `bubo-performance-recipe/v2` for a generated or hybrid clip and add `expressionResidual` to the recipe. Existing v1 recipes and portable packages keep their original wire contracts.
