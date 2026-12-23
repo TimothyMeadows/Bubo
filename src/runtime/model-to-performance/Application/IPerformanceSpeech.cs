@@ -148,7 +148,11 @@ public enum Audio2FacePacketKind { Open, Frames, Complete }
 public sealed record Audio2FaceLiveWorker(DecodedWave PlayableAudio, int ProviderSampleCount,
     string PacketDirectory, Task Completion,
     Func<Audio2FacePacketKind, int, CancellationToken, Task<byte[]?>> ReadPacket,
-    Func<int, CancellationToken, Task> VerifyClosedPackets);
+    Func<int, CancellationToken, Task> VerifyClosedPackets)
+{
+    public Task<GpuGuardianOutcome?>? GuardianOutcome { get; init; }
+    public Action<CancellationToken>? VerifyStoppedPackets { get; init; }
+}
 
 public interface IPerformanceSpeech
 {
@@ -168,4 +172,7 @@ public interface IPerformanceSpeech
 
     Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
         CancellationToken cancellation) => throw new PlatformNotSupportedException("Incremental Audio2Face is unavailable.");
+
+    Audio2FaceLiveWorker StartLive(SpeechNativeInput input, Action revalidate, Func<CancellationToken, Task> reserve,
+        CancellationToken stopRequested, CancellationToken cancellation) => StartLive(input, revalidate, reserve, cancellation);
 }

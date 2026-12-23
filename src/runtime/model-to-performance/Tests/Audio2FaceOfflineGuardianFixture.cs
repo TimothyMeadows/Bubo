@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -22,6 +24,8 @@ internal static class Audio2FaceOfflineGuardianFixture
     const string RigLimitFixture = "BUBO_TEST_GUARDIAN_LIVE_RIG_LIMIT";
     const string LiveRigFile = "inputs/live-rig.json";
     const string RigReadMarker = "guardian-live-rig-observation.txt";
+    const string LiveStopMode = "native-live-cooperative-stop";
+    const int LiveStopSamples = 800;
 
     internal static Task<int> ServeGuardian(string[] arguments)
     {
@@ -61,6 +65,8 @@ internal static class Audio2FaceOfflineGuardianFixture
 
     internal static int Worker(string[] arguments)
     {
+        if (arguments is ["--stream", var streamModel, var streamPcm, var packets, "--pcm-sha256", var streamDigest])
+            return StopWorker(streamModel, streamPcm, packets, streamDigest);
         var diffusion = arguments is ["--diffusion", "2", "30", "1", ..];
         var fields = diffusion ? arguments[4..] : arguments;
         var conditioned = fields is [_, _, _, "--pcm-sha256", _, "--internal-audio2emotion-v2.2", _];
@@ -123,6 +129,56 @@ internal static class Audio2FaceOfflineGuardianFixture
         return 0;
     }
 
+    static int StopWorker(string model, string pcm, string packets, string digest)
+    {
+        using var descriptor = JsonDocument.Parse(File.ReadAllBytes(model));
+        if (descriptor.RootElement.GetProperty("fixtureMode").GetString() != LiveStopMode || Workspace.Hash(pcm) != digest)
+            return 43;
+
+        void Publish(string name, Action<BinaryWriter> write)
+        {
+            var final = Path.Combine(packets, name);
+            var pending = final + ".pending";
+            using (var writer = new BinaryWriter(File.Create(pending))) write(writer);
+            File.Move(pending, final);
+        }
+
+        Directory.CreateDirectory(packets);
+        Publish("open.bin", writer =>
+        {
+            writer.Write("BUBOAFS1"u8);
+            foreach (var value in new[] { Rate, 60, 1, LiveStopSamples, 1 }) writer.Write(value);
+            writer.Write((byte)0);
+            writer.Write((byte)3);
+            writer.Write("jaw"u8);
+        });
+        Publish("frames-00000000.bin", writer =>
+        {
+            writer.Write("BUBOAFB1"u8);
+            writer.Write(0);
+            writer.Write(533);
+            writer.Write(2);
+            writer.Write(0L);
+            writer.Write(267L);
+            writer.Write(0f);
+            writer.Write(267L);
+            writer.Write(533L);
+            writer.Write(.5f);
+        });
+        var pid = Path.Combine(Environment.CurrentDirectory, "cooperative-worker-pid.bin");
+        using (var writer = new BinaryWriter(File.Create(pid + ".pending"))) writer.Write(Environment.ProcessId);
+        File.Move(pid + ".pending", pid);
+
+        // This is the simulated solver's safe checkpoint. No more callbacks or
+        // completion are emitted. Only the actual guardian can drive its stdin.
+        var line = Console.ReadLine();
+        if (line is not { Length: 70 } || line.Split(' ') is not ["stop", var job, var nonce]
+            || !Guid.TryParseExact(job, "N", out _) || !Guid.TryParseExact(nonce, "N", out _)) return 43;
+        Console.Write("stopped " + job + " " + nonce + "\n");
+        Console.Out.Flush();
+        return 42;
+    }
+
     internal static async Task Run(Action<bool, string> check)
     {
         var apphost = Environment.ProcessPath;
@@ -158,14 +214,49 @@ internal static class Audio2FaceOfflineGuardianFixture
                     "native-generate-inventory-withdrawal", "native-generate-inventory-model", "native-generate-reservation-expiry" })
                     await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
                 if (OperatingSystem.IsWindows())
+                {
                     foreach (var mode in new[] { "native-live-refuse", "native-live-cap", "native-live-prepare-withdrawal",
                         "native-live-prepare-expiry", "native-live-lease-eof", "native-live-reservation-expiry" })
                         await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, mode)).FullName, apphost, mode, check);
+                    await RunCase(Directory.CreateDirectory(Path.Combine(root.FullName, LiveStopMode)).FullName, apphost, LiveStopMode, check);
+                }
                 else Console.WriteLine("NOT RUN: live preparation CPU fixture requires the Windows x64 worker ABI.");
             }
             else Console.WriteLine("NOT RUN: full public Generate and StartLive CPU worker fixtures require an x64 apphost.");
         }
-        finally { root.Delete(recursive: true); }
+        finally { await DeleteFixture(root); }
+    }
+
+    internal static async Task RunCooperativeStop(Action<bool, string> check)
+    {
+        var apphost = Environment.ProcessPath;
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64 || apphost is null
+            || Path.GetFileNameWithoutExtension(apphost).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("NOT RUN: cooperative CPU stream fixture requires a built Windows x64 apphost.");
+            return;
+        }
+        var root = Directory.CreateTempSubdirectory("bubo-audio2face-cooperative-stop-");
+        try { await RunCase(root.FullName, apphost, LiveStopMode, check); }
+        finally { await DeleteFixture(root); }
+    }
+
+    static async Task DeleteFixture(DirectoryInfo root)
+    {
+        for (var retry = 0; ; retry++)
+        {
+            try
+            {
+                root.Delete(recursive: true);
+                return;
+            }
+            catch (Exception error) when (OperatingSystem.IsWindows() && retry < 20
+                && error is (UnauthorizedAccessException or IOException))
+            {
+                // A retired process image can remain briefly unavailable for deletion on Windows.
+                await Task.Delay(100);
+            }
+        }
     }
 
     static async Task RunCase(string root, string apphost, string mode, Action<bool, string> check)
@@ -199,6 +290,7 @@ internal static class Audio2FaceOfflineGuardianFixture
         var inventoryModelChange = mode == "native-generate-inventory-model";
         var stageControl = prepareWithdrawal || prepareExpiry || leaseEof || reservationExpiry || inventoryWithdrawal || inventoryModelChange;
         var nativeLive = mode.StartsWith("native-live-", StringComparison.Ordinal);
+        var cooperativeLive = mode == LiveStopMode;
         var realPreparation = publicGenerate || nativePublic;
         var workerName = (realPreparation ? "bubo-audio2face" : Image) + (OperatingSystem.IsWindows() ? ".exe" : "");
         var tool = Directory.CreateDirectory(Path.Combine(root, ToolRoot));
@@ -263,8 +355,8 @@ internal static class Audio2FaceOfflineGuardianFixture
             mode == "native-expired-grant" ? DateTimeOffset.UnixEpoch : expiry, true));
         var mapping = new Audio2FaceMap("bubo-audio2face-map/v1", [new("skin", "jaw", "jaw", 0)]);
         var map = Json("inputs/map.json", mapping);
-        var clock = new Clock(Rate, new Tick(2));
-        var speechSelection = new SpeechRequest(source, authorization, installationRef, terms, map, clock, new Tick(0), new Tick(2));
+        var clock = new Clock(Rate, new Tick(cooperativeLive ? LiveStopSamples : 2));
+        var speechSelection = new SpeechRequest(source, authorization, installationRef, terms, map, clock, new Tick(0), clock.Length);
         var liveRig = Json(LiveRigFile, new Rig("bubo-face-rig/v1", new string('e', 64),
             [new("jaw", "articulation", new("shapeKeyWeight", "Face", "Jaw"), 0, 0, 1)]));
         var liveAdmission = Json("inputs/live-admission.json", new Audio2FaceLiveAdmission("bubo-audio2face-live-admission/v1", TaskId,
@@ -281,6 +373,24 @@ internal static class Audio2FaceOfflineGuardianFixture
         var references = new List<object> { Reference(policy, "policy"), Reference(installationRef, "input"), Reference(terms, "rights"),
             Reference(authorization, "rights"), Reference(source, "input"), Reference(unrelated, "input"), Reference(map, "input"),
             Reference(request, "input"), Reference(liveAdmission, "rights"), Reference(liveRig, "input") };
+        (string Endpoint, BufferedPerformanceTicket Ticket, FileIdentity Open, FileIdentity Request)? liveStop = null;
+        if (cooperativeLive)
+        {
+            var endpoint = BufferedPerformancePipe.CreateEndpoint();
+            var ticket = new BufferedPerformanceTicket(Guid.NewGuid(), 1);
+            var limits = new LivePerformanceLimits(Rate, 1, LiveStopSamples, 512, 8, 260, 267, 267, 267,
+                LiveStopSamples, TimeSpan.FromSeconds(25), LiveUnderrun.HoldThenRelease);
+            var open = Json("inputs/live-open.json", new Audio2FaceLiveOpen("bubo-audio2face-live-open/v1", true,
+                ticket, speechSelection, liveRig, liveAdmission, limits));
+            var stream = Json("inputs/live-request.json", new
+            {
+                schemaVersion = "bubo-performance-request/v1", requestId = "guardian-stream", operation = "stream",
+                stream = new BufferedStreamRequest(true, open, endpoint) { Profile = "audio2face-3d-regression" }
+            });
+            references.Add(Reference(open, "input"));
+            references.Add(Reference(stream, "input"));
+            liveStop = (endpoint, ticket, open, stream);
+        }
         if (independentControl) references.Add(Reference(independent, "input"));
         Audio2EmotionNativeInput? conditioning = null;
         Audio2EmotionTerms? conditioningTerms = null;
@@ -326,6 +436,11 @@ internal static class Audio2FaceOfflineGuardianFixture
             tools = new[] { new { path = Path.Combine(root, worker.Path), worker.Sha256, kind = "audio2face" } },
             budgets = new { timeoutSeconds = 30, maxLogBytes = 32768 }, permissions = new { promotion = false, provisioning = false }
         });
+        if (liveStop is { } live)
+        {
+            await VerifyCooperativeLive(root, context, worker, source, live.Endpoint, live.Ticket, live.Open, live.Request, check);
+            return;
+        }
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         var verifyingUnderGuardian = false;
         var guardedOpens = 0;
@@ -1092,6 +1207,123 @@ internal static class Audio2FaceOfflineGuardianFixture
             }
             check(rejected && Directory.GetDirectories(Path.Combine(root, State, "gpu-guardian")).Length == 1,
                 "the original loader refuses a changed context snapshot before a second guardian starts");
+        }
+    }
+
+    static async Task VerifyCooperativeLive(string root, FileIdentity context, FileIdentity worker, FileIdentity source,
+        string endpoint, BufferedPerformanceTicket ticket, FileIdentity open, FileIdentity request, Action<bool, string> check)
+    {
+        var host = HostExecutionContext.Load(root, context.Path);
+        var workspace = new Workspace(root, host);
+        var service = new PerformanceService(workspace, host, new string('a', 64), null!, new Audio2FaceSpeech(workspace, host));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var token = timeout.Token;
+        using var pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        using var reader = new StreamReader(pipe, leaveOpen: true);
+        var serving = service.Execute("stream", request.Path, token);
+
+        async Task<JsonElement> Send(string operation, FileIdentity? exactOpen = null, BufferedPerformanceTicket? active = null,
+            long? sequence = null, Tick? position = null, int? frames = null)
+        {
+            var bytes = PerformanceJson.Encode(new { schemaVersion = "bubo-buffered-live-command/v1", operation,
+                request = exactOpen, ticket = exactOpen is null ? active ?? ticket : null, sequence, position, frames }, indented: false);
+            await pipe.WriteAsync(bytes, token);
+            await pipe.WriteAsync("\n"u8.ToArray(), token);
+            var line = await reader.ReadLineAsync(token);
+            if (line is null)
+            {
+                await serving.WaitAsync(token);
+                throw new EndOfStreamException("The cooperative CPU fixture did not answer " + operation + ".");
+            }
+            using var reply = JsonDocument.Parse(line);
+            return reply.RootElement.Clone();
+        }
+
+        static bool Status(JsonElement reply, string expected) => reply.GetProperty("status").GetString() == expected;
+        static FileIdentity Identity(string rootPath, string path) =>
+            new(Path.GetRelativePath(rootPath, path).Replace('\\', '/'), Workspace.Hash(path));
+
+        try
+        {
+            if (serving.IsCompleted) await serving;
+            await pipe.ConnectAsync(token);
+            check(Status(await Send("open", exactOpen: open), "accepted"), "the real live pipe opens the exact registered CPU request");
+            check(Status(await Send("push-audio", sequence: 0, position: new Tick(0), frames: 512), "accepted"),
+                "the real live pipe admits an incomplete range of the exact registered CPU take");
+            var attempts = workspace.Resolve("state/audio2face/attempts");
+            string? marker = null;
+            while (marker is null)
+            {
+                if (Directory.Exists(attempts))
+                    marker = Directory.GetFiles(attempts, "cooperative-worker-pid.bin", SearchOption.AllDirectories).SingleOrDefault();
+                if (marker is not null) break;
+                if (serving.IsCompleted)
+                {
+                    await serving;
+                    throw new InvalidOperationException("The live CPU worker did not reach its stop checkpoint.");
+                }
+                await Task.Delay(10, token);
+            }
+            int pid;
+            using (var binary = new BinaryReader(File.OpenRead(marker))) pid = binary.ReadInt32();
+            using var child = Process.GetProcessById(pid);
+            _ = child.Handle; // Keep the exact Windows process open for its actual exit code.
+            var directory = Path.GetDirectoryName(marker)!;
+            var attempt = Path.GetRelativePath(root, directory).Replace('\\', '/');
+            var claimPath = Directory.GetFiles(workspace.Resolve("media/model-to-performance/audio2face/" + source.Sha256),
+                "claim-*.json").Single();
+            var claim = Identity(root, claimPath);
+            using var claimDocument = JsonDocument.Parse(File.ReadAllBytes(claimPath));
+
+            int handed;
+            do
+            {
+                var audio = await Send("read-audio", frames: 512);
+                handed = audio.GetProperty("data").GetProperty("frames").GetInt32();
+                if (handed == 0) await Task.Delay(10, token);
+            } while (handed == 0);
+            var pose = (await Send("present", position: new Tick(267))).GetProperty("data");
+            check(handed == 512 && pose.GetProperty("pose").GetString() == "Applied"
+                && pose.GetProperty("values")[0].GetSingle() == .5f,
+                "the staged CPU worker's actual partial packet reaches the protected audio and facial ports");
+            check(Status(await Send("cancel", active: ticket with { Generation = 2 }), "stale") && !child.HasExited,
+                "a foreign ticket does not retire the active managed worker");
+            check(Status(await Send("cancel"), "accepted"), "the exact charged live ticket accepts cooperative stop");
+
+            var execution = await serving.WaitAsync(token);
+            await child.WaitForExitAsync(token);
+            var result = JsonSerializer.SerializeToElement(execution.Data, Workspace.Json);
+            var evidence = result.GetProperty("evidence").Deserialize<FileIdentity>(Workspace.Json)!;
+            using var receipt = JsonDocument.Parse(File.ReadAllBytes(workspace.Resolve(evidence.Path)));
+            var body = receipt.RootElement;
+            var (retired, job) = ReadGuardian(root);
+            var stop = body.GetProperty("nativeStop");
+            check(result.GetProperty("terminal").GetString() == "canceled" && !result.GetProperty("qualified").GetBoolean()
+                && Identity(root, workspace.Resolve(evidence.Path)) == evidence
+                && body.GetProperty("terminal").GetString() == "canceled"
+                && body.GetProperty("ticket").Deserialize<BufferedPerformanceTicket>(Workspace.Json) == ticket
+                && body.GetProperty("progress").Deserialize<BufferedPerformanceProgress>(Workspace.Json)
+                    == new BufferedPerformanceProgress(new Tick(512), new Tick(512), new Tick(267))
+                && body.GetProperty("workerAttempt").GetString() == attempt
+                && body.GetProperty("claim").Deserialize<FileIdentity>(Workspace.Json) == claim
+                && Identity(root, claimPath) == claim && claimDocument.RootElement.GetProperty("attempt").GetString() == attempt,
+                "the live stop receipt retains the exact charged attempt, ticket and incomplete playback progress");
+            check(stop.GetProperty("disposition").GetString() == "cooperative" && stop.GetProperty("guardianJobId").GetString() == job.Id
+                && retired.Id == job.Id && retired is { Status: "canceled", NativeRetired: true }
+                && job.ClientPid == Environment.ProcessId && job.Process.CooperativeStop && job.Process.Executable == workspace.Resolve(worker.Path)
+                && job.Process.ParentVerifiedWave == new GpuInputIdentity(source.Path, source.Sha256)
+                && job.Process.WorkingDirectory == directory && job.ContextSha256 == context.Sha256
+                && File.ReadAllText(Path.Combine(directory, "worker.log")).Contains("stopped " + job.Id, StringComparison.Ordinal)
+                && child.ExitCode == 42 && !File.Exists(Path.Combine(directory, "packets", "complete.bin")),
+                "the real guardian records the exact CPU worker acknowledgement, process exit and whole-job retirement without completion");
+        }
+        finally
+        {
+            if (!serving.IsCompleted)
+            {
+                timeout.Cancel();
+                try { await serving.WaitAsync(TimeSpan.FromSeconds(20)); } catch (OperationCanceledException) { }
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 #include "../resources/model-to-performance/audio2face/stream_packets.h"
+#include "../resources/model-to-performance/audio2face/stop_control.h"
 
 #include <array>
 #include <exception>
@@ -40,6 +41,101 @@ template<typename Action> void reject(Action action, std::string_view expected =
         return;
     }
     throw std::runtime_error("Unexpectedly accepted invalid streaming operation");
+}
+
+class ControlPipe {
+public:
+    ControlPipe() {
+#ifdef _WIN32
+        require(::CreatePipe(&reader, &writer_, nullptr, 0), "Create stop fixture pipe");
+#else
+        int handles[2];
+        require(::pipe(handles) == 0, "Create stop fixture pipe");
+        reader = handles[0];
+        writer_ = handles[1];
+#endif
+    }
+
+    ControlPipe(const ControlPipe&) = delete;
+    ControlPipe& operator=(const ControlPipe&) = delete;
+    ~ControlPipe() { close(writer_); close(reader); }
+
+    void send(std::string_view bytes) const {
+#ifdef _WIN32
+        DWORD written = 0;
+        require(::WriteFile(writer_, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)
+            && written == bytes.size(), "Write stop fixture bytes");
+#else
+        require(::write(writer_, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()), "Write stop fixture bytes");
+#endif
+    }
+
+    void finish() { close(writer_); }
+
+    StreamStopControl::Pipe reader;
+
+private:
+    StreamStopControl::Pipe writer_;
+
+    static void close(StreamStopControl::Pipe& handle) {
+#ifdef _WIN32
+        if (handle != nullptr) ::CloseHandle(handle);
+        handle = nullptr;
+#else
+        if (handle != -1) ::close(handle);
+        handle = -1;
+#endif
+    }
+};
+
+void test_stop_control() {
+    const std::string job = "01ab23456789cdef01ab23456789cdef";
+    const std::string challenge = "abc123de456f7890abc123de456f7890";
+    const auto identity = job + ' ' + challenge;
+    const auto command = "stop " + identity + '\n';
+    {
+        ControlPipe pipe;
+        StreamStopControl control(pipe.reader);
+        require(!control.poll(), "An empty open pipe is not a stop");
+        pipe.send(std::string_view(command).substr(0, 3));
+        require(!control.poll(), "A command prefix is not a stop");
+        pipe.send(std::string_view(command).substr(3, command.size() - 4));
+        require(!control.poll(), "A command without its newline is not a stop");
+        pipe.send("\n");
+        require(control.poll() == identity, "A split command must return the exact guardian job and challenge");
+    }
+    {
+        ControlPipe pipe;
+        StreamStopControl control(pipe.reader);
+        pipe.finish();
+        require(!control.poll() && !control.poll(), "Legacy EOF alone is not a stop");
+        control.require_no_partial();
+    }
+    {
+        ControlPipe pipe;
+        StreamStopControl control(pipe.reader);
+        pipe.send(command);
+        pipe.finish();
+        require(control.poll() == identity, "A complete command stays valid when its sender closes the pipe");
+    }
+    {
+        ControlPipe pipe;
+        StreamStopControl control(pipe.reader);
+        pipe.send("stop 01");
+        require(!control.poll(), "A truncated job id is not a stop");
+        reject([&] { control.require_no_partial(); }, "Incomplete Audio2Face stop command");
+        pipe.finish();
+        reject([&] { control.poll(); }, "Incomplete Audio2Face stop command");
+    }
+    for (const auto& malformed : {"STOP " + identity + '\n', "stop A" + identity.substr(1) + '\n',
+            "stop " + identity + "\r\n", "stop " + identity.substr(1) + '\n', "stop " + job + '\n',
+            "stop " + job + ' ' + challenge.substr(1) + '\n', "stop " + job + " A" + challenge.substr(1) + '\n',
+            "stop " + job + ':' + challenge + '\n', command + "x", command + command}) {
+        ControlPipe pipe;
+        StreamStopControl control(pipe.reader);
+        pipe.send(malformed);
+        reject([&] { control.poll(); }, "Malformed Audio2Face stop command");
+    }
 }
 
 void write_fixture_bytes(const std::filesystem::path& file, const std::string& bytes) {
@@ -226,11 +322,12 @@ int main(int argc, char** argv) {
         require(argc == 2, "Usage: audio2face-stream-packets-test NEW_OUTPUT_DIRECTORY");
         const std::filesystem::path root(argv[1]);
         require(std::filesystem::create_directory(root), "Test output must be fresh");
+        test_stop_control();
         test_publish_collisions(root);
         test_offline_packet(root);
         test_zero_coverage(root);
         test_packets(root);
-        std::cout << "Audio2Face offline and streaming packet tests passed without an SDK or models.\n";
+        std::cout << "Audio2Face packet and stop-control tests passed without an SDK or models.\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -6,7 +6,7 @@ using HostExecutionContext = Bubo.Host.HostExecutionContext;
 using Bubo.Media.Domain;
 using Hephaera.AssetProduction;
 
-if(args.Length>=2 && args[0]=="gpu-guardian" && args[1]=="run")return await GpuGuardian.Serve(args[2..]);
+if(args.Length>=2 && args[0]=="gpu-guardian" && args[1]=="run")return await GpuGuardianFixtures.ServeGuardian(args[2..]);
 if(args.Length>0 && args[0].StartsWith("--owned-",StringComparison.Ordinal))return await GpuGuardianFixtures.Child(args);
 if(args is ["--verify-installed-python",var project,var contextFile,var environment,var pythonBase,var wheelhouse,var archive,var catalogFile,var specFile])
 {

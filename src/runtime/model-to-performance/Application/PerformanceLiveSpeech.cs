@@ -40,6 +40,8 @@ public sealed partial class PerformanceService
         });
         using var pipe = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         using var retirement = CancellationTokenSource.CreateLinkedTokenSource(pipe.Token);
+        using var playback = CancellationTokenSource.CreateLinkedTokenSource(retirement.Token);
+        using var cooperativeStop = new CancellationTokenSource();
         using var deadline = new CancellationTokenSource();
         using var deadlineRegistration = deadline.Token.Register(pipe.Cancel);
         CancellationTokenRegistration endpointRegistration = default;
@@ -72,9 +74,9 @@ public sealed partial class PerformanceService
                 using var activeReservation = CancellationTokenSource.CreateLinkedTokenSource(reserveToken, retirement.Token);
                 admitted.VerifyPlaybackAuthority(activeReservation.Token);
                 await admitted.Speech.Reserve(activeReservation.Token);
-            }, retirement.Token);
+            }, cooperativeStop.Token, retirement.Token);
             worker = startedWorker;
-            workerMonitor = InterruptOnFailure(startedWorker.Completion);
+            workerMonitor = InterruptOnFailure(startedWorker.Completion, retirement.Token, cooperativeStop.Token);
             verifyPlaybackAuthority = () =>
             {
                 admitted.VerifyPlaybackAuthority(pipe.Token);
@@ -82,18 +84,20 @@ public sealed partial class PerformanceService
                     throw new IOException("The owned Audio2Face worker failed.", startedWorker.Completion.Exception);
             };
             var source = new Audio2FacePacketSource(startedWorker, input, admitted.Channels, admitted.Neutral,
-                admitted.Limits.FacialCapacity, retirement);
+                admitted.Limits.FacialCapacity, playback);
             reader = source.Completion;
-            readerMonitor = InterruptOnFailure(reader);
+            readerMonitor = InterruptOnFailure(reader, playback.Token);
             return new InferredPerformanceTransport(admitted.Ticket, input.Clock, admitted.RigFingerprint,
                 admitted.Channels, admitted.Neutral, startedWorker.PlayableAudio.Samples, admitted.Limits, admitted.ExpiresAt,
                 source, time, retirement.Token);
         }
 
-        async Task InterruptOnFailure(Task completion)
+        async Task InterruptOnFailure(Task completion, CancellationToken stopped, CancellationToken beforeLaunchStop = default)
         {
             try { await completion; }
-            catch (OperationCanceledException) when (retirement.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (stopped.IsCancellationRequested) { }
+            catch (OperationCanceledException error) when (beforeLaunchStop.IsCancellationRequested
+                && error.CancellationToken == beforeLaunchStop) { }
             catch { pipe.Cancel(); }
         }
 
@@ -112,26 +116,69 @@ public sealed partial class PerformanceService
             }
         }
 
+        void VerifyTerminal(string operation)
+        {
+            var claim = verifyReservation!.Invoke(operation == "close");
+            if (operation != "cancel") return;
+            if (claim is null || worker?.GuardianOutcome is null)
+            {
+                retirement.Cancel();
+                return;
+            }
+
+            // The pipe has retired its exact accepted ticket and released its
+            // packet reader. Keep native authority enforced during the bounded stop.
+            verifyPlaybackAuthority!.Invoke();
+            cooperativeStop.Cancel();
+        }
+
+        async Task WaitForRetirement(Task? pending, CancellationToken stopped, CancellationToken beforeLaunchStop = default)
+        {
+            if (pending is null) return;
+            try { await pending; }
+            catch (OperationCanceledException) when (stopped.IsCancellationRequested) { }
+            catch (OperationCanceledException error) when (beforeLaunchStop.IsCancellationRequested
+                && error.CancellationToken == beforeLaunchStop) { }
+            catch (Exception error) { if (failure is null or OperationCanceledException) failure = error; }
+        }
+
         try
         {
             outcome = await BufferedPerformancePipe.ServeOnce(workspace, selection.Endpoint, null, pipe.Token,
                 selection.Open, counters => progress = counters, OpenTransport, () => verifyPlaybackAuthority!.Invoke(),
-                verifyTerminal: operation => _ = verifyReservation!.Invoke(operation == "close"));
-            deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+                verifyTerminal: VerifyTerminal);
             if (outcome.Terminal is "closed" or "canceled") ObserveLiveTerminalReply?.Invoke(outcome);
             if (outcome.Terminal == "closed") verifyPlaybackAuthority!.Invoke();
         }
         catch (Exception error) { failure = error; }
         finally
         {
-            retirement.Cancel();
-            foreach (var pending in new[] { reader, authorityWatcher, worker?.Completion })
+            playback.Cancel();
+            var waitForCooperativeStop = failure is null && outcome?.Terminal == "canceled" && cooperativeStop.IsCancellationRequested;
+            if (!waitForCooperativeStop) retirement.Cancel();
+            await WaitForRetirement(reader, playback.Token);
+            await WaitForRetirement(worker?.Completion, retirement.Token, waitForCooperativeStop ? cooperativeStop.Token : default);
+            if (waitForCooperativeStop && retirement.IsCancellationRequested)
+                failure ??= new OperationCanceledException(retirement.Token);
+            if (waitForCooperativeStop && failure is null)
             {
-                if (pending is null) continue;
-                try { await pending; }
-                catch (OperationCanceledException) when (retirement.IsCancellationRequested) { }
-                catch (Exception error) { if (failure is null or OperationCanceledException) failure = error; }
+                try
+                {
+                    verifyPlaybackAuthority!.Invoke();
+                    if (worker?.GuardianOutcome is { IsCompletedSuccessfully: true } observedStop
+                        && observedStop.Result is { Status: "canceled", NativeRetired: true })
+                    {
+                        var verifyStopped = worker.VerifyStoppedPackets
+                            ?? throw new InvalidOperationException("Cooperative stop requires a verified incomplete callback stream.");
+                        verifyStopped(retirement.Token);
+                        verifyPlaybackAuthority!.Invoke();
+                    }
+                }
+                catch (Exception error) { failure = error; }
             }
+            deadline.CancelAfter(Timeout.InfiniteTimeSpan);
+            retirement.Cancel();
+            await WaitForRetirement(authorityWatcher, retirement.Token);
             if (readerMonitor is not null) await readerMonitor;
             if (workerMonitor is not null) await workerMonitor;
             endpointRegistration.Dispose();
@@ -152,13 +199,18 @@ public sealed partial class PerformanceService
             not null => "failed",
             _ => outcome!.Terminal
         };
+        var guardian = worker?.GuardianOutcome is { IsCompletedSuccessfully: true } observed ? observed.Result : null;
+        var nativeStop = terminal == "canceled" && claim is not null && cooperativeStop.IsCancellationRequested
+            && guardian is { NativeRetired: true, Status: "canceled" or "stop-timeout" }
+            ? new { guardianJobId = guardian.Id, disposition = guardian.Status == "canceled" ? "cooperative" : "forced-retirement" }
+            : null;
         FileIdentity? evidence = null;
         try
         {
             evidence = PerformanceJson.Write(workspace, folder + "/outcome.json", new
             {
                 schemaVersion = "bubo-audio2face-live-outcome/v1", started, terminal, open.Ticket, progress,
-                workerAttempt, claim, finishedAt = DateTimeOffset.UtcNow
+                workerAttempt, claim, nativeStop, finishedAt = DateTimeOffset.UtcNow
             });
         }
         catch (Exception publicationFailure) when (failure is not null)

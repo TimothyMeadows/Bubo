@@ -372,15 +372,7 @@ def admit(options):
     native.require(opened.get("schemaVersion") == "bubo-audio2face-live-open/v1" and opened.get("optIn") is True
                    and speech.get("backend", PROFILE) == PROFILE and speech.get("conditioning") is None,
                    "Only an opted-in neutral regression selection is eligible for live qualification.")
-    native.require_provider_reference(context, opened["admission"], "rights")
-    native.require_provider_reference(context, opened["rig"], "input")
-    decision, _ = native.document(root, opened["admission"], 65_536, guard=guard)
-    expires = datetime.fromisoformat(decision["expiresAt"])
-    native.require(decision["schemaVersion"] == "bubo-audio2face-live-admission/v1" and decision["task"] == context["task"]
-                   and decision["purpose"] == LIVE_PURPOSE and decision["authorized"] is True
-                   and decision["speech"] == speech and decision["rig"] == opened["rig"]
-                   and expires.tzinfo is not None and datetime.now(timezone.utc) < expires,
-                   "Qualification requires the current decision for the exact authorized WAV, inference selection and rig.")
+    require_live_admission(root, context, opened, guard)
     for ref in native.provider_policies(context):
         native.hash_file(native.project_path(root, ref["path"]), ref["sha256"], 4_194_304, guard=guard)
     inputs, _ = native.provider_inputs(root, "speech", speech, context["roots"], rehash=False, context=context, guard=guard)
@@ -406,6 +398,18 @@ def admit(options):
     native.require(type(seconds) in (int, float) and 0 < seconds <= 900,
                    "Select a bounded protected live timeout of at most 900 seconds.")
     return binary, root, dispatch, opened, rig, binding, events, seconds, build, installation, expectation_ref, guard
+
+
+def require_live_admission(root, context, opened, guard):
+    native.require_provider_reference(context, opened["admission"], "rights")
+    native.require_provider_reference(context, opened["rig"], "input")
+    decision, _ = native.document(root, opened["admission"], 65_536, guard=guard)
+    expires = datetime.fromisoformat(decision["expiresAt"])
+    native.require(decision["schemaVersion"] == "bubo-audio2face-live-admission/v1" and decision["task"] == context["task"]
+                   and decision["purpose"] == LIVE_PURPOSE and decision["authorized"] is True
+                   and decision["speech"] == opened["speech"] and decision["rig"] == opened["rig"]
+                   and expires.tzinfo is not None and datetime.now(timezone.utc) < expires,
+                   "Qualification requires the current decision for the exact authorized WAV, inference selection and rig.")
 
 
 def guardian_inventory(root, context):
@@ -463,7 +467,8 @@ def await_guardian_retirement(root, dispatch, apphost_pid, before, guard, deadli
             identity, directory, job_ref = owned[0]
             result, result_ref = native.document(root, directory + "/result.json", 65_536, guard=guard)
             native.require(result["schemaVersion"] == "bubo-gpu-guardian/v1" and result["id"] == identity
-                           and result["status"] in {"succeeded", "failed"} and type(result["nativeRetired"]) is bool,
+                           and result["status"] in {"succeeded", "failed", "canceled", "stop-timeout", "stopped-before-launch"}
+                           and type(result["nativeRetired"]) is bool,
                            "The exact guardian terminal record is invalid.")
             native.document(root, job_ref, 1_048_576, guard=guard, observe=remember)
             remaining(deadline)
@@ -481,7 +486,7 @@ def await_guardian_retirement(root, dispatch, apphost_pid, before, guard, deadli
     return {"status": "unconfirmed", "reason": "Guardian retirement could not be verified within the cleanup bound. " + last_error}
 
 
-def verify_guardian(root, dispatch, apphost_pid, before, worker, speech, installation, terminal, guard):
+def verify_guardian(root, dispatch, apphost_pid, before, worker, speech, installation, terminal, guard, native_stop=None):
     _, _, context, context_ref = dispatch
     created = guardian_inventory(root, context) - before
     native.require(len(created) == 1, "The exact live dispatch must own one new GPU guardian attempt.")
@@ -502,10 +507,22 @@ def verify_guardian(root, dispatch, apphost_pid, before, worker, speech, install
                    and {"path": pcm, "sha256": native.digest(arguments[5])} in process["inputs"]
                    and process["parentVerifiedWave"] == speech["wav"],
                    "The actual guardian job does not bind the selected worker, PCM or authorized source.")
+    installation_members = [installation["worker"], installation["model"], *installation["files"]]
+    native.require(all(native.file_ref(member) in process["inputs"] for member in installation_members),
+                   "The exact guardian did not bind the authorized worker and model inventory.")
+    expected = "succeeded" if terminal == "closed" else "failed"
+    if native_stop is not None:
+        native.require(terminal == "canceled" and isinstance(native_stop, dict)
+                       and set(native_stop) == {"guardianJobId", "disposition"}
+                       and native_stop["guardianJobId"] == identity
+                       and native_stop["disposition"] in ("cooperative", "forced-retirement")
+                       and process.get("cooperativeStop") is True,
+                       "Native stop evidence differs from the exact stopped guardian job.")
+        expected = "canceled" if native_stop["disposition"] == "cooperative" else "stop-timeout"
     result, result_ref = native.document(root, directory + "/result.json", 65_536, guard=guard)
     native.require(result["schemaVersion"] == "bubo-gpu-guardian/v1" and result["id"] == identity
                    and result["nativeRetired"] is True
-                   and result["status"] == ("succeeded" if terminal == "closed" else "failed"),
+                   and result["status"] == expected and (expected == "failed" or result.get("error") is None),
                    "The exact live guardian did not confirm the required native terminal and retirement.")
     native.document(root, job_ref, 1_048_576, guard=guard)
     return result_ref
@@ -564,7 +581,8 @@ def verify_live_result(root, dispatch, opened, envelope, measured, *, terminal, 
                    "The live outcome did not identify the exact owned Audio2Face worker attempt.")
     claim = native.provider_claim(root, "speech", worker, (dict(request, speech=speech), reference, context, context_ref),
                                   build, speech, native.file_ref(outcome["claim"]), guard=guard)
-    retirement = verify_guardian(root, dispatch, apphost_pid, before, worker, speech, installation, terminal, guard)
+    native_stop = outcome.get("nativeStop")
+    retirement = verify_guardian(root, dispatch, apphost_pid, before, worker, speech, installation, terminal, guard, native_stop)
     if terminal == "closed":
         complete = native.project_path(root, worker + "/packets/complete.bin")
         with native.held_file(complete, 20, minimum=20,
@@ -587,16 +605,24 @@ def verify_live_result(root, dispatch, opened, envelope, measured, *, terminal, 
         for filename in ("complete.bin", "complete.bin.pending"):
             native.require(not os.path.lexists(packet_directory / filename),
                            "The selected worker completed its callback stream before cancellation could be established.")
-    for ref, limit in ((reference, 65_536), (context_ref, 1_048_576), (open_ref, 65_536),
-                       (expectation_ref, 65_536), (opened["admission"], 65_536)):
+    for ref, limit in ((reference, 65_536), (context_ref, 1_048_576), (open_ref, 65_536), (expectation_ref, 65_536)):
         native.document(root, ref, limit, guard=guard)
     native.provider_authority(root, "speech", speech, context, installation, guard=guard)
-    return {"terminal": terminal, "outcome": outcome_ref, "claim": claim, "guardianRetirement": retirement,
-            "runtimeBuildSha256": build, "expectations": expectation_ref, **measured, **native_verdict(terminal)}
+    require_live_admission(root, context, opened, guard)
+    result = {"terminal": terminal, "outcome": outcome_ref, "claim": claim, "guardianRetirement": retirement,
+              "runtimeBuildSha256": build, "expectations": expectation_ref, **measured, **native_verdict(terminal, native_stop)}
+    if native_stop is not None:
+        result["nativeStop"] = native_stop
+    return result
 
 
-def native_verdict(terminal):
+def native_verdict(terminal, native_stop=None):
     if terminal == "canceled":
+        if native_stop is not None and native_stop["disposition"] == "cooperative":
+            return {"status": "executed"}
+        if native_stop is not None and native_stop["disposition"] == "forced-retirement":
+            return {"status": "inconclusive",
+                    "reason": "The worker did not finish a cooperative stop within the grace period and the guardian forced retirement."}
         return {"status": "inconclusive",
                 "reason": "The protected pipe acknowledged cancellation and the incomplete worker retired, but the guardian's "
                           "generic failure record cannot attribute native termination to cancellation."}
@@ -900,7 +926,8 @@ class Fixtures(unittest.TestCase):
             context_ref = {"path": "inputs/context.json", "sha256": "c" * 64}
             dispatch = ({}, {}, {"roots": {"state": "state"}}, context_ref)
             speech = {"wav": {"path": "inputs/source.wav", "sha256": "d" * 64}}
-            install = {"model": {"path": "tools/model.json"}, "worker": {"path": "tools/worker"}}
+            install = {"model": {"path": "tools/model.json", "sha256": "1" * 64},
+                       "worker": {"path": "tools/worker", "sha256": "2" * 64}, "files": []}
             pcm = {"path": worker + "/audio.pcm", "sha256": "e" * 64}
             (root / "tools").mkdir()
             (root / worker / "packets").mkdir(parents=True)
@@ -911,7 +938,7 @@ class Fixtures(unittest.TestCase):
                    "process": {"executable": str(root / "tools/worker"), "log": str(root / worker / "worker.log"),
                                "arguments": ["--stream", str(root / "tools/model.json"), str(root / pcm["path"]),
                                              str(root / worker / "packets"), "--pcm-sha256", pcm["sha256"]],
-                               "inputs": [pcm], "parentVerifiedWave": speech["wav"]}}
+                               "inputs": [pcm, install["worker"], install["model"]], "parentVerifiedWave": speech["wav"]}}
             outcome = {"schemaVersion": "bubo-gpu-guardian/v1", "id": key, "status": "failed", "nativeRetired": True}
             (location / "job.json").write_text(json.dumps(job), encoding="utf-8")
             (location / "result.json").write_text(json.dumps(outcome), encoding="utf-8")
@@ -923,6 +950,47 @@ class Fixtures(unittest.TestCase):
                 (location / "result.json").write_text(json.dumps(dict(outcome, **changed)), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "terminal and retirement"):
                     verify(42)
+            job["process"]["cooperativeStop"] = True
+            job["process"]["inputs"] = [pcm, dict(install["worker"], sha256="3" * 64), install["model"]]
+            (location / "job.json").write_text(json.dumps(job), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "authorized worker and model inventory"):
+                verify(42)
+            job["process"]["inputs"] = [pcm, install["worker"], install["model"]]
+            (location / "job.json").write_text(json.dumps(job), encoding="utf-8")
+            for disposition, status, verdict in (
+                ("cooperative", "canceled", "executed"),
+                ("forced-retirement", "stop-timeout", "inconclusive"),
+            ):
+                (location / "result.json").write_text(json.dumps(dict(outcome, status=status)), encoding="utf-8")
+                stop = {"guardianJobId": key, "disposition": disposition}
+                verify_stop = lambda proof: verify_guardian(root, dispatch, 42, set(), worker, speech, install, "canceled", None, proof)
+                self.assertTrue(verify_stop(stop)["path"].endswith("/result.json"))
+                self.assertEqual(native_verdict("canceled", stop)["status"], verdict)
+                with self.assertRaisesRegex(ValueError, "exact stopped guardian"):
+                    verify_stop(dict(stop, guardianJobId="f" * 32))
+                with self.assertRaisesRegex(ValueError, "terminal and retirement"):
+                    verify(42)
+                for change in ({"nativeRetired": False}, {"error": "contradictory failure"}):
+                    (location / "result.json").write_text(json.dumps(dict(outcome, status=status, **change)), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "terminal and retirement"):
+                        verify_stop(stop)
+
+    def test_live_decision_must_still_be_current_after_the_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            rig = {"path": "rig.json", "sha256": "d" * 64}
+            opened = {"speech": {"wav": "fixture"}, "rig": rig}
+            decision = {"schemaVersion": "bubo-audio2face-live-admission/v1", "task": "fixture",
+                        "purpose": LIVE_PURPOSE, "authorized": True, "speech": opened["speech"], "rig": rig,
+                        "expiresAt": "2030-01-01T00:00:00Z"}
+            (root / "admission.json").write_text(json.dumps(decision), encoding="utf-8")
+            _, opened["admission"] = native.document(root, "admission.json")
+            context = {"task": "fixture", "references": [dict(opened["admission"], kind="rights"), dict(rig, kind="input")]}
+            with mock.patch.object(sys.modules[__name__], "datetime", wraps=datetime) as clock:
+                clock.now.side_effect = [datetime(2029, 12, 31, tzinfo=timezone.utc), datetime(2030, 1, 1, tzinfo=timezone.utc)]
+                require_live_admission(root, context, opened, None)
+                with self.assertRaisesRegex(ValueError, "requires the current decision"):
+                    require_live_admission(root, context, opened, None)
 
     def test_controlled_pipe_needs_actual_measured_movement_and_exact_ranges(self):
         clock = {"rate": 24_000, "length": "4"}

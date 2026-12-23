@@ -54,6 +54,20 @@ static class Audio2FacePacketCaptureFixtures
             check((await closed.Read(Audio2FacePacketKind.Complete, 0, default)) is [4],
                 "Audio2Face releases the exact completion bytes after validating the retired packet inventory");
 
+            var (stopped, stoppedPath) = await Capture(root.FullName, "stopped", check);
+            Task VerifyStop()
+            {
+                stopped.VerifyStopped(default);
+                return Task.CompletedTask;
+            }
+            await Reject(VerifyStop, "contradicts cooperative stop", check);
+            File.Move(Path.Combine(stoppedPath, "complete.bin"), Path.Combine(stoppedPath, "complete.bin.pending"));
+            await Reject(VerifyStop, "contradicts cooperative stop", check);
+            File.Delete(Path.Combine(stoppedPath, "complete.bin.pending"));
+            stopped.VerifyStopped(default);
+            check(File.Exists(Path.Combine(stoppedPath, FirstFrame)),
+                "an incomplete retired stream retains its work without a normal completion marker");
+
             var (extra, extraPath) = await Capture(root.FullName, "extra", check);
             File.WriteAllBytes(Path.Combine(extraPath, "frames-00000002.bin"), [5]);
             await Reject(() => extra.VerifyClosed(2, default), "unexpected entry", check);

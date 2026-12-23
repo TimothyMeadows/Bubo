@@ -60,11 +60,57 @@ public sealed class HostNativeProcess(HostExecutionContext context, INativeProce
 
     public Task RunGpu(GpuProcessSpec request,CancellationToken cancellation=default,Func<CancellationToken,Task>? beforeStart=null)
     {
+        if (request.CooperativeStop)
+            throw new InvalidOperationException("Cooperative GPU stop requires its explicit owned control path.");
+        return GpuGuardian.Run(context, AdmitGpu(request, cancellation, beforeStart), cancellation, beforeStart);
+    }
+
+    public Task<GpuGuardianOutcome> RunGpuWithCooperativeStop(GpuProcessSpec request, CancellationToken stopRequested,
+        CancellationToken cancellation, Func<CancellationToken, Task>? beforeStart = null)
+    {
+        using var beforeLaunch = CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopRequested);
+        try
+        {
+            var selected = AdmitGpu(request with { CooperativeStop = true }, beforeLaunch.Token, beforeStart);
+            return GpuGuardian.RunWithCooperativeStop(context, selected, stopRequested, cancellation, beforeStart);
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == beforeLaunch.Token
+            && !cancellation.IsCancellationRequested)
+        {
+            stopRequested.ThrowIfCancellationRequested();
+            throw;
+        }
+    }
+
+    internal Task<NativeCooperativeDisposition> RunWithCooperativeStop(GpuProcessSpec request, string identity,
+        CancellationToken stopRequested, CancellationToken cancellation)
+    {
+        using var beforeLaunch = CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopRequested);
+        try
+        {
+            Admit(request.Executable, request.WorkingDirectory, request.Log, request.TimeoutSeconds,
+                request.MaximumLogBytes, request.MaximumPrivateBytes, beforeLaunch.Token);
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == beforeLaunch.Token
+            && !cancellation.IsCancellationRequested)
+        {
+            stopRequested.ThrowIfCancellationRequested();
+            throw;
+        }
+        if (inner is not NativeProcess native)
+            throw new PlatformNotSupportedException("The selected native runner does not support cooperative GPU stop.");
+        return native.RunWithCooperativeStop(request.Executable, request.Arguments, request.WorkingDirectory,
+            request.Log, request.TimeoutSeconds, request.MaximumPrivateBytes, cancellation, request.MaximumLogBytes,
+            request.Environment, identity, stopRequested);
+    }
+
+    GpuProcessSpec AdmitGpu(GpuProcessSpec request, CancellationToken cancellation, Func<CancellationToken, Task>? beforeStart)
+    {
         var selected=request with {MaximumPrivateBytes=request.MaximumPrivateBytes??context.MaxPrivateBytes};
         GpuGuardian.RequireParentWaveAuthority(context,selected,beforeStart);
         Admit(selected.Executable,selected.WorkingDirectory,selected.Log,selected.TimeoutSeconds,selected.MaximumLogBytes,selected.MaximumPrivateBytes,cancellation);
         if(selected.MaximumPrivateBytes is not null && !inner.SupportsPrivateMemoryLimit)
             throw new PlatformNotSupportedException("Selected GPU memory ceiling is unavailable; no unbounded launch");
-        return GpuGuardian.Run(context,selected,cancellation,beforeStart);
+        return selected;
     }
 }

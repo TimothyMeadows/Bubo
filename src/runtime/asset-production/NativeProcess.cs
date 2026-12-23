@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.ComponentModel;
+using System.Text;
 namespace Hephaera.AssetProduction;
 
 public sealed record NativeProcessIo(Stream? Input, Stream Output, long MaximumOutputBytes, Action BeforeStart)
@@ -9,9 +10,16 @@ public sealed record NativeProcessIo(Stream? Input, Stream Output, long MaximumO
 
 public sealed record NativeProcessIoResult(bool InputTransferredCompletely);
 
+internal enum NativeCooperativeDisposition { None, Canceled, StopTimedOut }
+
 public class NativeProcess : INativeProcess
 {
+    internal const int CooperativeStopExitCode = 42;
+    static readonly TimeSpan CooperativeStopGrace = TimeSpan.FromSeconds(2);
+    readonly record struct NativeProcessResult(bool InputTransferredCompletely, NativeCooperativeDisposition Disposition);
+
     public bool LastRetirementConfirmed { get; private set; } = true;
+    internal bool LastProcessStarted { get; private set; }
     public bool SupportsPrivateMemoryLimit => OperatingSystem.IsWindows() && Environment.Is64BitProcess;
     public Task Run(string executable, IEnumerable<string> arguments, string cwd, string log, int seconds, CancellationToken cancellation = default, long maximumLogBytes = 16777216, IReadOnlyDictionary<string, string>? environment = null)
         => RunCore(executable, arguments, cwd, log, seconds, null, cancellation, maximumLogBytes, environment);
@@ -28,7 +36,7 @@ public class NativeProcess : INativeProcess
         => RunWithIo(executable, arguments, cwd, log, seconds, maximumPrivateBytes, io, cancellation,
             maximumLogBytes, environment, null);
 
-    internal Task<NativeProcessIoResult> RunWithIo(string executable, IEnumerable<string> arguments, string cwd, string log, int seconds,
+    internal async Task<NativeProcessIoResult> RunWithIo(string executable, IEnumerable<string> arguments, string cwd, string log, int seconds,
         long? maximumPrivateBytes, NativeProcessIo io, CancellationToken cancellation, long maximumLogBytes,
         IReadOnlyDictionary<string, string>? environment, (NativeExecutableLease Image, Func<string> VerifyHash)? registered)
     {
@@ -36,8 +44,22 @@ public class NativeProcess : INativeProcess
         ValidateMemoryLimit(maximumPrivateBytes);
         if (io.MaximumOutputBytes <= 0) throw new InvalidOperationException("The native output must have a positive byte ceiling.");
         registered?.Image.RequirePath(executable);
-        return RunCore(executable, arguments, cwd, log, seconds, maximumPrivateBytes, cancellation, maximumLogBytes,
+        var result = await RunCore(executable, arguments, cwd, log, seconds, maximumPrivateBytes, cancellation, maximumLogBytes,
             environment, io, registered);
+        return new(result.InputTransferredCompletely);
+    }
+
+    internal async Task<NativeCooperativeDisposition> RunWithCooperativeStop(string executable,
+        IEnumerable<string> arguments, string cwd, string log, int seconds, long? maximumPrivateBytes,
+        CancellationToken cancellation, long maximumLogBytes, IReadOnlyDictionary<string, string>? environment,
+        string identity, CancellationToken stopRequested)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        stopRequested.ThrowIfCancellationRequested();
+        ValidateMemoryLimit(maximumPrivateBytes);
+        var result = await RunCore(executable, arguments, cwd, log, seconds, maximumPrivateBytes, cancellation,
+            maximumLogBytes, environment, cooperativeStop: (identity, stopRequested));
+        return result.Disposition;
     }
 
     void ValidateMemoryLimit(long? maximumPrivateBytes)
@@ -49,12 +71,14 @@ public class NativeProcess : INativeProcess
             throw new PlatformNotSupportedException("The selected aggregate committed-memory ceiling requires 64-bit Windows owned jobs; blocked before launch and log creation");
     }
 
-    async Task<NativeProcessIoResult> RunCore(string executable, IEnumerable<string> arguments, string cwd, string log, int seconds, long? maximumPrivateBytes,
+    async Task<NativeProcessResult> RunCore(string executable, IEnumerable<string> arguments, string cwd, string log, int seconds, long? maximumPrivateBytes,
         CancellationToken cancellation, long maximumLogBytes, IReadOnlyDictionary<string, string>? environment, NativeProcessIo? io = null,
-        (NativeExecutableLease Image, Func<string> VerifyHash)? registered = null)
+        (NativeExecutableLease Image, Func<string> VerifyHash)? registered = null,
+        (string Identity, CancellationToken Requested)? cooperativeStop = null)
     {
         cancellation.ThrowIfCancellationRequested();
         LastRetirementConfirmed=true;
+        LastProcessStarted = false;
         if (seconds < 1 || seconds > 86400)
             throw new InvalidOperationException("Deadline must be 1..86400 seconds");
         if (maximumLogBytes < 1024 || maximumLogBytes > 1073741824)
@@ -78,10 +102,12 @@ public class NativeProcess : INativeProcess
         using var process = new Process { StartInfo = info };
         if (registered is { } bound) bound.Image.Revalidate(executable, bound.VerifyHash);
         io?.BeforeStart();
+        cooperativeStop?.Requested.ThrowIfCancellationRequested();
         cancellation.ThrowIfCancellationRequested();
         try
         {
             if (!process.Start()) throw new InvalidOperationException("Native process could not start");
+            LastProcessStarted = true;
         }
         catch (Win32Exception startupError) when (io is not null)
         {
@@ -92,14 +118,23 @@ public class NativeProcess : INativeProcess
         OwnedProcessTree lifetime;
         try
         {
-            // Only the typed media runner can supply approved bytes to stdin.
-            if (io?.Input is null) process.StandardInput.Close();
+            // Ordinary jobs receive EOF. Only typed media input and the one-shot
+            // guardian stop control may keep this pipe open.
+            if (io?.Input is null && cooperativeStop is null) process.StandardInput.Close();
             lifetime = new OwnedProcessTree(process, maximumPrivateBytes);
         }
         catch { if (!process.HasExited) process.Kill(true); await process.WaitForExitAsync(); throw; }
         using var owned = lifetime;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+        using var runtimeDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+        using var stopGrace = cooperativeStop is null ? null : new CancellationTokenSource();
+        using var deadline = stopGrace is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellation, runtimeDeadline.Token)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellation, runtimeDeadline.Token, stopGrace.Token);
+        using var stopSender = stopGrace is null ? null : CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        using var armStopGrace = cooperativeStop?.Requested.Register(() =>
+        {
+            if (!process.HasExited) stopGrace!.CancelAfter(CooperativeStopGrace);
+        });
         var gate = new SemaphoreSlim(1, 1);
         long logged = 0;
         if (maximumPrivateBytes is { } memory)
@@ -143,25 +178,95 @@ public class NativeProcess : INativeProcess
             try { await work(); }
             catch (Exception exception) { failed.TrySetException(exception); throw; }
         }
-        var output = io is null ? Pump(process.StandardOutput, "stdout")
+        var stopLinePrefix = cooperativeStop is { } stopPolicy ? "stopped " + stopPolicy.Identity + " " : null;
+        var stopOutput = new StringBuilder();
+        var invalidStopOutput = false;
+        void ObserveStopOutput(string chunk)
+        {
+            if (invalidStopOutput) return;
+            if (stopOutput.Length + chunk.Length > stopLinePrefix!.Length + 32 + 2)
+                invalidStopOutput = true;
+            else
+                stopOutput.Append(chunk);
+        }
+        using var stopOutputReader = stopLinePrefix is null ? null
+            : new StreamReader(process.StandardOutput.BaseStream, new UTF8Encoding(false, true),
+                detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+        var output = io is null ? Pump(stopOutputReader ?? process.StandardOutput, "stdout",
+                stopLinePrefix is null ? null : ObserveStopOutput)
             : Transfer(() => CopyBoundedOutput(process.StandardOutput.BaseStream, io.Output, io.MaximumOutputBytes, deadline.Token));
         var input = io?.Input is { } source
             ? ForwardOwnedInput(source) : Task.FromResult(true);
         var error = Pump(process.StandardError, "stderr", io?.ObserveStandardError);
+        var stop = cooperativeStop is { } request ? SendStop(request.Identity, request.Requested) : Task.FromResult<string?>(null);
         try
         {
             var exit = process.WaitForExitAsync(deadline.Token);
             await await Task.WhenAny(exit, failed.Task);
+            stopGrace?.CancelAfter(Timeout.InfiniteTimeSpan);
+            stopSender?.Cancel();
             await owned.Retire(process,processGroup);
             LastRetirementConfirmed=true;
-            await Task.WhenAll(output, error, input).WaitAsync(deadline.Token);
+            await Task.WhenAll(output, error, input, stop).WaitAsync(deadline.Token);
+            if (stopLinePrefix is not null && process.ExitCode == CooperativeStopExitCode && !invalidStopOutput
+                && (await stop) is { } sentNonce)
+            {
+                var expectedStopLine = stopLinePrefix + sentNonce;
+                var observed = stopOutput.ToString();
+                if (observed == expectedStopLine + "\n" || observed == expectedStopLine + "\r\n")
+                {
+                    deadline.Token.ThrowIfCancellationRequested();
+                    return new(true, NativeCooperativeDisposition.Canceled);
+                }
+            }
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(io is null ? $"Native process exited {process.ExitCode}; see {log}"
                     : $"The protected native decoder exited {process.ExitCode}. Inspect its private attempt log.");
-            return new NativeProcessIoResult(await input);
+            return new(await input, NativeCooperativeDisposition.None);
         }
-        catch { if (processGroup) OwnedProcessTree.kill(-process.Id, 9); if (!process.HasExited) process.Kill(entireProcessTree: true); deadline.Cancel(); await process.WaitForExitAsync(); try { await Task.WhenAll(output, error, input); } catch (Exception) { } throw; }
+        catch (Exception failure)
+        {
+            var timedOutInStop = failure is OperationCanceledException && stopGrace?.IsCancellationRequested == true
+                && !runtimeDeadline.IsCancellationRequested && !cancellation.IsCancellationRequested && !process.HasExited;
+            deadline.Cancel();
+            // An orphan can hold inherited pipes after its intermediate parent has
+            // exited. Retire the owned job/group before waiting for those pumps.
+            await owned.Retire(process, processGroup);
+            LastRetirementConfirmed = true;
+            await process.WaitForExitAsync();
+            try { await Task.WhenAll(output, error, input, stop); } catch (Exception) { }
+            if (timedOutInStop && stop.IsCompletedSuccessfully && stop.Result is not null
+                && failed.Task.Exception?.InnerExceptions.Any(error => error is not OperationCanceledException) != true
+                && !runtimeDeadline.IsCancellationRequested && !cancellation.IsCancellationRequested)
+                return new(true, NativeCooperativeDisposition.StopTimedOut);
+            throw;
+        }
         finally { await owned.Retire(process,processGroup); LastRetirementConfirmed=true; }
+
+        async Task<string?> SendStop(string identity, CancellationToken requested)
+        {
+            var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = requested.Register(() => signal.TrySetResult());
+            var token = stopSender!.Token;
+            try
+            {
+                await signal.Task.WaitAsync(token);
+                token.ThrowIfCancellationRequested();
+                if (process.HasExited) return null;
+                var nonce = Guid.NewGuid().ToString("N");
+                var control = process.StandardInput.BaseStream;
+                // Root exit releases a sender that is waiting for a stop request.
+                // Once the pipe write starts, only a hard deadline may cancel it.
+                await control.WriteAsync(Encoding.ASCII.GetBytes($"stop {identity} {nonce}\n"), deadline.Token);
+                await control.FlushAsync(deadline.Token);
+                return nonce;
+            }
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException
+                || exception is OperationCanceledException && token.IsCancellationRequested)
+            {
+                return null;
+            }
+        }
 
         async Task<bool> ForwardOwnedInput(Stream source)
         {
