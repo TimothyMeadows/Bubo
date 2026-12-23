@@ -115,4 +115,3 @@ public sealed partial class NativePerformanceDirectoryMover : IPerformanceProvid
         output.Flush(flushToDisk: true);
     }
 }
-

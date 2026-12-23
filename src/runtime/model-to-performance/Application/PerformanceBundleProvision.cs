@@ -168,4 +168,3 @@ public sealed partial class PerformanceService
         || first.StartsWith(second + "/", StringComparison.OrdinalIgnoreCase)
         || second.StartsWith(first + "/", StringComparison.OrdinalIgnoreCase);
 }
-
