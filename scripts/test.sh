@@ -16,6 +16,7 @@ python3 -I -B tests/test-splat-provision.py
 python3 scripts/audit-resources.py
 python3 tests/test-cli-contract.py --cli "src/Bubo.Cli/bin/$configuration/net10.0/bubo.dll"
 python3 tests/test-performance-cli.py --cli "src/Bubo.Cli/bin/$configuration/net10.0/bubo.dll"
+python3 -I -B tests/test-performance-timed-visemes.py
 python3 -B tests/test-performance-native-integration.py --self-test
 python3 tests/test-performance-blender.py --cpu-only
 python3 -B tests/test-motion-morph.py

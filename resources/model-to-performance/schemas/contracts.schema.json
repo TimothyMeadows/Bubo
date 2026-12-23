@@ -6,6 +6,7 @@
     { "$ref": "#/$defs/request" },
     { "$ref": "#/$defs/rig" },
     { "$ref": "#/$defs/track" },
+    { "$ref": "#/$defs/timedVisemes" },
     { "$ref": "#/$defs/recipe" },
     { "$ref": "#/$defs/recipeWithExpressionResidual" },
     { "$ref": "#/$defs/manifest" },
@@ -28,6 +29,54 @@
       "description": "Canonical signed 64-bit decimal. The reader checks numeric bounds after decoding."
     },
     "position": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$" },
+    "visemeId": { "type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9]*(?:[-._][a-z0-9]+)*(?![\\s\\S])" },
+    "visemeSample": { "type": "string", "pattern": "^(?:0|[1-9][0-9]{0,12})(?![\\s\\S])" },
+    "visemeControls": {
+      "type": "object",
+      "maxProperties": 256,
+      "propertyNames": { "$ref": "#/$defs/visemeId" },
+      "additionalProperties": { "type": "number", "minimum": -1, "maximum": 1 }
+    },
+    "timedVisemes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "clock", "neutral", "visemes", "cues"],
+      "properties": {
+        "schemaVersion": { "const": "bubo-performance-timed-visemes/v1" },
+        "clock": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rate", "length"],
+          "properties": {
+            "rate": { "type": "integer", "minimum": 1, "maximum": 1000000000 },
+            "length": { "allOf": [{ "$ref": "#/$defs/visemeSample" }, { "not": { "const": "0" } }] }
+          }
+        },
+        "neutral": { "allOf": [{ "$ref": "#/$defs/visemeControls" }, { "minProperties": 1 }] },
+        "visemes": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 512,
+          "propertyNames": { "$ref": "#/$defs/visemeId" },
+          "additionalProperties": { "$ref": "#/$defs/visemeControls" }
+        },
+        "cues": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 600000,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["sample", "viseme"],
+            "properties": {
+              "sample": { "$ref": "#/$defs/visemeSample" },
+              "viseme": { "$ref": "#/$defs/visemeId" }
+            }
+          }
+        }
+      },
+      "description": "The compiler also checks input size, one-hour clock bound, exact table membership, increasing samples and expanded key count."
+    },
     "path": {
       "type": "string",
       "minLength": 1,
