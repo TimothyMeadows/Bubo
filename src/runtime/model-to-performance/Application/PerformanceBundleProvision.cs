@@ -105,15 +105,27 @@ public sealed partial class PerformanceService
             context.ContextSha256, buildSha256, selected.Authorization!, admitted.Terms, plan, true, false, false, false, admitted.Expires);
         var receiptBytes = PerformanceJson.Encode(receipt);
         var receiptReference = new FileIdentity(receiptName, PerformanceJson.Hash(receiptBytes));
+        void VerifyReceipt(PerformanceDirectoryIdentity expected)
+        {
+            var bytes = store.ReadBundleReceipt(workspace.Resolve(plan.Destination), MaximumBundleManifestBytes, token);
+            if (!bytes.AsSpan().SequenceEqual(receiptBytes) || store.InspectBundleDirectory(workspace.Resolve(plan.Destination)) != expected)
+                throw new InvalidOperationException("The selected performance provider version has a different installation receipt or physical identity.");
+        }
+
+        void VerifyCommitted(PerformanceDirectoryIdentity expected)
+        {
+            Fresh();
+            VerifyReceipt(expected);
+            store.VerifyInstalled(workspace, bundle, plan.ToolRoot, token);
+            Fresh();
+            VerifyReceipt(expected);
+        }
+
         if (File.Exists(destination) || Directory.Exists(destination))
         {
             if (!Directory.Exists(destination) || !File.Exists(workspace.Resolve(receiptName)))
                 throw new InvalidOperationException("The selected performance provider version already exists without a matching installation receipt.");
-            var retained = store.ReadBundleReceipt(destination, MaximumBundleManifestBytes, token);
-            if (!retained.AsSpan().SequenceEqual(receiptBytes))
-                throw new InvalidOperationException("The selected performance provider version already exists with a different installation receipt.");
-            store.VerifyInstalled(workspace, bundle, plan.ToolRoot, token);
-            Fresh();
+            VerifyCommitted(store.InspectBundleDirectory(destination));
             return new { request.Operation, stage = "installation-materialized", mode = BundleProvisionMode, plan, receipt = receiptReference };
         }
 
@@ -128,8 +140,11 @@ public sealed partial class PerformanceService
         Fresh();
         store.WriteBundleReceipt(workspace.ResolveWrite(stage + "/receipt.json"), receiptBytes);
         Fresh();
+        store.VerifyInstalled(workspace, bundle, payload, token);
+        EnsureCurrent();
         if (!directoryMover.MoveNoReplace(workspace.ResolveWrite(stage), workspace.ResolveWrite(plan.Destination), identity))
             throw new InvalidOperationException("The selected performance provider version was created concurrently.");
+        VerifyCommitted(identity);
         return new { request.Operation, stage = "installation-materialized", mode = BundleProvisionMode, plan,
             receipt = receiptReference };
     }

@@ -54,6 +54,7 @@ static Tick At(long value) => new(value);
 if (args is ["--provider-bundle-fixtures"])
 {
     ProviderBundleTests.Run(Check, Reject);
+    await ProviderBundleCommitTests.Run(Check);
     Console.WriteLine($"PASS: {assertions} provider bundle assertions.");
     return 0;
 }

@@ -31,7 +31,6 @@ public sealed partial class NativePerformanceDirectoryMover : IPerformanceProvid
             }
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
-        VerifyBundlePayload(workspace, bundle, payload, cancellation);
     }
 
     void IPerformanceProviderBundleStore.VerifyInstalled(Workspace workspace, ProviderBundle bundle, string payload,
